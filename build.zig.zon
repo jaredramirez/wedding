@@ -1,0 +1,17 @@
+.{
+    .name = .wedding,
+    .version = "0.0.0",
+    .dependencies = .{
+        .httpz = .{
+            .url = "git+https://github.com/karlseguin/http.zig#a62b4fcc5764763944c16fa1cb0bb70eaa1389cf",
+            .hash = "httpz-0.0.0-PNVzrMzmCQDoIpG-B-EJZpfks2VvWQRVFN1TRckqfQUx",
+        },
+        .pg = .{
+            .url = "git+https://github.com/karlseguin/pg.zig#e3e9bed61e0962969aefe60308d8ade47ad831d4",
+            .hash = "pg-0.0.0-Wp_7gQ1uBwDbHAXBmpIUn224-zpskmotUClE59EN6a6a",
+        },
+    },
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x5bc25c96cec991d4,
+    .paths = .{""},
+}

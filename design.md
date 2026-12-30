@@ -116,6 +116,14 @@ Facts that shape the code, checked against the 0.17.1 source and the library REA
 - pg.zig's TLS modes are `off`, `require` and `verify_full`. There is no mode that checks the certificate but not the host name.
 - http.zig's `req.arena` and `res.arena` are a thread-local buffer of `thread_pool.buffer_size` bytes that falls back to the heap when full.
 - A fixed-capacity list is `std.ArrayList(T).initBuffer(buffer)` filled with `appendBounded`. `std.BoundedArray` no longer exists.
+- `std.process.Init` carries `gpa`, `arena`, `io`, `environ_map` and `minimal.args`. `main` takes its allocator from `init.gpa`, so no binary needs `std.heap` to start.
+- `@typeInfo(T).@"struct"` has `field_names` and `field_types`, not `fields`. The `**` operator that repeated arrays is gone. A `comptime { ... }` block cannot `return` from a function called at run time; use `comptime var` and `inline for` instead.
+- In `build.zig`, `std.builtin.OptimizeMode` has the lowercase tags `.debug`, `.safe`, `.fast` and `.small`, while the command line still takes `-Doptimize=ReleaseSafe`. `b.addFail(message)` makes a step that fails with that message; a compile step that depends on it fails only when something builds that executable.
+- `std.log` goes to standard error unless the root file declares `pub const std_options: std.Options = .{ .logFn = ... }`. The server sets one that writes each line to standard output through `std.Options.debug_io`.
+- `std.time` holds only constants and epoch conversion, and `std.fs` only path functions and constants: all I/O is under `std.Io`. `std.net` no longer exists.
+- `std.Io.File.writer` writes at file offsets. Use `writerStreaming` for standard output and standard error, which may be a pipe or a shared file.
+- Zig unpacks dependencies into `zig-pkg/` in the project, which git ignores, as well as caching them under `~/.cache/zig/p`.
+- `Smith.slice` reads a little-endian `u32` length and then that many bytes, so a fuzz corpus entry is encoded the same way, such as `"\x08\x00\x00\x00<script>"`.
 
 ## Code structure
 
@@ -192,7 +200,7 @@ That gives three things. Decisions are tested with no database. A dry run of any
 | `time.zig` | A timestamp | A calendar date in the event's zone, and back |
 | `model.zig` | State, actions | State |
 
-`views/` is pure in the same way: a view struct in, bytes out.
+`views/` is pure in the same way: a view struct in, bytes out. It may import `core`, for its limits and later its types; `core` imports nothing of ours.
 
 ## Repository layout
 
@@ -207,10 +215,13 @@ AGENTS.md                  build and test commands, how to operate the site, poi
 src/
   config.zig               environment variables into one Config struct, for all three binaries
   core/                    pure logic and limits.zig; see Code structure for the modules
+    root.zig               the module's root, so nothing in core can import a file outside it
   views/                   pure rendering
+    root.zig               the module's root, as in core
     html.zig               Html and Raw types, the escaper, the view struct check
     layout.zig, landing.zig, auth.zig, rsvp.zig, email.zig
     templates/             .html and .txt files, embedded at build time
+    fuzz_corpus/           inputs a fuzz run saved, replayed by zig build test; core/ has its own
   db/                      all SQL
     migrate.zig            applies db/migrations
     load.zig               reads state into core structs
@@ -219,7 +230,7 @@ src/
   server/                  wedding-server
     main.zig, app.zig      start-up, RequestContext, dispatch, error pages
     htmx.zig               request and response header helpers
-    static.zig             serves files under static/
+    static.zig             streams files under static/, one request at a time
     mailer.zig             Resend client and outbox worker
     routes/                public.zig, auth.zig, rsvp.zig
   release/                 wedding-release
@@ -466,7 +477,7 @@ Every state-changing route is a POST, so each form also works as a plain HTML fo
 | `POST /party/plus-ones/:id` | Signed in | Changes a plus-one's name or dietary need. |
 | `POST /party/plus-ones/:id/remove` | Signed in | Removes a plus-one. |
 | `POST /party/members/:id/email` | Signed in | Sets or corrects a listed member's email while it is unverified. |
-| `GET /healthz` | Anyone | 200 when the database answers, 503 otherwise. |
+| `GET /healthz` | Anyone | 200 when the database answers, 503 otherwise. Until package 2 adds the database, 200 whenever the server answers. |
 | `GET /static/*` | Anyone | Files under `static/`. |
 
 Every `/party` route checks that the guest in the path belongs to the session's party. A guest id from another party gets a 404.
@@ -487,11 +498,14 @@ Rendering is its own layer. A handler never writes HTML, and a view never decide
 - Templates are `.html` files in `src/views/templates/`, embedded with `@embedFile` and printed with `std.fmt`. There is no template library. The compiler checks each template against its arguments, so a placeholder without a value, or a value without a placeholder, does not build.
 - Each page and each fragment has one view struct and one function, `render(w: *std.Io.Writer, view: View) !void`. Full pages call the fragment functions, so htmx responses and page loads cannot drift apart.
 - Loops and conditions are Zig in the render function, each iteration printing a smaller template. Templates hold markup and placeholders only.
-- Escaping is by type. `Html` wraps text and escapes it when printed. `Raw` wraps markup that another render function produced. A view struct may not hold a bare `[]const u8`: `views/html.zig` has a compile-time check that rejects one, and every view struct goes through it. Guest text therefore cannot reach a page unescaped.
+- Escaping is by type. `Html` wraps text and escapes it when printed. `Raw` wraps markup that another render function produced. A view struct may not hold bare bytes anywhere inside it: `views/html.zig` has a compile-time check that walks each field through optionals, error unions, pointers, arrays and the fields of structs, unions and tuples, stops at `Html` and `Raw`, and rejects any pointer, array or vector of `u8`. A type with more than `limits.view_types_checked_max` distinct types inside it does not compile, so no type passes unchecked. Every view struct goes through it. Guest text therefore cannot reach a page unescaped.
 - Templates contain no inline CSS or script. Literal braces would have to be doubled, and neither belongs there.
 - Emails are views too (`views/email.zig`), with a text and an HTML version of each.
 - `views/layout.zig` writes the page shell: title, Open Graph tags so a shared link previews well, the stylesheet, and the two scripts.
-- Static URLs carry `?v=<build id>`, the commit hash set at build time, and `static.zig` serves them with a one-year cache lifetime.
+- Static URLs carry `?v=<build id>`, the commit hash passed to the build as `-Dbuild-id=<hash>`, or `dev` without it. Building or installing `wedding-server` or `wedding-release` with any `-Doptimize` other than Debug fails unless `-Dbuild-id` is 7 to 64 lowercase hex digits, a git commit hash in short or full form, and the message names the flag. So a deploy cannot ship `?v=dev`, or an empty `?v=` from an unset variable such as `-Dbuild-id=$SHA`. A Debug build takes any build id. The test step needs no build id, so `wedding fuzz` is unaffected.
+- `static.zig` opens the requested file under `static/` on each request and streams it in chunks of `limits.static_chunk_bytes_max`. Files of a real build id are sent with `cache-control: public, max-age=31536000, immutable`. Files of the `dev` build id are sent with `cache-control: no-cache`, because their URLs do not change when a file is edited. The header is set only once the first read succeeds, so a 500 is never cacheable. The server checks at start-up that `static/` opens, and exits naming it when it does not.
+- A static file is served only when its path is letters, digits, `.`, `_`, `-` and `/`, with no empty or dot-leading segment and no symlink on the way, and when http.zig knows a content type for its extension. Anything else gets the same 404. So a file named `logo@2x.png` must be renamed, such as to `logo-2x.png`, and a file type http.zig does not know, which `httpz.ContentType.forExtension` returns as `UNKNOWN`, needs a mapping added to `static.zig` before it can be served.
+- A page writes `layout.renderStart`, then its own content, then `layout.renderEnd`, so no page has to render its body into a buffer first.
 
 ```zig
 // views/html.zig
@@ -588,7 +602,7 @@ All configuration is environment variables, read once in `config.zig`. A missing
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | Postgres URL, including `sslmode`. In production it points at the RDS endpoint with `sslmode=verify-full`. |
 | `DATABASE_CA_FILE` | With `sslmode=verify-full` | Path to the certificate bundle that signs the database's certificate. |
-| `BASE_URL` | Yes | Public origin, such as `https://wedding.jaredramirez.omg.lol`. Used in links and the origin check. |
+| `BASE_URL` | Yes | Public origin, such as `https://wedding.jaredramirez.omg.lol`, with no trailing slash. Used in links and the origin check. |
 | `SECRET_KEY` | Yes | At least 32 random bytes, hex. Keys the login code hashes. |
 | `LISTEN_PORT` | No | Default 8080. The server binds to 127.0.0.1 only. |
 | `MAILER` | No | `resend` or `log`. Default `log`. |
@@ -617,12 +631,13 @@ The dev shell sets:
 
 | Variable | Value |
 | --- | --- |
-| `DATABASE_URL` | The local cluster on port 54329, with `sslmode=verify-full` |
+| `DATABASE_URL` | `postgresql://wedding@localhost:54329/wedding?sslmode=verify-full`, the local cluster |
 | `DATABASE_CA_FILE` | `.dev/postgres/ca.crt` |
 | `BASE_URL` | `http://localhost:8080` |
 | `COOKIE_SECURE` | `false` |
 | `MAILER` | `log` |
 | `SECRET_KEY` | A fixed development value |
+| `PATH` | Adds `zig-out/bin`, so `wedding` runs by name after `zig build` |
 
 CI uses the same shell and the same `wedding dev-db`, so a test that passes locally runs the same way there.
 
@@ -730,26 +745,36 @@ The pure layers get exhaustive treatment, because they hold every rule and need 
 A fuzz test is an ordinary test that hands a property to `std.testing.fuzz`. The fuzzer drives it through a `*std.testing.Smith`, which turns its input into typed values.
 
 ```zig
+// Each corpus entry is Smith input: a little-endian u32 length, then the bytes.
+const fuzz_corpus: []const []const u8 = &.{
+    "\x08\x00\x00\x00<script>",
+    "\x03\x00\x00\x00a&b",
+    @embedFile("fuzz_corpus/html-0001"),
+};
+
 test "fuzz: escaped text contains no markup characters" {
-    try std.testing.fuzz({}, checkEscape, .{ .corpus = &.{ "<script>", "a&b", @embedFile("fuzz_corpus/escape-0001") } });
+    try std.testing.fuzz({}, checkEscape, .{ .corpus = fuzz_corpus });
 }
 
 fn checkEscape(_: void, smith: *std.testing.Smith) !void {
-    var in_buf: [256]u8 = undefined;
-    const input = in_buf[0..smith.slice(&in_buf)];
-    var out_buf: [256 * 6]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&out_buf);
-    try html.escape(&w, input);
-    for (w.buffered()) |c| try std.testing.expect(c != '<' and c != '>' and c != '"' and c != '\'');
+    const input_bytes_max = 1024;
+    var input_buffer: [input_bytes_max]u8 = undefined;
+    const input = input_buffer[0..smith.slice(&input_buffer)];
+    var output_buffer: [input_bytes_max * escape_expansion_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&output_buffer);
+    try escape(&w, input);
+    for (w.buffered()) |c| {
+        try std.testing.expect(c != '<' and c != '>' and c != '"' and c != '\'');
+    }
 }
 ```
 
 How it runs:
 
 - `zig build test` runs each fuzz test once per corpus entry and once on empty input. So every saved failure is replayed on every test run, with no fuzzer involved.
-- `zig build test --fuzz=<runs> -Doptimize=ReleaseSafe` searches for new failures. The limit counts runs, not seconds. A failing input is saved under `.zig-cache/f/`.
-- `wedding fuzz --runs <n>` wraps that command, for two reasons found while researching this design. The build was seen to exit 0 after the fuzzer found a failure, so the wrapper fails when the output reports one. And a Debug build of the fuzzer failed to start, so the wrapper always passes `ReleaseSafe`. It also copies each saved input into `src/**/fuzz_corpus/`, ready to commit and add to the test's corpus.
-- Both observations came from one sandbox. Package 0 confirms them on the CI runner and on a Mac, where Zig lists the fuzzer as supported but nobody has run it for this project.
+- `zig build test --fuzz=<runs> -Doptimize=ReleaseSafe` searches for new failures. The limit counts runs, not seconds. A failing input is saved to `.zig-cache/f/crash`, and the output names it in a line `error: test '<name>' <how it ended>; input saved to '<path>'`. The build runner writes the ending as `exited with code <n>`, `terminated with signal <signal>` (a failed assertion ends with `ABRT`), `stopped with signal <signal>` or `terminated for unknown reason with code <n>`.
+- `wedding fuzz --runs <n>` wraps that command, for two reasons. The build exits 0 after the fuzzer finds a failure, so the wrapper fails when the output reports one, whatever the ending, and even when the name or path is too long to keep. In fuzz mode the build also prints and swallows a failed rerun (`failed to rerun in fuzz mode`), a test process that ends unexpectedly and a failed file operation. A clean run prints no line starting with `error:`, so the wrapper fails on any such line. Every failing input goes to the one path, so when several tests fail in one run only the last one's input survives: the wrapper keeps the last failure line and its module, names every failing test, and says so. And a Debug build of the fuzzer runs, but then fails writing its report with `corrupted coverage file ...: pcs_len was zero` and exits 1 whether or not anything failed, so the wrapper always passes `ReleaseSafe`. It copies the saved input to `src/<module>/fuzz_corpus/<file>-<NNNN>`, where the module is the test binary's name from `build.zig` and the file is the first part of the test's name. That file must be `src/<module>/<file>.zig`; for a test anywhere else, such as `server/routes/public.zig`, it saves nothing and says so, and the input stays in `.zig-cache/f/crash`, which CI uploads. An input whose bytes are already in the corpus is not saved again, and a new one takes the highest number plus one. Adding it to the test's corpus is a step done by hand, with the fix.
+- Package 0 confirmed both observations with Zig 0.17.1 on x86-64 Linux. Nobody has yet run them on the CI runner or on a Mac, where Zig lists the fuzzer as supported.
 
 Fuzz targets, each with the property it checks:
 
@@ -857,7 +882,7 @@ pg.zig marks its TLS support experimental, so there are two checkpoints. Package
 
 ### Releases and deploys
 
-A release is a tarball named by commit hash that holds `wedding-server`, `wedding-release` and the `static/` directory. The `wedding` tool is not in it. The binaries link the system C library and OpenSSL dynamically, so CI builds them on an `ubuntu-24.04` runner, the same OS release and CPU architecture the server runs. They are built with `-Doptimize=ReleaseSafe`, so assertions stay on in production.
+A release is a tarball named by commit hash that holds `wedding-server`, `wedding-release` and the `static/` directory. The `wedding` tool is not in it. The binaries link the system C library and OpenSSL dynamically, so CI builds them on an `ubuntu-24.04` runner, the same OS release and CPU architecture the server runs. They are built with `-Doptimize=ReleaseSafe -Dbuild-id=<commit hash>`, so assertions stay on in production and static URLs change with each release; the build refuses to make them unless the build id is 7 to 64 lowercase hex digits.
 
 `deploy.yml` runs on every push to the main branch. Each job needs the one before it:
 

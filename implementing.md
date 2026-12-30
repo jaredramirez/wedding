@@ -40,7 +40,7 @@ All memory is sized from `core/limits.zig` and acquired when the process starts.
 
 Memory comes from exactly three places:
 
-1. **Start-up.** `main` in each binary creates the general allocator, names it `gpa`, and passes it to `init` functions. This is the only place `std.heap` appears.
+1. **Start-up.** `main` in each binary takes the general allocator from `std.process.Init` as `const gpa = init.gpa;` and passes it to `init` functions. A `main.zig` is the only place `std.heap` may appear, and none needs it today.
 2. **`init`.** A struct that owns memory acquires all of it in `init(gpa, ...)` and releases it in `deinit`. No other method takes an allocator, and no struct keeps one in a field.
 3. **Request scratch.** `dispatch` hands each request a `scratch: std.mem.Allocator` backed by a fixed buffer of `limits.request_scratch_bytes_max`, and resets it when the request ends. Only handlers and `db/load.zig` use it. When it runs out, the request fails with a 500 and a log line. It never falls back to the heap.
 
@@ -81,7 +81,7 @@ pub const Outbox = struct {
 
 In practice:
 
-- `zig build lint` rejects an allocator in `core/` and `views/`, and `std.heap` anywhere but a `main.zig`. The rest of this section is kept by review.
+- `zig build lint` rejects, in `core/` and `views/`, the word `Allocator` or `allocator` and these names, each of which reaches the world: `std.process`, `std.posix`, `std.os`, `std.Thread`, `std.c`, `std.DynLib`, `@cImport`, `@import("root")`, an `extern` declaration, `std.http.Client`, `std.http.Server`, `std.log`, `debug_io`, `randomSecure`, any `std.Io` other than `std.Io.Writer` and `std.Io.Reader`, any `std.debug` other than `std.debug.assert` and `std.debug.panic`, and any `std.testing` other than `std.testing.expect…`, `std.testing.fuzz`, `std.testing.Smith` and `std.testing.refAllDecls`, so an alias such as `const testing = std.testing;` is a finding that says to write the names in full. `extern` matches only as a whole word, so `external` passes. A name matches only where it ends, so `std.c` does not match `std.crypto`. `@import("std")` counts as `std`, and everywhere it rejects binding `std` to any other name, so an alias cannot hide a name. In 0.17.1 `std.time` and `std.fs` reach nothing, so they are allowed. The list is not every part of `std` that could reach the world: a name it misses, or one reached through an alias of a sub-namespace, is review's to catch. Everywhere it rejects `std.heap` outside a `main.zig`, an allocator named `allocator`, `catch {}`, a function over 70 lines and a line over 100 columns. A line's length counts its comments. Every other rule reads code only, skipping comments and the contents of string literals. The rest of this section is kept by review.
 - http.zig and pg.zig allocate on their own after start-up, which we do not control. Size them from limits wherever their options allow: `request.max_body_size`, `request.max_form_count`, `thread_pool.count`, `thread_pool.buffer_size`, the pool size. Set every option explicitly at the call site; do not rely on a library default.
 - http.zig's `req.arena` and `res.arena` fall back to the heap when their buffer is full. Use `scratch` for our own data. Use `res.writer()` only to write the response.
 - The `wedding` tool follows the same rules. Each command acquires its buffers at the top of `main` from limits such as `limits.guests_max`.
@@ -155,7 +155,7 @@ The design is a functional core with an imperative shell, written in plain Zig. 
 
 - A pure function gets example tests next to it, in the same file.
 - A pure module that parses, renders or decides gets a fuzz target with a stated property. Add its row to the fuzz target table in the design.
-- An input the fuzzer fails on goes into that module's `fuzz_corpus/` and into the test's corpus, in the same change as the fix.
+- An input the fuzzer fails on goes into that module's `fuzz_corpus/` and into the test's corpus, in the same change as the fix. `wedding fuzz` does the first and prints the `@embedFile` line for the second. A corpus entry written by hand is Smith input: a little-endian `u32` length, then the bytes.
 - Work out expected values by hand or from the rule in the design, never by running the code under test.
 - Test through the public function, and assert on outcomes and actions. Do not assert on private helpers or call order.
 - Test both sides of every limit: at the maximum it succeeds, one above it is refused.
@@ -170,9 +170,10 @@ Keep a build running while you work, with incremental compilation and watch mode
 zig build test -fincremental --watch
 ```
 
-- `--watch` rebuilds and reruns the step each time a source file changes. `-fincremental` recompiles only what the edit touched, so a rebuild takes milliseconds instead of a full compile. Both work with any step: `test`, `lint`, `test-db`, or the default build.
+- `--watch` rebuilds and reruns the step each time a source file changes. `-fincremental` recompiles only what the edit touched, so a rebuild takes milliseconds instead of a full compile. Both work with `test`, `test-db` and the default build.
 - Use them wherever the machine supports them. Both were checked with Zig 0.17.1 on x86-64 Linux. Incremental compilation needs Zig's own code generator, so it applies to Debug builds and not to the `ReleaseSafe` builds that fuzzing and releases use.
 - An agent starts the watch in the background with its output sent to a file, reads that file after each edit, and stops the watch before handing in.
+- Run `zig build lint` by hand rather than watching it. The lint reads source files the build graph does not track, so a watched build cannot tell which edits should rerun it.
 - If the build says incremental compilation is not supported for the target, or a rebuild gives a result a clean build does not, drop `-fincremental` and keep `--watch`. If watching fails too, run the step by hand. Say which you used when you hand in.
 - The loop is for speed while editing. The checks in the next section are run once more as plain commands, with neither flag, so stale incremental state cannot hide a failure.
 

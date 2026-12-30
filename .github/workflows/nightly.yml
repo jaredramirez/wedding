@@ -1,0 +1,32 @@
+name: Nightly fuzz
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      # v6.0.3 and later check out repositories that use git's SHA-256 object format.
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      # The flake is addressed by path because Nix cannot open a SHA-256 repository.
+      - run: nix develop path:./nix -c zig build
+      - run: nix develop path:./nix -c wedding fuzz --runs 5M
+      # wedding fuzz copies a failing input into src/<module>/fuzz_corpus/, ready to commit.
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-input
+          path: |
+            src/*/fuzz_corpus/
+            .zig-cache/f/crash
+          if-no-files-found: ignore
+          # .zig-cache/f/crash is under a hidden directory, which is skipped without this.
+          include-hidden-files: true
