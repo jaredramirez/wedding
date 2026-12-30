@@ -1,0 +1,216 @@
+# Implementing the wedding site
+
+[design.md](design.md) says what to build. This file says how the code is written. Read both before starting a work package, and follow this file in every line you add.
+
+The style borrows from [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md): bounded memory, limits on everything, assertions, simple control flow. It is applied to a small web app with two libraries we do not control, so where this file and TigerStyle differ, this file wins.
+
+## The rules in one screen
+
+1. **Decide in pure code, touch the world in shells.** `core/` and `views/` never do I/O, read the clock, get random bytes, or allocate.
+2. **Allocate at start-up, in one place per binary.** After start-up our code uses one fixed scratch buffer per request and nothing else.
+3. **Put a limit on everything.** Every count, length and loop has a named maximum in `core/limits.zig`.
+4. **Assert what must be true, return what can go wrong.** A broken invariant crashes. Bad input and refused requests are ordinary values.
+5. **Every rule has a test, and every pure module has a fuzz target.** A change is not done until both exist and pass.
+
+`zig build lint` checks the parts of these rules that a program can check. It runs in CI, and a package is not done while it fails.
+
+## Purity
+
+A function is pure when its result depends only on its arguments and it changes nothing except memory its caller handed it. Writing into a caller's buffer or `*std.Io.Writer` is allowed. Everything in `src/core/` and `src/views/` is pure.
+
+- Pure code takes no `std.Io`, no `std.mem.Allocator`, no pool and no connection. In Zig 0.17 the clock, randomness and all I/O need an `Io`, so a function without one cannot reach them.
+- The current time and random bytes are arguments: `now: Timestamp`, `random: *const [32]u8`. The shell reads them once per request and passes them down.
+- Pure code imports nothing from `db/`, `server/`, `release/`, `tools/`, http.zig or pg.zig. The build enforces the last two.
+- A decision never performs a change. It returns `Action` values and an `Outcome`, and the shell applies the actions. See [Code structure](design.md#code-structure).
+- A refusal is an `Outcome`, such as `.at_limit` or `.round_closed`. It is not an error and carries no actions.
+- A view decides nothing. If a template needs to know whether to show something, core computes a `bool` on the view struct.
+
+Where new code goes:
+
+- It applies a rule about guests, parties, rounds, limits, tokens or time: `core/`.
+- It turns a struct into text for a person: `views/`.
+- It contains SQL: `db/`.
+- It reads a request, a file, an environment variable or the clock, or calls another program: a shell, kept to parse, load, decide, apply, render.
+
+A handler with an `if` about a guest or a round has a rule in the wrong place. Move the rule into core and test it there.
+
+## Memory
+
+All memory is sized from `core/limits.zig` and acquired when the process starts. Nothing in a request, a worker tick or a command decides how much memory to use.
+
+Memory comes from exactly three places:
+
+1. **Start-up.** `main` in each binary creates the general allocator, names it `gpa`, and passes it to `init` functions. This is the only place `std.heap` appears.
+2. **`init`.** A struct that owns memory acquires all of it in `init(gpa, ...)` and releases it in `deinit`. No other method takes an allocator, and no struct keeps one in a field.
+3. **Request scratch.** `dispatch` hands each request a `scratch: std.mem.Allocator` backed by a fixed buffer of `limits.request_scratch_bytes_max`, and resets it when the request ends. Only handlers and `db/load.zig` use it. When it runs out, the request fails with a 500 and a log line. It never falls back to the heap.
+
+Everything else works in memory it was given:
+
+- Core and views use fixed-size arrays sized by a limit, slices into their inputs, and buffers or writers the caller passes in.
+- A list of bounded size is an array with a count, or `std.ArrayList(T).initBuffer(buffer)` filled with `appendBounded`. Zig 0.17 has no `BoundedArray`.
+- Text is built with `std.Io.Writer.fixed(&buffer)` or written straight to the response writer. There is no `allocPrint` and no string concatenation on the heap.
+- A returned slice points into an argument or into a buffer the caller passed. Say which in the doc comment. Nothing in core or views outlives the call's inputs.
+- When you want "a list of unknown size", the size is known: find the limit, or add one.
+
+```zig
+// core/plus_ones.zig: no allocator, bounded output.
+pub const Decision = struct {
+    actions: [limits.actions_per_decision_max]Action = undefined,
+    actions_count: u8 = 0,
+    outcome: Outcome,
+};
+
+// server/mailer.zig: all memory acquired in init.
+pub const Outbox = struct {
+    rows: []OutboxRow,
+    body_buffer: []u8,
+
+    pub fn init(gpa: std.mem.Allocator) !Outbox {
+        const rows = try gpa.alloc(OutboxRow, limits.outbox_batch_max);
+        errdefer gpa.free(rows);
+        const body_buffer = try gpa.alloc(u8, limits.email_body_bytes_max);
+        return .{ .rows = rows, .body_buffer = body_buffer };
+    }
+
+    pub fn deinit(outbox: *Outbox, gpa: std.mem.Allocator) void {
+        gpa.free(outbox.body_buffer);
+        gpa.free(outbox.rows);
+    }
+};
+```
+
+In practice:
+
+- `zig build lint` rejects an allocator in `core/` and `views/`, and `std.heap` anywhere but a `main.zig`. The rest of this section is kept by review.
+- http.zig and pg.zig allocate on their own after start-up, which we do not control. Size them from limits wherever their options allow: `request.max_body_size`, `request.max_form_count`, `thread_pool.count`, `thread_pool.buffer_size`, the pool size. Set every option explicitly at the call site; do not rely on a library default.
+- http.zig's `req.arena` and `res.arena` fall back to the heap when their buffer is full. Use `scratch` for our own data. Use `res.writer()` only to write the response.
+- The `wedding` tool follows the same rules. Each command acquires its buffers at the top of `main` from limits such as `limits.guests_max`.
+
+## Limits
+
+- `core/limits.zig` holds every maximum as a named constant with its unit: `party_members_max`, `name_bytes_max`, `message_bytes_max`, `form_fields_max`, `guests_max`, `outbox_batch_max`, `request_scratch_bytes_max`.
+- A limit is enforced where data enters: form parsing, CSV parsing, and each query, which carries a `limit` one above the maximum so that an overflow is detected instead of truncated.
+- Every loop has a bound a reader can see: a slice length, a limit, or an attempt count. The outbox worker's loop is the only one that runs forever, and it says so in a comment.
+- No function is recursive.
+- Limits that depend on each other are checked at compile time, for example that `request_scratch_bytes_max` covers the largest party the limits allow.
+
+```zig
+comptime {
+    assert(party_members_max + plus_ones_max <= party_guests_max);
+    assert(request_scratch_bytes_max >= party_guests_max * guest_bytes_max + message_bytes_max);
+}
+```
+
+## Assertions and errors
+
+Three kinds of failure get three different treatments:
+
+- **A programmer error** is a broken invariant, such as a count above its limit or a plus-one with an email. Assert it with `std.debug.assert`. Releases are built `ReleaseSafe`, so assertions stay on in production and a failed one stops the process.
+- **An operating error** is the world failing, such as a dropped connection or a full scratch buffer. Return it as a Zig error and handle it at the shell: a 500 for a request, a retry on the next tick for the outbox, a non-zero exit for a command.
+- **A refusal or bad input** is expected, such as a wrong code or a name that is too long. Return it as an `Outcome` or as field errors. Never assert on anything a guest or a file can control.
+
+Rules:
+
+- Assert arguments at the top of a function and the result before returning it. Aim for two assertions per function in core.
+- Assert the same property on both sides of a boundary: before `db/apply.zig` writes a row and after `db/load.zig` reads it.
+- Write one condition per assertion, and write an implication as `if (a) assert(b);`.
+- Handle every error. No `catch {}`. `catch unreachable` needs a comment that proves the error cannot happen.
+- A `switch` on a tagged union or enum lists every case and has no `else`, so adding a variant fails to compile until each switch handles it.
+
+## Zig style here
+
+Follow the Zig style guide and `zig fmt`. On top of that:
+
+- Types are `TitleCase`, functions are `camelCase`, and variables, fields and files are `snake_case`.
+- Put units and qualifiers last, most significant word first: `timeout_ms_max`, `plus_ones_count`, `name_bytes_max`. Do not abbreviate.
+- Name an allocator for what it is: `gpa` or `scratch`, never `allocator`.
+- Stored counts and sizes use the smallest explicit integer that holds their limit, such as `u8` or `u32`. Use `usize` only to index a slice.
+- Ids, tokens and timestamps are distinct types, such as `const GuestId = enum(i64) { _ };`, so one cannot be passed where another is expected.
+- A function taking two arguments of the same type takes an options struct instead, so the call site names them.
+- A function is at most 70 lines, and a line at most 100 columns.
+- Keep branching in the parent function and straight-line work in helpers.
+- Declare a variable where it is first used, and `const` unless it changes.
+- In a struct, fields come first, then nested types, then `init` and `deinit`, then other methods.
+- Use `comptime` to check, as the view struct check does. Do not build generic machinery before two callers need it.
+- Comments say why. Each test starts with a line saying what it shows.
+
+## Coming from functional programming
+
+The design is a functional core with an imperative shell, written in plain Zig. These are the translations to use:
+
+- A sum type is a `union(enum)`, and pattern matching is an exhaustive `switch`.
+- `Maybe` is an optional, `?T`.
+- `Either` splits in two. A failure of the machine is an error union, `!T`. A domain result with several shapes is a tagged-union `Outcome`.
+- An effect is an `Action` value returned to the shell. The absence of an `Io` argument is the proof that a function has none.
+- `map`, `filter` and `fold` are `for` loops over a slice, writing into a caller's buffer. Do not pass closures or function pointers to imitate them.
+- Recursion is a loop with a bound.
+- Immutable data is `const`, values passed by value, and `*const` for anything over 16 bytes. Filling a buffer the caller owns is still pure.
+- A persistent data structure is a plain struct or array. To "update" one, write the new value.
+- A newtype is a distinct struct or a non-exhaustive enum.
+- A type class is a `comptime` parameter, used only when two real callers need it.
+
+## Tests
+
+[Testing](design.md#testing) lists the levels and what each must cover. When writing tests:
+
+- A pure function gets example tests next to it, in the same file.
+- A pure module that parses, renders or decides gets a fuzz target with a stated property. Add its row to the fuzz target table in the design.
+- An input the fuzzer fails on goes into that module's `fuzz_corpus/` and into the test's corpus, in the same change as the fix.
+- Work out expected values by hand or from the rule in the design, never by running the code under test.
+- Test through the public function, and assert on outcomes and actions. Do not assert on private helpers or call order.
+- Test both sides of every limit: at the maximum it succeeds, one above it is refused.
+- Database code is tested against the real local Postgres. Do not write a fake database.
+- A bug fix comes with one test that fails without the fix.
+
+## The edit loop
+
+Keep a build running while you work, with incremental compilation and watch mode on:
+
+```
+zig build test -fincremental --watch
+```
+
+- `--watch` rebuilds and reruns the step each time a source file changes. `-fincremental` recompiles only what the edit touched, so a rebuild takes milliseconds instead of a full compile. Both work with any step: `test`, `lint`, `test-db`, or the default build.
+- Use them wherever the machine supports them. Both were checked with Zig 0.17.1 on x86-64 Linux. Incremental compilation needs Zig's own code generator, so it applies to Debug builds and not to the `ReleaseSafe` builds that fuzzing and releases use.
+- An agent starts the watch in the background with its output sent to a file, reads that file after each edit, and stops the watch before handing in.
+- If the build says incremental compilation is not supported for the target, or a rebuild gives a result a clean build does not, drop `-fincremental` and keep `--watch`. If watching fails too, run the step by hand. Say which you used when you hand in.
+- The loop is for speed while editing. The checks in the next section are run once more as plain commands, with neither flag, so stale incremental state cannot hide a failure.
+
+## Before handing in a package
+
+- `zig build test`, `zig build lint`, `wedding fuzz --runs 50K`, and, if the package touches them, `zig build test-db` and `wedding smoke` all pass.
+- Nothing under `core/` or `views/` takes an `Io` or an allocator.
+- Every new count, length and loop has a limit in `core/limits.zig`.
+- The package's "Done when" in the design holds, and you ran what it describes.
+- If the code had to differ from the design or from this file, the document is updated in the same change and says why.
+
+## How a package is run
+
+Three kinds of agent thread build the site: one coordinator for the whole project, and one implementer and one reviewer for each package.
+
+- **The coordinator** dispatches the other two, owns version control, and talks to the owner. It runs packages one at a time in number order, and starts the next only when the current one is committed.
+- **The implementer** runs on Opus and gets specific instructions for one package. It builds only that package and leaves its work as uncommitted files in the working copy. The same thread fixes whatever the review finds, so a package never has a second implementer.
+- **The reviewer** runs on Fable. It reads the package's diff against both documents, looking for bugs and for breaks of the rules in this file. It is not told what the implementer concluded, and it changes no files. The same thread reviews each round of fixes, so a package never has a second reviewer.
+
+One package goes through these steps:
+
+1. The coordinator starts an empty jj change for the package and dispatches the implementer.
+2. The implementer reports what it built, the command and output for each "Done when" check, every difference from the documents, and what it could not verify.
+3. The reviewer reviews. Its findings go back to the implementer, and the fixes go back to the reviewer, until a review comes back clean.
+4. The coordinator runs the hand-in checks itself, as plain commands.
+5. The coordinator commits the package as one jj change, pushes the `impl` bookmark, and checks CI on its pull request.
+
+Rules that hold throughout:
+
+- Only the coordinator runs a `jj` or `git` command that changes state. `main` moves only when the owner says so.
+- A wrong detail about a Zig or library API is corrected in the documents in the same change and reported. Anything that changes behaviour, the schema, a route, a dependency or the repository layout stops the package until the owner decides.
+- Everything that runs locally is finished before any infrastructure is created. No agent creates an AWS resource, sends a text or an email to a real person, or uses a real API key without the owner asking for that step.
+
+Some "Done when" checks need the owner, because they need a Mac, a real account or a real person. A package is committed without them, and they stay on this list until the owner has run them:
+
+| Package | Check |
+| --- | --- |
+| 0 | A deliberately broken property makes `wedding fuzz` fail on a Mac. |
+| 5 | On a Mac, a test round holding only the couple receives its texts. |
+| 6 | With a real Resend API key, a queued row arrives in an inbox once. |
+| 7 | Everything in its "Done when": it all needs the AWS account, the DNS records and a deployed server. |

@@ -1,0 +1,931 @@
+# Wedding site design
+
+A small server-rendered site for a wedding on October 14, 2027. Invited guests open a link texted to them, save the date with their email, download a calendar event, and RSVP for their party. The couple imports the guest list, texts the links and reads the answers with a command-line tool.
+
+This document is the contract for implementation. Each [work package](#work-packages) can be built and verified on its own by a separate agent. When the code and this document disagree after a package lands, update the document in the same change.
+
+[implementing.md](implementing.md) holds the rules every implementer follows: purity, memory, limits, assertions and tests. Read it before starting a package.
+
+## At a glance
+
+| Area | Decision |
+| --- | --- |
+| Language | Zig 0.17.1 for everything, tooling included. No shell scripts |
+| Binaries | `wedding-server` and `wedding-release` are deployed. `wedding`, the operator and development tool, never is |
+| Pages | Server-rendered HTML with htmx 4.0.2. No client framework, no JSON API |
+| JavaScript | Minimal: htmx, and one small script that shows times in the viewer's zone |
+| Code shape | A pure core that decides, thin shells that load and apply. Changes are data |
+| Memory | Sized from fixed limits and acquired at start-up, plus one bounded scratch buffer per request |
+| Testing | Example tests, fuzzing and a model for the pure core. Real Postgres for the rest |
+| Time | Every stored time is UTC without a zone. Zones belong to whoever is reading |
+| Database | PostgreSQL 18 on RDS, in private subnets, over TLS |
+| Hosting | One EC2 server running Caddy for HTTPS and the app. Roughly $27 a month |
+| Domain | `wedding.jaredramirez.omg.lol`, with DNS at omg.lol |
+| Email | Resend, through a database outbox |
+| Guest list | Imported from the couple's CSV. Nobody signs up |
+| Access | A personal link by text for the first visit, then email and a six-digit code |
+| Deploys | From CI, with migrations as their own step before the new version starts |
+
+What a guest does:
+
+1. Gets a text from the bride or the groom with a personal link.
+2. Opens it, sees their name and the date, and enters their email. That signs them in, sends a confirmation, and offers the calendar event.
+3. RSVPs for their whole party: attendance and dietary need for each listed person, plus-ones up to the party's limit, and a message to the couple.
+4. Comes back on any device by entering their email and the code sent to it.
+5. After their round's RSVP-by date, sees their answers read-only.
+
+What the couple does:
+
+1. Keeps the guest list as a CSV and imports it.
+2. Opens round 1, and each sends the texts to their own guests from their own Mac.
+3. Reads reports, and fixes mistakes with commands.
+4. After round 1 closes on April 14, 2027, trims round 2 to the seats left, then opens and sends it.
+
+The work comes in two milestones. Milestone 1 is working bones: every flow above, deployed, on plain pages. Milestone 2 is the look and feel, and starts only when milestone 1 is done.
+
+Not planned: a gift registry, and email sent in bulk.
+
+## Architecture
+
+```diagram
+┌────────────────────────────┐
+│ Browser                    │
+│  HTML, CSS, htmx 4         │
+└─────────────┬──────────────┘
+              │ HTTPS
+┌─────────────▼──────────────────────────────┐
+│ EC2 server                                 │
+│                                            │
+│  Caddy            certificate, proxy       │
+│    │ HTTP, 127.0.0.1:8080                  │
+│    ▼                                       │
+│  wedding-server   http.zig server          │
+│                   outbox worker thread     │
+└───────┬──────────────────────────┬─────────┘
+        │ pg.zig pool, TLS         │ HTTPS, queued email
+        ▼                          ▼
+┌───────────────┐          ┌───────────────┐
+│ RDS Postgres  │          │ Resend API    │
+└───────────────┘          └───────────────┘
+```
+
+Caddy is the only process on the public ports. It holds the certificate and forwards requests to the app over localhost.
+
+`wedding-server` is one process with two jobs that share a connection pool. The HTTP server handles each request: `dispatch` loads the session and guest, checks the origin of anything that is not a GET, and calls the route handler. The outbox worker is one background thread that sends queued email.
+
+The server keeps no state. Everything worth keeping is in RDS, so restarting the app or replacing the server loses nothing.
+
+Three binaries come out of one `build.zig`:
+
+| Binary | Runs | Does |
+| --- | --- | --- |
+| `wedding-server` | On the server, always | Serves the site and runs the outbox worker. It has no subcommands. |
+| `wedding-release` | On the server, during a deploy | `migrate`, `sync-env` and `activate`. |
+| `wedding` | On the couple's machines and in CI | Operator commands, the local database, lint, fuzzing and the smoke test. |
+
+## Stack
+
+| Piece | Choice | Notes |
+| --- | --- | --- |
+| Language | Zig 0.17.1 | The nixpkgs revision in `nix/flake.lock` provides it. |
+| HTTP server | [http.zig](https://github.com/karlseguin/http.zig) at `a62b4fcc57` | HTTP/1.1 only and no TLS, so it sits behind Caddy. |
+| Postgres client | [pg.zig](https://github.com/karlseguin/pg.zig) at `e3e9bed61e` | Pooled, with the SCRAM-SHA-256 login RDS uses. Its TLS needs OpenSSL and is marked experimental; see [Database](#database). |
+| Database | PostgreSQL 18 | RDS in production, nixpkgs 18.7 locally. |
+| Templates | None. `@embedFile` and `std.fmt` | See [Rendering HTML](#rendering-html). |
+| Browser library | [htmx](https://htmx.org) 4.0.2 | Vendored at `static/vendor/htmx-4.0.2.min.js`, never loaded from a CDN. |
+| Email | [Resend](https://resend.com) HTTP API | Called with `std.http.Client`. |
+| HTTPS | Caddy 2 | Gets and renews Let's Encrypt certificates on its own. |
+
+Both Zig dependencies are pinned in `build.zig.zon` to the commits above. Their READMEs say Zig 0.17.0, and both were built together on 0.17.1 at those commits.
+
+Agents tend to write older Zig and older htmx from memory. Check every `std` call against the [0.17.1 standard library docs](https://ziglang.org/documentation/0.17.1/std/) and the two READMEs. For htmx, see [htmx conventions](#htmx-conventions).
+
+Facts that shape the code, checked against the 0.17.1 source and the library READMEs:
+
+- `main` receives `std.process.Init`. Servers and pools take its `io`: `httpz.Server(void).init(init.io, allocator, ...)` and `pg.Pool.init(io, allocator, opts)`. The TLS example in pg.zig's README still shows the older call without `io`.
+- The clock and randomness are part of `std.Io`. The current time is `std.Io.Timestamp.now(io, .real)`, in nanoseconds, and secure random bytes come from `io.randomSecure(&buf)`. `std.time.timestamp` and `std.time.microTimestamp` no longer exist.
+- A type prints through its own `format(self, w: *std.Io.Writer)` method only with the `{f}` specifier.
+- http.zig passes a per-request context to handlers when the app type defines `dispatch`. Use it for the session.
+- `req.formData()` returns nothing unless `request.max_form_count` is set in the server config. Set it to 64.
+- Request header names are lowercase: `req.header("hx-request")`.
+- `req.cookies().get(name)` reads a cookie and `res.setCookie(name, value, opts)` writes one.
+- `httpz.testing` builds a request and captures the response for handler tests.
+- pg.zig reads strictly by type: `integer` as `i32`, `bigint` as `i64`, and `timestamp` as `i64` microseconds since the Unix epoch, which is also how it is bound.
+- `row.to(T, .{ .map = .name })` fills a struct by column name and needs the `column_names` query option.
+- When a query fails with `error.PG`, the details are on `conn.err`.
+- pg.zig's TLS modes are `off`, `require` and `verify_full`. There is no mode that checks the certificate but not the host name.
+- http.zig's `req.arena` and `res.arena` are a thread-local buffer of `thread_pool.buffer_size` bytes that falls back to the heap when full.
+- A fixed-capacity list is `std.ArrayList(T).initBuffer(buffer)` filled with `appendBounded`. `std.BoundedArray` no longer exists.
+
+## Code structure
+
+Everything that decides something is pure, and everything that touches the world is thin. This is what makes the [testing](#testing) plan possible.
+
+| Layer | Directory | Does | May touch |
+| --- | --- | --- | --- |
+| Core | `src/core/` | Parses, validates and decides | Nothing: no I/O, no clock, no randomness, no database types |
+| Views | `src/views/` | Turns view structs into HTML and email bodies | Nothing |
+| Database | `src/db/` | Loads state and applies actions. All SQL is here | Postgres |
+| Shells | `src/server/`, `src/release/`, `src/tools/` | Connect requests and commands to the layers above | Everything |
+
+### One shape for every change
+
+Every handler and every operator command that changes data has the same five steps:
+
+1. **Parse.** `core/forms.zig` turns form fields, or `core/csv.zig` turns a file, into typed input or a list of errors.
+2. **Load.** `db/` reads the state the decision needs into plain structs, in a transaction. It locks the party's row when the decision depends on state it changes, such as the plus-one count.
+3. **Decide.** A core function takes the state, the input and the current time, and returns actions and an outcome.
+4. **Apply.** `db/apply.zig` performs the actions in the same transaction.
+5. **Render.** `views/` turns the outcome into HTML, or the tool prints it.
+
+Adding a plus-one, for example:
+
+```zig
+// core/plus_ones.zig
+pub fn decideAdd(party: PartyState, input: AddPlusOne, now: Timestamp) Decision
+
+pub const Decision = struct {
+    actions: [limits.actions_per_decision_max]Action = undefined,
+    actions_count: u8 = 0,     // one .add_plus_one, or none
+    outcome: Outcome,          // .added, .at_limit, .round_closed, .name_taken
+};
+```
+
+A handler holds no rules of its own. If it has an `if` about guests, rounds or limits, that `if` belongs in core.
+
+### Actions as data
+
+Zig has no effect system. The nearest thing is `std.Io`, an interface that a test could replace, but the standard library ships only the real implementation and one that fails every call, and pg.zig has no fake connection. So this design gets the useful part of an effect system another way: every change is a value. `core/actions.zig` defines them as one tagged union: set an email, create a session, revoke unverified sessions, queue an email, set an RSVP, add or remove a plus-one, create a party or guest, set a round's dates, and so on.
+
+Actions have two interpreters:
+
+- `db/apply.zig` runs them against Postgres.
+- `core/model.zig` runs them against plain structs in memory.
+
+That gives three things. Decisions are tested with no database. A dry run of any command is the list of actions, printed. And the two interpreters can be run side by side on the same actions and compared, which checks the SQL against a model that is simple enough to read.
+
+### Rules
+
+[implementing.md](implementing.md) has the full rules. These are the ones the structure depends on:
+
+- Core and views take no allocator. Memory is sized from `core/limits.zig` and acquired at start-up, and each request gets one fixed scratch buffer.
+- Core functions take the current time and any random bytes as arguments. In Zig 0.17 the clock, randomness and all I/O go through an `std.Io` value, so a function that is not handed one cannot reach any of them. Nothing in `core/` or `views/` takes an `Io`.
+- `core` and `views` are their own modules in `build.zig`, built without http.zig or pg.zig, so importing either from them fails to compile.
+- A view struct already says what to show, such as `can_add_plus_one: bool`. Core computes it, and the template only reads it.
+- All tooling is Zig. A command may start another program, such as `aws`, `postgres` or `osascript`, but anything with a branch or a loop is written in Zig. The only commands outside Zig are single lines in the workflow files and in cloud-init.
+
+### The pure subsystems
+
+| Module in `core/` | A pure function from | To |
+| --- | --- | --- |
+| `forms.zig` | Form fields | Typed input, or errors by field |
+| `email_address.zig`, `phone.zig` | Text | A normalised value, or an error |
+| `token.zig` | Random bytes | Invite tokens, session tokens and login codes, and their hashes |
+| `claim.zig`, `login.zig`, `rsvp.zig`, `plus_ones.zig`, `member_email.zig` | State, input, time | Actions and an outcome |
+| `rate_limit.zig` | Counts in a window, time | Allow or deny |
+| `outbox.zig` | Unsent rows, today's sent count, time | The next row to send, or wait |
+| `ics.zig` | The event | The calendar file |
+| `csv.zig` | File bytes | Guest list rows, or errors by row |
+| `import_plan.zig` | Guest list rows, current state | Actions and warnings |
+| `migrate_plan.zig` | Embedded versions, applied versions | What to apply, or whether the server may start |
+| `invite_text.zig` | Message template, guest, link | The text to send |
+| `time.zig` | A timestamp | A calendar date in the event's zone, and back |
+| `model.zig` | State, actions | State |
+
+`views/` is pure in the same way: a view struct in, bytes out.
+
+## Repository layout
+
+```
+build.zig, build.zig.zon   three executables, the core and views modules, the test steps
+nix/flake.nix, flake.lock  dev shell: zig, postgresql, openssl, pkg-config, and the dev variables
+.envrc                     `use flake path:./nix`, for direnv
+design.md                  this file
+implementing.md            the rules every implementer follows
+AGENTS.md                  build and test commands, how to operate the site, pointers to both documents
+
+src/
+  config.zig               environment variables into one Config struct, for all three binaries
+  core/                    pure logic and limits.zig; see Code structure for the modules
+  views/                   pure rendering
+    html.zig               Html and Raw types, the escaper, the view struct check
+    layout.zig, landing.zig, auth.zig, rsvp.zig, email.zig
+    templates/             .html and .txt files, embedded at build time
+  db/                      all SQL
+    migrate.zig            applies db/migrations
+    load.zig               reads state into core structs
+    apply.zig              performs core actions in a transaction
+    reports.zig            read-only queries for the operator commands
+  server/                  wedding-server
+    main.zig, app.zig      start-up, RequestContext, dispatch, error pages
+    htmx.zig               request and response header helpers
+    static.zig             serves files under static/
+    mailer.zig             Resend client and outbox worker
+    routes/                public.zig, auth.zig, rsvp.zig
+  release/                 wedding-release
+    main.zig               migrate, sync-env, activate
+  tools/                   wedding
+    main.zig               picks the command
+    env.zig                dev and prod, and the tunnel to the production database
+    import.zig, reports.zig, changes.zig, send_invites.zig
+    invite_message.txt     the text guests receive
+    dev_db.zig             local Postgres with TLS
+    lint.zig               checks the rules in implementing.md that a program can check
+    fuzz.zig               runs the fuzzer and fails on what it finds
+    smoke.zig              drives a running server end to end
+
+db/migrations/             0001_init.sql, then one file per change
+static/                    css/, js/, img/, fonts/, vendor/
+sample/guests.csv          made-up guests for development and tests
+data/                      real guest lists and exports; ignored by git, never committed
+infra/                     OpenTofu, cloud-init, Caddyfile, systemd units
+.github/workflows/         ci.yml, nightly.yml, deploy.yml
+```
+
+## Data model
+
+`db/migrations/0001_init.sql` creates exactly this. Later changes go in new files; never edit a migration that has shipped.
+
+```sql
+create type rsvp_status as enum ('pending', 'yes', 'no');
+create type dietary     as enum ('none', 'gluten_free', 'vegetarian');
+create type inviter     as enum ('bride', 'groom');
+create type email_kind  as enum ('claim_confirmation', 'login_code');
+
+-- A wave of invitations. Its parties share one RSVP window.
+create table invite_rounds (
+  id             bigint generated always as identity primary key,
+  name           text not null unique,            -- 'Round 1'
+  opens_at       timestamp,                       -- null: not opened; its links do not work
+  rsvp_closes_at timestamp                        -- null: no deadline set yet
+);
+
+-- Created by the import, never by guests.
+create table parties (
+  id              bigint generated always as identity primary key,
+  label           text not null unique,           -- from the guest list; never shown to guests
+  round_id        bigint not null references invite_rounds (id),
+  max_plus_ones   integer not null default 0 check (max_plus_ones >= 0),
+  message         text not null default '',       -- note from the party to the couple
+  notes           text not null default '',       -- operator notes
+  rsvp_updated_at timestamp,                      -- null: never submitted
+  created_at      timestamp not null default (now() at time zone 'utc')
+);
+
+-- Listed guests come from the import. Plus-ones are added by their party.
+create table guests (
+  id                bigint generated always as identity primary key,
+  party_id          bigint not null references parties (id) on delete cascade,
+  name              text not null check (name <> ''),
+  is_plus_one       boolean not null default false,
+  invited_by        inviter,                      -- whose guest this is, and who texts them
+  phone             text check (phone ~ '^\+1[2-9][0-9]{9}$'),    -- US, E.164; read only by send-invites
+  invite_token      text unique check (invite_token ~ '^[A-Za-z0-9_-]{22}$'),  -- null: no phone, no link
+  invite_sent_at    timestamp,                    -- null: not texted yet
+  email             text unique check (email = lower(email)),     -- added by the guest
+  email_verified_at timestamp,
+  rsvp              rsvp_status not null default 'pending',
+  dietary           dietary not null default 'none',
+  created_at        timestamp not null default (now() at time zone 'utc'),
+  -- Every listed guest has an inviter; a plus-one has none.
+  check (is_plus_one = (invited_by is null)),
+  -- A plus-one exists only while attending, and never signs in.
+  check (not is_plus_one or (rsvp = 'yes' and phone is null and invite_token is null and email is null))
+);
+create index guests_party_id_idx on guests (party_id);
+create unique index guests_party_name_idx on guests (party_id, name) where not is_plus_one;
+
+create table sessions (
+  id           bigint generated always as identity primary key,
+  guest_id     bigint not null references guests (id) on delete cascade,
+  token_hash   bytea not null unique,             -- SHA-256 of the cookie value
+  verified     boolean not null,                  -- true only after a code was entered
+  created_at   timestamp not null,
+  last_seen_at timestamp not null,
+  expires_at   timestamp not null,
+  revoked_at   timestamp
+);
+create index sessions_guest_id_idx on sessions (guest_id);
+
+create table login_codes (
+  id          bigint generated always as identity primary key,
+  guest_id    bigint not null references guests (id) on delete cascade,
+  code_hash   bytea not null,                     -- HMAC-SHA256(SECRET_KEY, guest_id || ':' || code)
+  attempts    integer not null default 0,
+  created_at  timestamp not null,
+  expires_at  timestamp not null,
+  consumed_at timestamp
+);
+create index login_codes_guest_id_idx on login_codes (guest_id, created_at desc);
+
+create table email_outbox (
+  id           bigint generated always as identity primary key,
+  kind         email_kind not null,
+  to_email     text not null,
+  subject      text not null,
+  body_text    text not null,
+  body_html    text not null,
+  requested_ip text not null default '',          -- for rate limits
+  attempts     integer not null default 0,
+  last_error   text not null default '',
+  provider_id  text not null default '',          -- Resend's id once sent
+  created_at   timestamp not null,
+  sent_at      timestamp
+);
+create index email_outbox_unsent_idx on email_outbox (kind, id) where sent_at is null;
+create index email_outbox_to_idx on email_outbox (to_email, created_at desc);
+```
+
+Time:
+
+- Every time is a `timestamp` without time zone, holding UTC. In Zig it is `core.time.Timestamp`, microseconds since the Unix epoch. No column, struct or function argument carries a zone.
+- The app passes the current time into every query as a parameter. SQL calls `now()` only in the two `created_at` defaults above, written as `now() at time zone 'utc'`.
+- Zones exist only where a person reads or types a time: the browser, the calendar app, and the operator's terminal. See [Showing times](#showing-times).
+
+Other notes:
+
+- A listed guest needs no phone number and no email. A child is a row with a name, an inviter and nothing else.
+- The site never reads `phone`. It exists so `wedding send-invites` knows where to text each link, and so the couple can nudge people. All guests are in the US, so a number is ten digits, stored as `+1` and those digits.
+- `invite_token` is 16 random bytes, base64url-encoded. The import creates one for each listed guest with a phone number and never changes it. It is stored unhashed because `send-invites` has to rebuild the link, so treat a database dump like the guest list itself.
+- Emails are stored trimmed and lowercased. `core/email_address.zig` and `core/phone.zig` are the only places that normalise.
+- A new dietary choice is a migration that adds an enum value, and a label in the view.
+- The registry would add `registry_items` and `registry_claims (item_id, guest_id)` without changing anything above.
+
+### Migrations
+
+Migrations are an explicit step, never a side effect of starting the server.
+
+- `wedding-release migrate` creates `schema_migrations (version text primary key, applied_at timestamp)` if missing, takes a Postgres advisory lock, and applies each unrecorded file in `db/migrations/` in file-name order, each in its own transaction. The files are embedded in the binary at build time. It prints what it applied and exits non-zero on the first failure.
+- `wedding-release migrate --status` lists what is pending and changes nothing.
+- `wedding-server` only checks. If the database is missing a migration the binary was built with, it exits with a message that says to migrate. If the database is ahead of the binary, it starts.
+- Locally, `wedding dev-db` applies pending migrations with the same code.
+
+The database is ahead of the binary between the migrate and deploy jobs, and after a rollback. So every migration must leave the schema usable by the release before it: add columns and tables in one release, and remove what they replace in a later one.
+
+## Signing in
+
+A guest gets in with the link texted to them, once, and with their email from then on.
+
+### The invite link
+
+Each listed guest with a phone number has a personal link, `BASE_URL/i/<token>`.
+
+- `GET /i/:token` shows the landing page with the guest's name and a form asking for their email. It changes nothing, however often it is fetched, because message apps fetch a link to build its preview.
+- `POST /i/:token` with an email attaches it to the guest, creates an unverified session, and queues a confirmation email. The guest sees the calendar link and can RSVP at once. The response sets `HX-Replace-Url: /`, or redirects to `/` without htmx, so the token leaves the address bar.
+- If the guest already has an email, the page says the invitation is already set up and shows the sign-in form. It never shows the email.
+- A link whose round has not opened and a link that does not exist get the same 404 page, byte for byte.
+
+A listed guest without a phone number gets no link. Someone in their party adds their email on the RSVP page, and they then sign in with it. Guests who never sign in, such as children, need nothing.
+
+### Email and code
+
+The landing page has a sign-in form for returning guests.
+
+- `POST /login` with a guest's email creates a login code, queues it, and swaps in a code-entry form. For an email nobody has added, it says we do not know that address and to use the link from the text.
+- `POST /login/code` with the right code creates a verified session.
+- The first time a code is accepted for a guest, set `email_verified_at` and revoke every unverified session for that guest. The guest's own first device then needs a code once.
+
+### Sessions, codes and headers
+
+- The session cookie is `wedding_session`: 32 bytes from `io.randomSecure`, base64url-encoded, `HttpOnly`, `Secure` in production, `SameSite=Lax`, `Path=/`, 180-day lifetime. The database stores only its SHA-256.
+- Codes are six digits derived from `io.randomSecure` bytes. A code lasts 10 minutes and allows 5 wrong attempts. Compare hashes in constant time.
+- `dispatch` rejects any request that is not GET or HEAD unless its `Origin` header equals the origin of `BASE_URL`, including requests with no `Origin`. There are no CSRF tokens. Tests and the smoke test must send `Origin`.
+- Every response carries `Referrer-Policy: same-origin`, so a link that leaves the site never carries an invite link with it. Do not use `no-referrer`: browsers then send `Origin: null` on form posts, which the origin check rejects.
+
+### Rate limits
+
+Every limit guards an email send, so they are all counts over `email_outbox`. Invite tokens are 128 random bits and need no limit.
+
+| Limit | Value | Checked |
+| --- | --- | --- |
+| Login codes per email | 3 per 15 minutes, 10 per day | In the request |
+| Emails of any kind requested per IP | 10 per hour | In the request |
+| Confirmation emails per day | `EMAIL_DAILY_CAP` minus a reserve of 20 for login codes | By the outbox worker |
+| All emails per day | `EMAIL_DAILY_CAP` | By the outbox worker |
+
+A request over its limit gets status 429 and a message to try again later, and changes nothing. The worker counts rows sent since 00:00 UTC, when Resend's quota resets. A confirmation delayed by a cap goes out the next day; the guest is signed in regardless.
+
+The client IP comes from the `X-Forwarded-For` header set by Caddy, which can be trusted because the app listens only on localhost.
+
+### Accepted risks
+
+- A link works for whoever holds it. Someone who is forwarded a guest's text can attach their own email first. The guest then finds the invitation already set up and contacts the couple, who run `wedding unlink-email`.
+- `POST /login` reveals whether an email is in use.
+
+## Parties and RSVPs
+
+A party is the group one RSVP covers. Parties and their listed members come from the import, and guests cannot add, remove or rename listed members.
+
+Any signed-in member can edit the whole party, so one parent can answer for the other parent, the children and a plus-one in a single form:
+
+- Each listed member's attendance and dietary need: none, gluten-free or vegetarian.
+- The party's plus-ones, up to its limit.
+- The party's message to the couple. Anything the three dietary choices do not cover, such as an allergy, goes here.
+- An email for a listed member who has none, so that person can sign in themselves. Adding an email sends nothing to it. Any member can correct an email until a code has been accepted for it; after that it is fixed.
+
+These rules live in `core/`, one decide function for each kind of change; see [Code structure](#code-structure).
+
+### Plus-ones
+
+The guest list says how many plus-ones each person may bring. A party's limit, `parties.max_plus_ones`, is the total for its members, and any member can use it. A party with a limit of zero never sees the plus-one part of the form.
+
+- Adding a plus-one takes a name and a dietary need. Both are required, and the name must not match another member of the party.
+- A plus-one counts as attending from the moment they are added, and removing one deletes the row. The reports therefore count real people.
+- A plus-one does not sign in. Whoever brings them answers for them.
+- The limit is checked inside the transaction that adds the row, with the party's row locked, so two members adding at the same moment cannot exceed it.
+- If the list later lowers a limit below what a party has added, the import reports it and keeps their plus-ones.
+
+### Invite rounds
+
+Each party belongs to exactly one round, set by the list it was imported from. A round is in one of three states:
+
+| State | When | What its guests see |
+| --- | --- | --- |
+| Not opened | `opens_at` is null or in the future | Nothing. Their links have not been sent and would not work. |
+| Open | After `opens_at`, and before `rsvp_closes_at` if it is set | They can set up their invitation, download the calendar file and edit their RSVP. |
+| Closed | After `rsvp_closes_at` | They can sign in and see their answers, read-only, with a line on how to reach the couple. Every party-editing route returns 403. |
+
+An RSVP-by date means the end of that day in the event's zone, stored as UTC; see [Showing times](#showing-times).
+
+## Pages and routes
+
+Every state-changing route is a POST, so each form also works as a plain HTML form with JavaScript off.
+
+| Route | Who | What it does |
+| --- | --- | --- |
+| `GET /` | Anyone | Landing page: the save-the-date and the calendar link, with the sign-in form or the signed-in state. |
+| `GET /i/:token` | Anyone | The landing page for one guest, by name, with the form to add their email. |
+| `POST /i/:token` | Anyone | An email. Attaches it to the guest, signs in, queues the confirmation, and shows the calendar link and an RSVP button. |
+| `POST /login` | Anyone | An email. Known: queues a code and shows the code form. Unknown: says to use the texted link. |
+| `POST /login/code` | Anyone | An email and a code. On success, a verified session and a redirect to `/rsvp`. |
+| `POST /logout` | Signed in | Revokes the session, clears the cookie. |
+| `GET /save-the-date.ics` | Anyone | The calendar file. |
+| `GET /rsvp` | Signed in | The party's RSVP form while its round is open, or its answers read-only once the round has closed. Signed-out visitors are redirected to `/`. |
+| `POST /rsvp` | Signed in | Saves every listed member's attendance and dietary need, and the party's message, in one submit. |
+| `POST /party/plus-ones` | Signed in | A name and a dietary need. Adds a plus-one if the party is under its limit. |
+| `POST /party/plus-ones/:id` | Signed in | Changes a plus-one's name or dietary need. |
+| `POST /party/plus-ones/:id/remove` | Signed in | Removes a plus-one. |
+| `POST /party/members/:id/email` | Signed in | Sets or corrects a listed member's email while it is unverified. |
+| `GET /healthz` | Anyone | 200 when the database answers, 503 otherwise. |
+| `GET /static/*` | Anyone | Files under `static/`. |
+
+Every `/party` route checks that the guest in the path belongs to the session's party. A guest id from another party gets a 404.
+
+### htmx conventions
+
+- Write each form as a real form (`method="post"` and `action`) and add `hx-post`, `hx-target` and `hx-swap` on top.
+- A request with the `hx-request` header gets only the fragment that changed. Without it, the same request gets a 303 redirect on success, or the full page with errors on failure. `htmx.zig` holds the helper that decides.
+- Each fragment has one view function, and full pages call the same functions.
+- A failed validation returns status 422 with the form and its error messages. htmx 4 swaps 4xx responses by default; add no configuration for it.
+- After a code is accepted, respond with `HX-Redirect: /rsvp`.
+- htmx 4 differs from the version 2 most examples show: attribute inheritance is explicit (`hx-target:inherited`), events are named like `htmx:after:swap`, and extensions load by script tag with no `hx-ext`.
+
+### Rendering HTML
+
+Rendering is its own layer. A handler never writes HTML, and a view never decides anything.
+
+- Templates are `.html` files in `src/views/templates/`, embedded with `@embedFile` and printed with `std.fmt`. There is no template library. The compiler checks each template against its arguments, so a placeholder without a value, or a value without a placeholder, does not build.
+- Each page and each fragment has one view struct and one function, `render(w: *std.Io.Writer, view: View) !void`. Full pages call the fragment functions, so htmx responses and page loads cannot drift apart.
+- Loops and conditions are Zig in the render function, each iteration printing a smaller template. Templates hold markup and placeholders only.
+- Escaping is by type. `Html` wraps text and escapes it when printed. `Raw` wraps markup that another render function produced. A view struct may not hold a bare `[]const u8`: `views/html.zig` has a compile-time check that rejects one, and every view struct goes through it. Guest text therefore cannot reach a page unescaped.
+- Templates contain no inline CSS or script. Literal braces would have to be doubled, and neither belongs there.
+- Emails are views too (`views/email.zig`), with a text and an HTML version of each.
+- `views/layout.zig` writes the page shell: title, Open Graph tags so a shared link previews well, the stylesheet, and the two scripts.
+- Static URLs carry `?v=<build id>`, the commit hash set at build time, and `static.zig` serves them with a one-year cache lifetime.
+
+```zig
+// views/html.zig
+pub const Html = struct {
+    text: []const u8,
+    pub fn format(self: Html, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try escape(w, self.text); // & < > " '
+    }
+};
+
+// views/rsvp.zig
+const member_row = @embedFile("templates/member_row.html"); // <li>{f} <span>{f}</span></li>
+
+pub fn renderMember(w: *std.Io.Writer, view: MemberView) !void {
+    try w.print(member_row, .{ view.name, view.dietary_label });
+}
+```
+
+## Email
+
+Nothing sends email inside a request. A route inserts a row into `email_outbox` in the same transaction as the change that caused it. Two emails exist:
+
+- **Claim confirmation:** "you're on the list", the date, a link to the calendar file, and a link back to the site. It also lets a guest notice a mistyped address.
+- **Login code:** the six digits and how long they last.
+
+The outbox worker is a thread in `wedding-server`. Every few seconds it loads the unsent rows and today's count, and asks `core/outbox.zig` which row to send: the oldest with fewer than 5 attempts, login codes first, within the daily cap. Then it calls Resend:
+
+- `POST https://api.resend.com/emails` with `Authorization: Bearer <RESEND_API_KEY>` and a JSON body of `from`, `to`, `subject`, `html` and `text`.
+- Send a `User-Agent` header. Resend answers 403 without one.
+- Send `Idempotency-Key: outbox-<id>`, so a retry after a timeout cannot deliver twice.
+- On success, store Resend's `id` in `provider_id` and set `sent_at`. On failure, increment `attempts` and record `last_error`.
+
+`MAILER=log` replaces the Resend call with a line on standard output holding the recipient and the text body. Development and tests use it, and tests read codes straight from `email_outbox`.
+
+Sending from the couple's domain needs the SPF and DKIM records Resend provides. Its free plan allows 100 emails a day and 3,000 a month. If more than about 80 guests set up their invitations in one day, the remaining confirmations go out the next day; a paid month removes the daily limit.
+
+`server/mailer.zig` is the only module that knows the provider, so changing provider means replacing its send function.
+
+## The calendar file
+
+`core/ics.zig` turns `core/event.zig` into an iCalendar file with one event. It is a pure function with tests for:
+
+- CRLF line endings and folding of lines longer than 75 octets.
+- Escaping of commas, semicolons, backslashes and newlines in text.
+- An all-day event (`DTSTART;VALUE=DATE`, with `DTEND` the following day) when no time is set, which is the case until the couple fills it in, and a timed event in UTC (`DTSTART:20271014T230000Z`) otherwise.
+- A stable `UID`, so downloading it twice updates the event instead of duplicating it.
+
+The route serves it as `text/calendar; charset=utf-8` with `Content-Disposition: attachment; filename="save-the-date.ics"`. The landing page also offers an "Add to Google Calendar" link built from the same event data.
+
+## Look and feel
+
+Milestone 1 ships plain pages: semantic HTML and one small stylesheet that makes them legible on a phone. Milestone 2 designs them. These rules hold in both:
+
+- Pages are designed at phone width first.
+- The front end has no build step: plain CSS files served from `static/`.
+- `static/css/tokens.css` defines colours, type, spacing and motion durations as custom properties, and other stylesheets take those values only from the tokens.
+- Every flow works with JavaScript off, as plain forms and page loads.
+- Fonts are self-hosted. Images declare their width and height.
+
+### JavaScript
+
+The site loads two scripts and no others:
+
+- htmx, vendored.
+- `static/js/local-time.js`, a few lines that show times in the viewer's zone.
+
+Adding a third needs a reason that CSS and the server cannot cover, written down here first. There are no inline scripts.
+
+### Showing times
+
+Stored times are UTC and carry no zone. A zone is applied only where someone reads or types a time:
+
+- **Pages.** The server writes `<local-time datetime="2027-04-15T06:59:59Z">April 14, 2027</local-time>`. The text inside is the date in the event's zone, which is what a browser without JavaScript shows. `local-time.js` defines that element and replaces its text with the viewer's own date and time, using `Intl.DateTimeFormat`. Because it is a custom element, it also works on content htmx swaps in, with no event wiring.
+- **The calendar file.** Times are written in UTC, and each guest's calendar app shows them in its own zone.
+- **Operator commands.** They print and accept dates in the event's zone and convert at the edge.
+
+The event's zone is one fixed UTC offset in `core/event.zig`. Every date the site shows falls in daylight time, so one offset is correct for all of them.
+
+### Animation
+
+Animation is milestone 2 work, and it is CSS. htmx needs no script for any of it:
+
+1. **Plain CSS animations** for entrances and scrolling on the landing page.
+2. **Swap classes.** htmx adds `htmx-swapping` to the target before a swap, `htmx-added` to new nodes after it, and `htmx-settling` while they settle. `hx-swap="outerHTML swap:300ms"` holds the old content long enough to fade out. An element that keeps its `id` across an `innerHTML` or `outerHTML` swap transitions from its old attributes to its new ones.
+3. **View Transitions.** `hx-swap="outerHTML transition:true"` turns one on for a swap, and `<meta name="htmx-config" content='{"transitions":true}'>` for all of them. A swap that uses a view transition skips the swap classes, so each swap uses one technique or the other.
+
+A celebration, such as confetti after a yes, is markup in the swapped-in fragment with a CSS animation on it. Everything beyond a simple fade is disabled under `prefers-reduced-motion: reduce`.
+
+## Configuration
+
+All configuration is environment variables, read once in `config.zig`. A missing required variable stops start-up with a message naming it.
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | Yes | Postgres URL, including `sslmode`. In production it points at the RDS endpoint with `sslmode=verify-full`. |
+| `DATABASE_CA_FILE` | With `sslmode=verify-full` | Path to the certificate bundle that signs the database's certificate. |
+| `BASE_URL` | Yes | Public origin, such as `https://wedding.jaredramirez.omg.lol`. Used in links and the origin check. |
+| `SECRET_KEY` | Yes | At least 32 random bytes, hex. Keys the login code hashes. |
+| `LISTEN_PORT` | No | Default 8080. The server binds to 127.0.0.1 only. |
+| `MAILER` | No | `resend` or `log`. Default `log`. |
+| `RESEND_API_KEY` | With `MAILER=resend` | |
+| `EMAIL_FROM` | With `MAILER=resend` | Such as `Names <hello@example.com>`. |
+| `EMAIL_DAILY_CAP` | No | Default 100, Resend's free daily quota. |
+| `COOKIE_SECURE` | No | Default true. Set false for local HTTP. |
+
+`wedding-release` takes `--env-file <path>`, which loads variables from a file first. The service gets `/etc/wedding/env` from systemd, and the deploy's commands pass it with this option.
+
+Event content is not configuration. It lives in `core/event.zig` and changes with a deploy.
+
+The process logs one line per request to standard output: method, route pattern, status, duration and guest id. It logs the pattern, such as `/i/:token`, and never the raw path, because an invite link carries its token in the path. It also logs each outbox send and every start-up step. It never logs names, email addresses, phone numbers, invite tokens, codes, cookie values or form bodies.
+
+## Local development
+
+The whole site runs on a laptop with no network and no AWS account.
+
+1. `nix develop path:./nix`, or direnv, enters the dev shell: Zig, Postgres, OpenSSL, and the environment variables below. The flake lives in `nix/` and is addressed by path because this repository uses git's SHA-256 object format, which Nix 2.34 cannot open, so a plain `nix develop` fails. A path flake is copied whole into the world-readable Nix store, and keeping it in its own directory keeps `data/` and `.dev/` out of that copy.
+2. `zig build` produces the three binaries in `zig-out/bin/`.
+3. `wedding dev-db` starts a Postgres cluster in `.dev/postgres/`, which git ignores, with TLS on and its own certificate authority. It applies pending migrations. On first run it imports `sample/guests.csv`, a committed list of made-up guests, and opens its first round. `wedding dev-db stop` stops it and `wedding dev-db reset` starts again from nothing.
+4. `zig build run` starts `wedding-server` on `http://localhost:8080`.
+5. `wedding link dev "Rivera household" "Ana Rivera"` prints an invite link to open. Emails and login codes appear in the server's output, because `MAILER=log`.
+
+The dev shell sets:
+
+| Variable | Value |
+| --- | --- |
+| `DATABASE_URL` | The local cluster on port 54329, with `sslmode=verify-full` |
+| `DATABASE_CA_FILE` | `.dev/postgres/ca.crt` |
+| `BASE_URL` | `http://localhost:8080` |
+| `COOKIE_SECURE` | `false` |
+| `MAILER` | `log` |
+| `SECRET_KEY` | A fixed development value |
+
+CI uses the same shell and the same `wedding dev-db`, so a test that passes locally runs the same way there.
+
+## Operating the site
+
+The couple reads and changes data with the `wedding` tool on their own machines, usually by asking an agent. `AGENTS.md` lists every command, what it is for, and the rules below, so an agent can answer "how many people have said yes?" or "open round 2" without reading this document.
+
+### Environments
+
+Every operator command takes `dev` or `prod`. `src/tools/env.zig` holds what each needs that is not secret: the site's base URL, the AWS region, and the names of the server and the database.
+
+- `dev` connects to the local development database.
+- `prod` has no public address, and the tool is never installed on the server. The command starts a Systems Manager port-forwarding session through the app server to RDS, reads the database password from Parameter Store, runs, and closes the session. Who may do this is decided by AWS: it needs the AWS CLI, its Session Manager plugin, and the operator's own AWS login. There is no SSH and no shared password. The connection is encrypted but skips the host-name check, because the local address does not match the database's certificate.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `wedding report <env>` | Per round: parties, listed guests, how many have set up their invitation, yes, no and pending counts, plus-ones added against plus-ones allowed, and a count for each dietary need. |
+| `wedding parties <env> [--round <name>]` | Every party with its members, plus-ones, answers, dietary needs and message. |
+| `wedding unclaimed <env> [--invited-by <bride\|groom>]` | Guests in open rounds who were texted and have not set up their invitation, with phone numbers, for a nudge. |
+| `wedding link <env> <party> <name>` | A guest's link, for someone who lost the text. |
+| `wedding outbox <env>` | Emails waiting or failing, and how many were sent today. |
+| `wedding query <env> "<select ...>"` | Any read-only question the reports do not answer. Prints one JSON object per row. |
+| `wedding export <env>` | One CSV row per guest, plus-ones included, written under `data/exports/`. |
+| `wedding import <env> <file.csv> [--apply]` | Reconciles a guest list with the database. |
+| `wedding send-invites <env> <round> [--invited-by <bride\|groom>] [--send]` | Texts guests in a round their links, from a Mac. |
+| `wedding round <env> <name> [--open <date>] [--rsvp-by <date>] [--apply]` | Opens a round or sets its RSVP-by date. |
+| `wedding move-party <env> <party> <round> [--apply]` | Moves a party to another round. |
+| `wedding unlink-email <env> <email> [--apply]` | Removes a guest's email and sessions, so the right person can use the link. |
+| `wedding reset-invite <env> <party> <name> [--apply]` | Clears a guest's sent time, so the next send texts them again. |
+| `wedding set-rsvp <env> <party> <name> <yes\|no\|pending> [--apply]` | Changes a listed guest's answer, for someone who phones after their round closed. |
+| `wedding plus-one <env> <party> <add\|remove> <name> [--dietary <need>] [--apply]` | Adds or removes a plus-one on a party's behalf. |
+| `wedding tunnel prod` | Holds the tunnel open and prints the local port, for a database client. |
+
+Rules, enforced by the commands and repeated in `AGENTS.md`:
+
+- Read commands run inside a read-only transaction. That includes `query`, so no SQL passed to it can change anything.
+- A command that changes data works out its actions, prints them and stops. With `--apply` it performs them in one transaction and prints the rows it changed. The actions are the same data either way; see [Code structure](#code-structure).
+- `--apply` against `prod` also waits for the operator to type `prod`. An agent runs a production change only when the owner asked for that change in the same conversation.
+- `send-invites --send` texts real people. An agent runs it only when the owner asked for that round to be sent in the same conversation, and after showing them the dry run.
+- Guest data stays out of git. `data/` is ignored, and guest names, phone numbers, emails and invite links never go into commits, pull requests or issue text.
+- Dates typed into a command, such as `--rsvp-by 2027-04-14`, mean the end of that day in the event's zone. The command converts them to UTC before anything is stored.
+
+### Importing the guest list
+
+The list is a CSV kept under `data/`, with one row per listed guest:
+
+```
+round,party,name,phone,invited_by,plus_ones
+Round 1,Rivera household,Ana Rivera,(555) 010-1234,bride,1
+Round 1,Rivera household,Luis Rivera,555-010-5678,bride,
+Round 1,Rivera household,Mia Rivera,,bride,
+Round 2,Sam Okafor,Sam Okafor,555-010-9876,groom,1
+```
+
+- `party` groups rows into a party and becomes its label.
+- `phone` is optional. A guest with one gets a link. A party with no phone number at all can never get in, and the import warns about each one.
+- `invited_by` is `bride` or `groom`: whose guest this is, and so whose phone texts them.
+- `plus_ones` is how many plus-ones that person may bring; empty means none. The party's limit is the total over its rows. Here the Riveras may bring one plus-one between them, Mia is a child with no phone, and Sam may bring one.
+
+`wedding import` reconciles the file with the database:
+
+- Without `--apply` it prints what it would do: rounds, parties and guests to create, and phone numbers, inviters, rounds and plus-one limits to change.
+- It is safe to run again after editing the list. Parties are matched by label and guests by name within their party.
+- It creates an invite token for each listed guest who has a phone number and no token yet, and never changes a token, so links already sent keep working.
+- It never deletes, and never touches plus-ones that guests have added. It lists parties and guests that are in the database but no longer in the file; removing them is a separate, deliberate step.
+- It refuses the whole file, naming the rows, if a phone number or inviter is invalid or a party lists the same name twice.
+- A round it creates starts unopened, with no dates.
+
+### Sending the invitations
+
+`wedding send-invites` texts each guest their link through the Messages app on a Mac, so the texts come from a number the guests know. With `--invited-by`, each of the couple runs it on their own Mac for their own guests. Without it, one Mac texts everyone in the round.
+
+- It picks the listed guests in the round who have a phone number and no `invite_sent_at`, and refuses a round that has not opened.
+- It builds each text from `src/tools/invite_message.txt`, filling in the guest's first name and their link.
+- Without `--send` it prints every recipient and message, sends nothing and writes nothing.
+- With `--send` it hands each text to Messages by running `osascript`, records `invite_sent_at` for that guest straight away, and waits a few seconds before the next, so a run of similar texts does not look like spam. An interrupted run can be started again and skips everyone already texted.
+- Messages does not report delivery back, so "sent" means handed to Messages. After a run, look through the Messages app for texts marked as not delivered, reset those guests with `wedding reset-invite`, and run it again.
+- The function that calls `osascript` is passed in, and tests pass a stub, so the rest of the command is tested on Linux and in CI.
+
+Set-up on each Mac that sends, to be confirmed with a test round that holds only the couple before any real send:
+
+- A checkout of this repository, the dev shell, and an AWS login that can open the tunnel.
+- Messages is signed in to the Apple ID that should send the texts.
+- The iPhone has Text Message Forwarding turned on for that Mac. Without it the Mac sends iMessages only, and guests on other phones get nothing.
+- macOS asks once for permission for the terminal to control Messages.
+
+## Testing
+
+The pure layers get exhaustive treatment, because they hold every rule and need nothing to run. The thin layers get fewer tests, against a real Postgres.
+
+| Level | Command | Covers | Needs |
+| --- | --- | --- | --- |
+| Lint | `zig build lint` | The rules in implementing.md that a program can check: purity of `core/` and `views/`, where allocators appear, function and line length | Nothing |
+| Example tests | `zig build test` | `core/` and `views/` on hand-picked cases, plus every input a fuzz run ever failed on | Nothing |
+| Fuzz tests | `wedding fuzz` | `core/` and `views/` on generated input, each target checking a property | Nothing |
+| Model test | `wedding fuzz` | Generated sequences of guest and operator actions, with invariants checked after every step | Nothing |
+| Allocation-failure tests | `zig build test-db` | Every function that takes the request scratch, failing each allocation in turn | `wedding dev-db` |
+| Database tests | `zig build test-db` | `db/`, handlers through `httpz.testing`, the operator commands, migrations | `wedding dev-db` |
+| Smoke test | `wedding smoke` | The built server, end to end over HTTP | `wedding dev-db` |
+
+### Fuzzing
+
+A fuzz test is an ordinary test that hands a property to `std.testing.fuzz`. The fuzzer drives it through a `*std.testing.Smith`, which turns its input into typed values.
+
+```zig
+test "fuzz: escaped text contains no markup characters" {
+    try std.testing.fuzz({}, checkEscape, .{ .corpus = &.{ "<script>", "a&b", @embedFile("fuzz_corpus/escape-0001") } });
+}
+
+fn checkEscape(_: void, smith: *std.testing.Smith) !void {
+    var in_buf: [256]u8 = undefined;
+    const input = in_buf[0..smith.slice(&in_buf)];
+    var out_buf: [256 * 6]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out_buf);
+    try html.escape(&w, input);
+    for (w.buffered()) |c| try std.testing.expect(c != '<' and c != '>' and c != '"' and c != '\'');
+}
+```
+
+How it runs:
+
+- `zig build test` runs each fuzz test once per corpus entry and once on empty input. So every saved failure is replayed on every test run, with no fuzzer involved.
+- `zig build test --fuzz=<runs> -Doptimize=ReleaseSafe` searches for new failures. The limit counts runs, not seconds. A failing input is saved under `.zig-cache/f/`.
+- `wedding fuzz --runs <n>` wraps that command, for two reasons found while researching this design. The build was seen to exit 0 after the fuzzer found a failure, so the wrapper fails when the output reports one. And a Debug build of the fuzzer failed to start, so the wrapper always passes `ReleaseSafe`. It also copies each saved input into `src/**/fuzz_corpus/`, ready to commit and add to the test's corpus.
+- Both observations came from one sandbox. Package 0 confirms them on the CI runner and on a Mac, where Zig lists the fuzzer as supported but nobody has run it for this project.
+
+Fuzz targets, each with the property it checks:
+
+| Target | Property |
+| --- | --- |
+| `forms.zig` | Any set of fields parses or returns errors by field. A parsed value encodes back to fields that parse to the same value. |
+| `email_address.zig`, `phone.zig` | Normalising twice equals normalising once. An accepted phone number is `+1` and ten digits. |
+| `token.zig` | Decoding an encoded token returns the bytes. Any text decodes or is rejected. |
+| `csv.zig` | Rows written out and parsed again are the same rows. |
+| `ics.zig` | Every line is at most 75 octets and ends in CRLF. Unfolding and unescaping returns the event's text. |
+| `time.zig` | A timestamp converted to an event-zone date and back lands on the same day. |
+| `views/html.zig` | Escaped text contains none of `<`, `>`, `"`, `'`. |
+| Each view | Rendering any view struct succeeds, and the output is the same on every call. |
+| Each decision | Any state and input returns an outcome. A refusal carries no actions. |
+| `rate_limit.zig`, `outbox.zig` | Never allows a request over a limit. Never picks a sent row, never exceeds the cap, and picks login codes first. |
+| `import_plan.zig` | Applying a plan to the model and planning again yields no actions. No plan deletes. |
+| `migrate_plan.zig` | Each missing version is applied once, in order, and the server may start only when none is missing. |
+
+### The model test
+
+`core/model.zig` holds the whole state in memory and applies actions to it. The model test generates a sequence of steps: guests open links, add emails, sign in, RSVP, add and remove plus-ones; the operator imports, opens and closes rounds; time moves forward. Each step goes through the same decide function the site uses, and the actions go to the model. After every step these must hold:
+
+- No two guests share an email, and a verified email never changes.
+- A party never has more plus-ones than its limit allowed when they were added. Every plus-one is a yes with no email, phone or token.
+- A session belongs to a guest with an email. Once a code is accepted for a guest, that guest has no unverified session.
+- Nothing a guest does changes a party whose round is closed, or creates a session from a link whose round has not opened.
+- An import never removes a guest, changes a token, or touches a plus-one.
+
+### Database tests
+
+These run against the local Postgres, over verified TLS as production does, with `MAILER=log`.
+
+- **Each `db/` function** on its own.
+- **Agreement.** A few hundred action sequences from a fixed seed are applied by `db/apply.zig` to Postgres and by `core/model.zig` in memory. The state loaded back from Postgres must equal the model's. This is what lets the model stand in for the database everywhere else.
+- **Constraints.** The database itself refuses what core should never produce: a plus-one with an email, a second guest with the same email, an invalid phone number.
+- **Handlers**, through `httpz.testing`: sessions, the origin check, status codes, the htmx and plain-form paths.
+- **Operator commands**, with a stub in place of Messages.
+- **Migrations and the outbox worker.**
+
+Behaviour these tests must pin down, beyond what the pure tests cover:
+
+| Area | Must hold |
+| --- | --- |
+| Invite links | `GET /i/:token` changes nothing, however many times it is fetched. A link in an unopened round gets the same response as a link that does not exist, byte for byte. `POST /i/:token` refuses an email that belongs to another guest, and does not replace an email the guest already has. |
+| Codes and sessions | A code fails after expiry, after 5 wrong attempts, and after use. The first accepted code revokes that guest's unverified sessions and nobody else's. A POST without a matching `Origin` is rejected. |
+| Rate limits | Each limit blocks at its threshold and not one request before. |
+| RSVP | Two requests adding a plus-one at the same moment cannot exceed the limit. A `/party` route refuses a guest from another party. After a round closes, every party-editing route returns 403. |
+| Operator commands | A read command, `query` included, cannot change data. A command that changes data does nothing without `--apply`. `send-invites` sends nothing without `--send`, texts each guest once across two runs, honours `--invited-by`, and refuses an unopened round. |
+| Migrations | `migrate` applies each pending file once, and running it twice changes nothing. The server refuses to start when the database is missing a migration, and starts when the database is ahead. |
+| Outbox | It never sends a row twice, and stops at the daily cap. |
+
+### In CI
+
+| When | Runs |
+| --- | --- |
+| Every pull request and push to main | `zig build lint`, `zig build test`, `wedding fuzz --runs 50K`, `zig build test-db`, `wedding smoke` |
+| Every night | `wedding fuzz --runs 5M`, uploading any saved input |
+
+The run counts are starting points. Tune the first so the pull-request job stays under about two minutes.
+
+For any change to how a page looks, capture and inspect screenshots at phone and desktop widths, including the error and closed states.
+
+## Hosting
+
+One EC2 server runs Caddy and the app, and RDS runs Postgres. At on-demand prices that is roughly $27 a month, about half of it the database. All AWS resources are declared with OpenTofu in `infra/`.
+
+### Domain
+
+The site lives at `wedding.jaredramirez.omg.lol`, under the omg.lol address Jared already uses for other projects.
+
+- omg.lol hosts the DNS. It allows A, CNAME, MX and TXT records at any depth under `jaredramirez.omg.lol`, through its dashboard or its API.
+- The site needs one A record pointing at the server's Elastic IP. Resend needs the MX and TXT records it lists for the sending domain.
+- These records are added by hand, once, and `infra/README.md` lists them. The Elastic IP does not change when the server is rebuilt.
+- omg.lol is on the Public Suffix List, so browsers and Let's Encrypt treat `jaredramirez.omg.lol` as a domain of its own.
+
+### The server
+
+- A `t3.micro` instance (x86-64, 1 GB of memory) running Ubuntu 24.04, with an 8 GB disk and an Elastic IP, in a public subnet.
+- The security group allows ports 80 and 443 from anywhere and nothing else. There is no SSH; shell access goes through AWS Systems Manager.
+- Two systemd services: `caddy` and `wedding-server`. The app runs as its own unprivileged user, reads its environment from `/etc/wedding/env`, and restarts on failure.
+- A cloud-init file in `infra/` installs and configures all of this when the instance first boots. The server keeps no data, so replacing it is one command.
+
+### Database
+
+- RDS for PostgreSQL 18 on a `db.t4g.micro` with 20 GB of storage, in one availability zone.
+- It sits in two private subnets in different availability zones, which RDS requires, with no route to the internet and no public address. Its security group accepts port 5432 from the server's security group only.
+- The app connects with `sslmode=verify-full` against the RDS certificate bundle, which cloud-init downloads to the server. RDS keeps its default of refusing unencrypted connections.
+- OpenTofu generates the password and stores it in Systems Manager Parameter Store. It is never committed.
+- Automated backups are on with 7 days of retention, which allows a restore to any moment in that window. Deletion protection is on. Take a manual snapshot before the invitations go out and again before the wedding.
+- Package 7 is not done until someone has restored a snapshot into a scratch instance, compared guest counts, and deleted it. `infra/README.md` documents the steps.
+
+pg.zig marks its TLS support experimental, so there are two checkpoints. Package 2 runs the development database with TLS on, and the first task of package 7 is a verified connection from the deployed build to RDS. If either fails and a day of work does not fix it, back out with these changes and nothing else:
+
+1. Set `rds.force_ssl=0` in the database's parameter group and `sslmode=disable` in `DATABASE_URL`. Traffic then travels unencrypted between the server and the private subnets, inside our own VPC.
+2. Remove the OpenSSL options from `build.zig` and the TLS set-up from `dev_db.zig`.
+3. Record the change in this section.
+
+### HTTPS
+
+- Caddy's whole configuration is the domain name and `reverse_proxy 127.0.0.1:8080`, plus response compression.
+- On first start it asks Let's Encrypt for a certificate and proves control of the domain by answering a challenge on port 80. The A record must point at the Elastic IP before that. It renews the certificate on its own.
+- The certificate lives on the server's disk and deploys do not touch it. A rebuilt server requests a new one. Let's Encrypt issues at most five certificates a week for the same name, so use its staging service while the server set-up is still changing.
+- Caddy sets `X-Forwarded-For`, which the rate limits read.
+- Caddy's access log stays off, which is its default, because an invite link carries its token in the path.
+
+### Releases and deploys
+
+A release is a tarball named by commit hash that holds `wedding-server`, `wedding-release` and the `static/` directory. The `wedding` tool is not in it. The binaries link the system C library and OpenSSL dynamically, so CI builds them on an `ubuntu-24.04` runner, the same OS release and CPU architecture the server runs. They are built with `-Doptimize=ReleaseSafe`, so assertions stay on in production.
+
+`deploy.yml` runs on every push to the main branch. Each job needs the one before it:
+
+1. **test:** everything in [Testing](#testing) that runs on a pull request.
+2. **build:** builds the release and uploads it to an S3 bucket.
+3. **migrate:** on the server, downloads and unpacks the release into `/opt/wedding/releases/<hash>/`, then runs that release's `wedding-release sync-env`, which writes `/etc/wedding/env` from Parameter Store, and its `wedding-release migrate`. If it fails, the pipeline stops and the running version is untouched.
+4. **deploy:** on the server, runs the new release's `wedding-release activate`. It points `/opt/wedding/current` at the new release, restarts the service and polls `/healthz`. If the check fails, it points back at the previous release and restarts again.
+
+Jobs 3 and 4 run on the server through Systems Manager Run Command, each as a short, fixed list of single commands. Neither the server nor the database accepts connections from CI, so the server pulls the release from S3 and is the only place a migration can run from.
+
+CI authenticates to AWS with GitHub's OIDC provider. Its role can upload releases and send commands to this one instance, and nothing else. No access keys or SSH keys are stored anywhere.
+
+If a migration damages data, the fix is a point-in-time restore of the database to just before the migrate job.
+
+## Work packages
+
+Each package ends in a state that can be checked on its own. "Needs" lists what must have landed first. Every package follows [implementing.md](implementing.md) and is not done until `zig build lint` passes.
+
+Milestone 1, working bones. Pages are plain and unstyled beyond being legible on a phone.
+
+| # | Package | Needs | Done when |
+| --- | --- | --- | --- |
+| 0 | **Skeleton.** Move the flake into `nix/`, point `.envrc` at it, and replace Roc in it with `zig`, `postgresql`, `openssl` and `pkg-config`, keeping `aarch64-darwin`, and set the dev variables. `build.zig` with the three executables, the `core` and `views` modules, and both dependencies pinned. `wedding-server` with `config.zig`, `static.zig`, the layout view and `/healthz`. `core/limits.zig`, `wedding lint`, `wedding fuzz` and one real fuzz test. `AGENTS.md`, `ci.yml`, `nightly.yml`, and `data/` and `.dev/` in `.gitignore`. | Nothing | `zig build run` serves a placeholder page. CI runs lint, the example tests and the fuzz step. Lint rejects an allocator in `core/`. A deliberately broken property makes `wedding fuzz` fail on the CI runner and on a Mac, and its saved input then fails `zig build test`. |
+| 1 | **Core.** Every module in `core/`, with its example tests and fuzz targets, and the model test. | 0 | Every row of the fuzz target table exists and passes 5M runs, and the model test holds its invariants. Nothing in `core/` takes an `Io` or an allocator. |
+| 2 | **Database.** `0001_init.sql`, `db/migrate.zig`, `wedding-release migrate`, the server's start-up check, `db/load.zig` and `db/apply.zig`, `wedding dev-db` with TLS on, `sample/guests.csv`. | 1 | `zig build test-db` passes from an empty database over a verified TLS connection, the agreement test passes, migrating twice changes nothing, and the server refuses to start before migrating. |
+| 3 | **Signing in and save the date.** `app.zig` with dispatch, session loading and the origin check; `routes/auth.zig` and `routes/public.zig`; their views; rate limits; outbox inserts with `MAILER=log`; the calendar route; `local-time.js`; `wedding smoke`. | 2 | Locally, a guest opens a link, adds an email, downloads a calendar file that imports into Apple and Google Calendar, and signs in from a second browser with the code from the log. No token is left in the address bar. The smoke test passes, with JavaScript playing no part. |
+| 4 | **RSVP.** `routes/rsvp.zig` and its views: attendance, dietary needs, plus-ones, member emails, and the open and closed states of a round. | 3 | Two members of one party, signed in separately, see each other's edits; a party cannot exceed its plus-one limit; a closed round's page is read-only and its routes return 403. |
+| 5 | **Operator commands.** `src/tools/`: `env.zig` for `dev`, the import, the reports, the changes, `send-invites`, and the operating section of `AGENTS.md`. | 2 | Importing the sample list twice changes nothing the second time and keeps every token, dry runs write nothing, each report matches a seeded database, `query` cannot write, and with a stub sender two runs of `send-invites` text each guest once. On a Mac, a test round holding only the couple receives its texts. |
+| 6 | **Mailer.** Resend client, outbox worker, daily cap, retries. | 2 | With a real API key, a queued row arrives in an inbox once; with the cap set to 1, the second row waits. |
+| 7 | **Deploy.** OpenTofu for the server and RDS, cloud-init, Caddy, the DNS records, `deploy.yml`, `wedding-release sync-env` and `activate`, the `prod` environment and its tunnel in `env.zig` with the AWS tools added to the dev shell, the restore drill. | 0 | The deployed app reaches RDS over verified TLS, a push to the main branch reaches the public URL over HTTPS through the four jobs, a failing migration stops the pipeline, a failing health check rolls back, `wedding report prod` runs through the tunnel, and a snapshot has been restored into a scratch instance. |
+
+The packages are built one at a time, in number order, and each is reviewed before the next starts. Package 1 comes first after the skeleton, because everything else calls it. Packages 3, 5 and 6 depend only on package 2, and package 7 only on package 0, so they could run at the same time. They do not, because everything that runs locally is finished before any infrastructure is created, which puts package 7 last.
+
+Milestone 2, look and feel. It starts when milestone 1 is deployed and the couple has been through every flow on their own phones.
+
+| # | Package | Needs | Done when |
+| --- | --- | --- | --- |
+| 8 | **Look and feel.** Tokens, page styles, animation. | Milestone 1, and visual direction from the couple | Screenshots at phone and desktop widths are approved, and the site works with JavaScript off and with reduced motion. |
+
+## Open items
+
+All owned by Jared. None blocks milestone 1.
+
+| Open item | Blocks |
+| --- | --- |
+| Event content: names, time, venue, the event's UTC offset | Nothing. `core/event.zig` holds placeholders and an all-day event until it is known |
+| The wording of the invitation text | The first real send; `invite_message.txt` holds a placeholder until then |
+| Visual direction and which animations to build | Package 8 |
+
+## Ruled out
+
+Do not reopen these without new information.
+
+| Option | Why not |
+| --- | --- |
+| Roc with Joy, roc-pg and basic-webserver | roc-pg cannot use TLS or pool connections, Joy's full-stack templates are unreleased, and platform support for Roc 0.1.0 was unverified. |
+| Jetzig | Its main branch tracks Zig nightly builds. |
+| A template library | zmpl is the best of them: it escapes by default, has layouts and partials, and builds on 0.17.1. But it brings Jetzig's dependencies and passes data as untyped values. ztl and zts do not escape by default. Typed escaping with `std.fmt` gives the same safety with no dependency. |
+| A fake database, or a fake `std.Io`, for tests | Zig ships no deterministic `Io`, and pg.zig has no fake connection, so either would mean writing a stand-in for Postgres. Actions as data give the same isolation for far less. |
+| Build-time SQL checking | Zig has nothing that checks raw SQL at compile time. Every query gets a test against a real database instead. |
+| One binary for server and tools | The server should ship only what it runs. The tools reach production through a tunnel and never need to be on the server. |
+| A separate process for sending email | It adds a service, a unit and a deploy step. The queue is a table, so the worker can move to its own process later by changing only where its loop is started. |
+| Migrating at server start-up | A schema change should be a visible step that can fail on its own, before any new code runs. |
+| `timestamptz` columns | Every time is UTC by rule, so a zone in the database is one more thing that could disagree. |
+| JWT, or a session token in localStorage | Every request reaches Postgres anyway, database sessions can be revoked, and an `HttpOnly` cookie travels with page loads and cannot be read by scripts. |
+| An SMS provider | Needs an account and sender registration with carriers. Messages on the couple's Macs sends from numbers guests know. |
+| AWS SES | Needs a production-access request before it can mail guests. |
+| Admin pages | Commands are less to build and test, and the operator is an engineer working with an agent. |
+| Shell scripts | One language and one build. The tools share the app's core and database code, and are tested the same way. |
+| Postgres on the app server | Saves about $14 a month, but backups and restores would be ours to build and test, and the server could no longer be thrown away. |
+| App server in a private subnet behind a load balancer | It would also need a NAT gateway to reach Resend, S3 and updates. Together they add roughly $50 a month, and the guest data is already in a private database. |
