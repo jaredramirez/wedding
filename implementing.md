@@ -53,12 +53,14 @@ Everything else works in memory it was given:
 - When you want "a list of unknown size", the size is known: find the limit, or add one.
 
 ```zig
-// core/plus_ones.zig: no allocator, bounded output.
-pub const Decision = struct {
-    actions: [limits.actions_per_decision_max]Action = undefined,
-    actions_count: u8 = 0,
-    outcome: Outcome,
-};
+// core/actions.zig: no allocator, bounded output. Each decision's result is one of these.
+pub fn Decision(comptime Outcome: type) type {
+    return struct {
+        actions: [limits.actions_per_decision_max]Action = undefined,
+        actions_count: u8 = 0,
+        outcome: Outcome,
+    };
+}
 
 // server/mailer.zig: all memory acquired in init.
 pub const Outbox = struct {
@@ -155,7 +157,9 @@ The design is a functional core with an imperative shell, written in plain Zig. 
 
 - A pure function gets example tests next to it, in the same file.
 - A pure module that parses, renders or decides gets a fuzz target with a stated property. Add its row to the fuzz target table in the design.
-- An input the fuzzer fails on goes into that module's `fuzz_corpus/` and into the test's corpus, in the same change as the fix. `wedding fuzz` does the first and prints the `@embedFile` line for the second. A corpus entry written by hand is Smith input: a little-endian `u32` length, then the bytes.
+- An input the fuzzer fails on goes into that module's `fuzz_corpus/` and into the test's corpus, in the same change as the fix. `wedding fuzz` does the first and prints the `@embedFile` line for the second. A corpus entry written by hand is Smith input: a little-endian `u32` length, then the bytes. Write one with `state.fuzzInput`, which takes the choices the test reads, in order.
+- Every fuzz target's corpus holds at least one real input written by hand, with a comment saying what it is, so `zig build test` replays real cases and not only the empty input. The model test's corpus reaches every outcome of every decision, and a test fails when it stops doing so.
+- Only test code has a file-level `var`, and only for a test's state that is too large for the stack, such as the model test's `Model`. The test runner runs one test at a time and the fuzzer runs each test on one thread, so no two tests share it at once. Each test sets it before reading it.
 - Work out expected values by hand or from the rule in the design, never by running the code under test.
 - Test through the public function, and assert on outcomes and actions. Do not assert on private helpers or call order.
 - Test both sides of every limit: at the maximum it succeeds, one above it is refused.

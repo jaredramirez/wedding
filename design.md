@@ -124,6 +124,7 @@ Facts that shape the code, checked against the 0.17.1 source and the library REA
 - `std.Io.File.writer` writes at file offsets. Use `writerStreaming` for standard output and standard error, which may be a pipe or a shared file.
 - Zig unpacks dependencies into `zig-pkg/` in the project, which git ignores, as well as caching them under `~/.cache/zig/p`.
 - `Smith.slice` reads a little-endian `u32` length and then that many bytes, so a fuzz corpus entry is encoded the same way, such as `"\x08\x00\x00\x00<script>"`.
+- `@intFromEnum` and `@enumFromInt` are now `@backingInt` and `@fromBackingInt`, and `zig fmt` rewrites the old names to the new ones. The fuzzer runs each test on one thread (`lib/fuzzer.zig` uses `Io.Threaded.global_single_threaded`).
 
 ## Code structure
 
@@ -150,13 +151,23 @@ Adding a plus-one, for example:
 
 ```zig
 // core/plus_ones.zig
-pub fn decideAdd(party: PartyState, input: AddPlusOne, now: Timestamp) Decision
+pub fn decideAdd(
+    party: *const state.Party,
+    form: *const forms.PlusOneForm,
+    actor: state.Actor,        // .guest, or .operator, whom no round's dates refuse
+    now: Timestamp,
+) AddDecision
 
-pub const Decision = struct {
-    actions: [limits.actions_per_decision_max]Action = undefined,
-    actions_count: u8 = 0,     // one .add_plus_one, or none
-    outcome: Outcome,          // .added, .at_limit, .round_closed, .name_taken
-};
+pub const AddDecision = actions.Decision(AddOutcome);
+
+// core/actions.zig
+pub fn Decision(comptime Outcome: type) type {
+    return struct {
+        actions: [limits.actions_per_decision_max]Action = undefined,
+        actions_count: u8 = 0, // one .add_plus_one, or none
+        outcome: Outcome,      // .added, .at_limit, .name_taken, .round_not_open, .round_closed
+    };
+}
 ```
 
 A handler holds no rules of its own. If it has an `if` about guests, rounds or limits, that `if` belongs in core.
@@ -191,7 +202,7 @@ That gives three things. Decisions are tested with no database. A dry run of any
 | `token.zig` | Random bytes | Invite tokens, session tokens and login codes, and their hashes |
 | `claim.zig`, `login.zig`, `rsvp.zig`, `plus_ones.zig`, `member_email.zig` | State, input, time | Actions and an outcome |
 | `rate_limit.zig` | Counts in a window, time | Allow or deny |
-| `outbox.zig` | Unsent rows, today's sent count, time | The next row to send, or wait |
+| `outbox.zig` | The oldest unsent login codes and confirmations, today's sent counts, time | The next row to send, or wait |
 | `ics.zig` | The event | The calendar file |
 | `csv.zig` | File bytes | Guest list rows, or errors by row |
 | `import_plan.zig` | Guest list rows, current state | Actions and warnings |
@@ -199,6 +210,9 @@ That gives three things. Decisions are tested with no database. A dry run of any
 | `invite_text.zig` | Message template, guest, link | The text to send |
 | `time.zig` | A timestamp | A calendar date in the event's zone, and back |
 | `model.zig` | State, actions | State |
+| `state.zig` | | The ids, enums, rounds and parties the decisions share, a round's state at a time, and the rule that guests edit a party only while its round is open |
+| `operator.zig` | State, input, time | Actions and an outcome, for the operator's changes no guest makes: a round's dates, moving a party, unlinking an email, resetting an invite, and whom `send-invites` texts |
+| `actions.zig`, `event.zig` | | The `Action` union and the `Decision` that carries actions and an outcome; the event's content and zone |
 
 `views/` is pure in the same way: a view struct in, bytes out. It may import `core`, for its limits and later its types; `core` imports nothing of ours.
 
@@ -216,6 +230,7 @@ src/
   config.zig               environment variables into one Config struct, for all three binaries
   core/                    pure logic and limits.zig; see Code structure for the modules
     root.zig               the module's root, so nothing in core can import a file outside it
+    state.zig              the ids, enums, rounds and parties every decision shares
   views/                   pure rendering
     root.zig               the module's root, as in core
     html.zig               Html and Raw types, the escaper, the view struct check
@@ -385,6 +400,7 @@ Each listed guest with a phone number has a personal link, `BASE_URL/i/<token>`.
 - `POST /i/:token` with an email attaches it to the guest, creates an unverified session, and queues a confirmation email. The guest sees the calendar link and can RSVP at once. The response sets `HX-Replace-Url: /`, or redirects to `/` without htmx, so the token leaves the address bar.
 - If the guest already has an email, the page says the invitation is already set up and shows the sign-in form. It never shows the email.
 - A link whose round has not opened and a link that does not exist get the same 404 page, byte for byte.
+- A link keeps working after its round closes. A guest who never set up their invitation can still attach an email and sign in, and then sees their answers read-only. That claim sets their email and creates a session, and changes nothing else in the party. `core/claim.zig` holds the rule.
 
 A listed guest without a phone number gets no link. Someone in their party adds their email on the RSVP page, and they then sign in with it. Guests who never sign in, such as children, need nothing.
 
@@ -392,24 +408,28 @@ A listed guest without a phone number gets no link. Someone in their party adds 
 
 The landing page has a sign-in form for returning guests.
 
-- `POST /login` with a guest's email creates a login code, queues it, and swaps in a code-entry form. For an email nobody has added, it says we do not know that address and to use the link from the text.
+- `POST /login` with a guest's email creates a login code, queues it, and swaps in a code-entry form. For an email nobody has added, it says we do not know that address and to use the link from the text. An email whose guest is in a round that has not opened, such as after `wedding move-party`, gets the same answer.
 - `POST /login/code` with the right code creates a verified session.
 - The first time a code is accepted for a guest, set `email_verified_at` and revoke every unverified session for that guest. The guest's own first device then needs a code once.
+- Only a guest's newest code is valid. Creating a code ends every earlier one, expired or not, and wrong attempts count against the newest. A wrong code is not a refusal: it records the attempt.
+- A session whose guest is in a round that has not opened is treated as signed out and left unrevoked, so the guest sees nothing until the round opens and is signed in again when it does. `core/login.zig` holds this and the rules above.
 
 ### Sessions, codes and headers
 
 - The session cookie is `wedding_session`: 32 bytes from `io.randomSecure`, base64url-encoded, `HttpOnly`, `Secure` in production, `SameSite=Lax`, `Path=/`, 180-day lifetime. The database stores only its SHA-256.
-- Codes are six digits derived from `io.randomSecure` bytes. A code lasts 10 minutes and allows 5 wrong attempts. Compare hashes in constant time.
+- A request whose session signs its guest in sets the session's `last_seen_at` to now when it was last seen more than an hour ago, so a guest's visits write at most once an hour.
+- `POST /logout` revokes the session its cookie names and no other, so a guest signed in on two devices stays signed in on the other.
+- Codes are six digits derived from `io.randomSecure` bytes. A code lasts 10 minutes and allows 5 wrong attempts: once 5 are recorded, even by guesses that arrived together, the code is refused. Compare hashes in constant time.
 - `dispatch` rejects any request that is not GET or HEAD unless its `Origin` header equals the origin of `BASE_URL`, including requests with no `Origin`. There are no CSRF tokens. Tests and the smoke test must send `Origin`.
 - Every response carries `Referrer-Policy: same-origin`, so a link that leaves the site never carries an invite link with it. Do not use `no-referrer`: browsers then send `Origin: null` on form posts, which the origin check rejects.
 
 ### Rate limits
 
-Every limit guards an email send, so they are all counts over `email_outbox`. Invite tokens are 128 random bits and need no limit.
+Every limit guards an email send, so they are all counts over `email_outbox`. Invite tokens are 128 random bits and need no limit. The request limits count rows created in a window that ends now, so "10 per day" is a rolling 24 hours. Only the outbox worker's caps use the UTC day. A claim confirmation is checked against the IP limit only, since a guest claims once. `core/rate_limit.zig` holds the windows.
 
 | Limit | Value | Checked |
 | --- | --- | --- |
-| Login codes per email | 3 per 15 minutes, 10 per day | In the request |
+| Login codes per email | 3 per 15 minutes, 10 in any 24 hours | In the request |
 | Emails of any kind requested per IP | 10 per hour | In the request |
 | Confirmation emails per day | `EMAIL_DAILY_CAP` minus a reserve of 20 for login codes | By the outbox worker |
 | All emails per day | `EMAIL_DAILY_CAP` | By the outbox worker |
@@ -432,7 +452,16 @@ Any signed-in member can edit the whole party, so one parent can answer for the 
 - Each listed member's attendance and dietary need: none, gluten-free or vegetarian.
 - The party's plus-ones, up to its limit.
 - The party's message to the couple. Anything the three dietary choices do not cover, such as an allergy, goes here.
-- An email for a listed member who has none, so that person can sign in themselves. Adding an email sends nothing to it. Any member can correct an email until a code has been accepted for it; after that it is fixed.
+- An email for a listed member who has none, so that person can sign in themselves. Adding an email sends nothing to it. Any member can correct an email until a code has been accepted for it; after that it is fixed. Correcting it ends that guest's outstanding codes. Email addresses are ASCII only: `core/email_address.zig` refuses others with a field error, because Postgres's `lower()` lowercases non-ASCII letters and the column's check could then refuse an address core accepted. An address is `local@domain`, at most 254 bytes. The local part is at most 64 bytes of the characters RFC 5322 allows unquoted, with no dot at its start or end and no two dots together. The domain is two or more labels separated by dots, each of letters, digits and hyphens, none empty or starting or ending with a hyphen, and the last all letters or, for an internationalised top-level domain in its ASCII form, starting `xn--`, as in `user@example.xn--p1ai`. So `a..b@x.co`, `a@-b.com` and `a@1.2` are refused.
+
+A save holds the whole form: an answer for every listed member, and the message field, which may be empty to clear the message. A form that leaves out a listed member is refused with an error on that member's attendance and changes nothing. A member may stay at, or go back to, pending, so one person can answer for themselves before the rest of the party knows.
+
+Every text a guest or the guest list gives, such as a name, a party label or the message, is valid UTF-8, and leading and trailing spaces, Unicode spaces such as the no-break space included, are trimmed from it before it is stored or compared. `forms.parseText` owns this rule and the trimming.
+
+- The message refuses only control characters other than line breaks and tabs. It accepts every invisible character a paste may carry, bidi marks, embeddings, overrides and isolates included, so a message is never refused for a character the guest cannot see, such as a phone number a contact card wraps in a left-to-right embedding. That is safe because the RSVP page shows the message in its own block with `dir="auto"`, so an embedding left open ends with that block.
+- A name or a party label refuses control characters, line breaks, tabs and the line and paragraph separators, every bidi character, the zero-width characters and every character that draws as nothing, such as the soft hyphen or the Hangul filler. Two exceptions keep real names and emoji: a zero-width joiner or non-joiner is accepted between two non-ASCII code points, as Persian names such as Alireza, the Indic scripts and emoji such as a couple, a family or the pride flag use them, and a variation selector or tag character is accepted after a visible character, as in a keycap or the England flag. A joiner at either end or beside an ASCII letter is refused. A name must hold a visible character.
+- The name rule stops accidental duplicates: two names that look the same are the same bytes, so the matching rule in [Plus-ones](#plus-ones) sees them. It does not stop a look-alike made on purpose, such as one with a Cyrillic letter, and nothing depends on it doing so, because a plus-one has no email, token or session and the party's limit bounds how many there are.
+- Every name a decision or the model takes is exactly what `forms.parseText` returns for it, and `forms.isParsedName` asserts that. So the loader returns each name byte for byte as stored, and every name or label an operator command takes from its arguments goes through `forms.parseText` before a lookup or a decision.
 
 These rules live in `core/`, one decide function for each kind of change; see [Code structure](#code-structure).
 
@@ -440,11 +469,12 @@ These rules live in `core/`, one decide function for each kind of change; see [C
 
 The guest list says how many plus-ones each person may bring. A party's limit, `parties.max_plus_ones`, is the total for its members, and any member can use it. A party with a limit of zero never sees the plus-one part of the form.
 
-- Adding a plus-one takes a name and a dietary need. Both are required, and the name must not match another member of the party.
+- Adding a plus-one takes a name and a dietary need. Both are required, and the name must not match another member of the party: two names match when they are equal, ignoring ASCII case, once the text rule above has trimmed them, so "ana rivera" matches "Ana Rivera". This is the one rule for every name in a party: the guest list may not list two matching names in one party either, and the import matches a row to a guest by it. `state.namesMatch` holds it.
 - A plus-one counts as attending from the moment they are added, and removing one deletes the row. The reports therefore count real people.
 - A plus-one does not sign in. Whoever brings them answers for them.
 - The limit is checked inside the transaction that adds the row, with the party's row locked, so two members adding at the same moment cannot exceed it.
 - If the list later lowers a limit below what a party has added, the import reports it and keeps their plus-ones.
+- `wedding plus-one add` keeps to the party's limit and the name rule as guests do, and ignores only the round's state. To allow a party another plus-one, raise `plus_ones` in the guest list and import it again. `core/plus_ones.zig` holds these rules.
 
 ### Invite rounds
 
@@ -471,7 +501,7 @@ Every state-changing route is a POST, so each form also works as a plain HTML fo
 | `POST /login/code` | Anyone | An email and a code. On success, a verified session and a redirect to `/rsvp`. |
 | `POST /logout` | Signed in | Revokes the session, clears the cookie. |
 | `GET /save-the-date.ics` | Anyone | The calendar file. |
-| `GET /rsvp` | Signed in | The party's RSVP form while its round is open, or its answers read-only once the round has closed. Signed-out visitors are redirected to `/`. |
+| `GET /rsvp` | Signed in | The party's RSVP form while its round is open, or its answers read-only once the round has closed. The party's message is shown in its own block element with `dir="auto"`, so a bidi embedding in it ends with that block. Signed-out visitors are redirected to `/`. |
 | `POST /rsvp` | Signed in | Saves every listed member's attendance and dietary need, and the party's message, in one submit. |
 | `POST /party/plus-ones` | Signed in | A name and a dietary need. Adds a plus-one if the party is under its limit. |
 | `POST /party/plus-ones/:id` | Signed in | Changes a plus-one's name or dietary need. |
@@ -531,7 +561,7 @@ Nothing sends email inside a request. A route inserts a row into `email_outbox` 
 - **Claim confirmation:** "you're on the list", the date, a link to the calendar file, and a link back to the site. It also lets a guest notice a mistyped address.
 - **Login code:** the six digits and how long they last.
 
-The outbox worker is a thread in `wedding-server`. Every few seconds it loads the unsent rows and today's count, and asks `core/outbox.zig` which row to send: the oldest with fewer than 5 attempts, login codes first, within the daily cap. Then it calls Resend:
+The outbox worker is a thread in `wedding-server`. Every few seconds it loads two batches and today's counts, and asks `core/outbox.zig` which row to send: the oldest due login code, or else the oldest due confirmation, within the daily caps. The batches are the oldest unsent login codes and the oldest unsent confirmations, each leaving out rows with 5 attempts, so no number of rows that failed for good or wait for tomorrow can keep a guest's code behind them. A login code older than the code's 10-minute lifetime is never sent, since the code in it no longer works; the login code query leaves those out too. `outbox.Batch` states the queries. Retries are not spaced, by decision: a failing row may use its 5 attempts within seconds, and after that it stays unsent until an operator looks at `wedding outbox`. Then it calls Resend:
 
 - `POST https://api.resend.com/emails` with `Authorization: Bearer <RESEND_API_KEY>` and a JSON body of `from`, `to`, `subject`, `html` and `text`.
 - Send a `User-Agent` header. Resend answers 403 without one.
@@ -578,11 +608,11 @@ Adding a third needs a reason that CSS and the server cannot cover, written down
 
 Stored times are UTC and carry no zone. A zone is applied only where someone reads or types a time:
 
-- **Pages.** The server writes `<local-time datetime="2027-04-15T06:59:59Z">April 14, 2027</local-time>`. The text inside is the date in the event's zone, which is what a browser without JavaScript shows. `local-time.js` defines that element and replaces its text with the viewer's own date and time, using `Intl.DateTimeFormat`. Because it is a custom element, it also works on content htmx swaps in, with no event wiring.
+- **Pages.** The server writes `<local-time datetime="2027-04-15T03:59:59Z">April 14, 2027</local-time>`. The text inside is the date in the event's zone, which is what a browser without JavaScript shows. `local-time.js` defines that element and replaces its text with the viewer's own date and time, using `Intl.DateTimeFormat`. Because it is a custom element, it also works on content htmx swaps in, with no event wiring.
 - **The calendar file.** Times are written in UTC, and each guest's calendar app shows them in its own zone.
 - **Operator commands.** They print and accept dates in the event's zone and convert at the edge.
 
-The event's zone is one fixed UTC offset in `core/event.zig`. Every date the site shows falls in daylight time, so one offset is correct for all of them.
+The event is in New York City, so the event's zone is Eastern time, as one fixed UTC offset in `core/event.zig`: UTC-4, `event.utc_offset_minutes`. Every date the site shows falls in daylight time, so one offset is correct for all of them, and an RSVP-by date of April 14, 2027 is stored as `2027-04-15T03:59:59Z`.
 
 ### Animation
 
@@ -667,7 +697,7 @@ Every operator command takes `dev` or `prod`. `src/tools/env.zig` holds what eac
 | `wedding send-invites <env> <round> [--invited-by <bride\|groom>] [--send]` | Texts guests in a round their links, from a Mac. |
 | `wedding round <env> <name> [--open <date>] [--rsvp-by <date>] [--apply]` | Opens a round or sets its RSVP-by date. |
 | `wedding move-party <env> <party> <round> [--apply]` | Moves a party to another round. |
-| `wedding unlink-email <env> <email> [--apply]` | Removes a guest's email and sessions, so the right person can use the link. |
+| `wedding unlink-email <env> <email> [--apply]` | Removes a guest's email and its verification, revokes their sessions and ends their codes, so the right person can use the link. |
 | `wedding reset-invite <env> <party> <name> [--apply]` | Clears a guest's sent time, so the next send texts them again. |
 | `wedding set-rsvp <env> <party> <name> <yes\|no\|pending> [--apply]` | Changes a listed guest's answer, for someone who phones after their round closed. |
 | `wedding plus-one <env> <party> <add\|remove> <name> [--dietary <need>] [--apply]` | Adds or removes a plus-one on a party's behalf. |
@@ -680,7 +710,7 @@ Rules, enforced by the commands and repeated in `AGENTS.md`:
 - `--apply` against `prod` also waits for the operator to type `prod`. An agent runs a production change only when the owner asked for that change in the same conversation.
 - `send-invites --send` texts real people. An agent runs it only when the owner asked for that round to be sent in the same conversation, and after showing them the dry run.
 - Guest data stays out of git. `data/` is ignored, and guest names, phone numbers, emails and invite links never go into commits, pull requests or issue text.
-- Dates typed into a command, such as `--rsvp-by 2027-04-14`, mean the end of that day in the event's zone. The command converts them to UTC before anything is stored.
+- Dates typed into a command are days in the event's zone. `--open 2027-01-10` means the start of that day, and `--rsvp-by 2027-04-14` the end of it. The zone's one offset is Eastern daylight time's, so a date for a day in standard time, roughly November to mid-March, is an hour off: `--open 2027-01-10` opens the round at 23:00 Eastern on January 9, and an `--rsvp-by` date in those months closes at 22:59:59 Eastern that day. The command converts them to UTC before anything is stored. `core/operator.zig` holds both conversions.
 
 ### Importing the guest list
 
@@ -701,18 +731,19 @@ Round 2,Sam Okafor,Sam Okafor,555-010-9876,groom,1
 
 `wedding import` reconciles the file with the database:
 
-- Without `--apply` it prints what it would do: rounds, parties and guests to create, and phone numbers, inviters, rounds and plus-one limits to change.
-- It is safe to run again after editing the list. Parties are matched by label and guests by name within their party.
+- Without `--apply` it prints what it would do: rounds, parties and guests to create, and names, phone numbers, inviters, rounds and plus-one limits to change.
+- It is safe to run again after editing the list. Parties are matched by label and guests by name within their party, by the one rule for matching names in [Plus-ones](#plus-ones). When a row names a guest by a spelling that matches theirs and differs from it, such as "Ana Rivera" for "Ana rivera", the import updates the stored spelling. It never renames a plus-one.
 - It creates an invite token for each listed guest who has a phone number and no token yet, and never changes a token, so links already sent keep working.
 - It never deletes, and never touches plus-ones that guests have added. It lists parties and guests that are in the database but no longer in the file; removing them is a separate, deliberate step.
-- It refuses the whole file, naming the rows, if a phone number or inviter is invalid or a party lists the same name twice.
+- It refuses the whole file, and changes nothing, if a phone number or inviter is invalid, if a party lists two names that match, or if the file and what the database already holds would together pass a limit: 8 rounds, 512 parties, 1,024 listed guests, or 16 listed members in one party. Renaming a guest counts, because the old row is kept. Each error names the file's line its row starts on, as a text editor numbers it. Only a quoted line break makes that differ from the row a spreadsheet shows, since a spreadsheet counts a blank line as a row too.
+- When a guest who has already been texted gets a new phone number, it makes the change and warns that the new number will not be texted until `wedding reset-invite`. Removing a number needs no warning.
 - A round it creates starts unopened, with no dates.
 
 ### Sending the invitations
 
 `wedding send-invites` texts each guest their link through the Messages app on a Mac, so the texts come from a number the guests know. With `--invited-by`, each of the couple runs it on their own Mac for their own guests. Without it, one Mac texts everyone in the round.
 
-- It picks the listed guests in the round who have a phone number and no `invite_sent_at`, and refuses a round that has not opened.
+- It picks the listed guests in the round who have a phone number and no `invite_sent_at`, and refuses a round that has not opened. `core/operator.zig` decides it, one guest at a time, and its action records `invite_sent_at`.
 - It builds each text from `src/tools/invite_message.txt`, filling in the guest's first name and their link.
 - Without `--send` it prints every recipient and message, sends nothing and writes nothing.
 - With `--send` it hands each text to Messages by running `osascript`, records `invite_sent_at` for that guest straight away, and waits a few seconds before the next, so a run of similar texts does not look like spam. An interrupted run can be started again and skips everyone already texted.
@@ -788,8 +819,10 @@ Fuzz targets, each with the property it checks:
 | `time.zig` | A timestamp converted to an event-zone date and back lands on the same day. |
 | `views/html.zig` | Escaped text contains none of `<`, `>`, `"`, `'`. |
 | Each view | Rendering any view struct succeeds, and the output is the same on every call. |
-| Each decision | Any state and input returns an outcome. A refusal carries no actions. |
-| `rate_limit.zig`, `outbox.zig` | Never allows a request over a limit. Never picks a sent row, never exceeds the cap, and picks login codes first. |
+| Each decision, and `operator.zig` | Any state and input returns an outcome. A refusal carries no actions. Each outcome type says which of its values are refusals: every value that changes nothing, except an `unchanged`, which also carries none. A wrong login code is not a refusal, because it records the attempt. |
+| `invite_text.zig` | Any template built from placeholders, braces and text, and any name, renders or is refused, and a text holds at least one link for each `{link}`. |
+| `rate_limit.zig` | Granting every allowed request, from counts at or below each limit, never takes a window past its limit, and from no earlier rows exactly 3 codes are granted. |
+| `outbox.zig` | Never picks a sent row, one out of attempts or a login code past its lifetime, and never exceeds a cap. It picks the oldest due login code when there is one, and otherwise the oldest due confirmation when the confirmations' cap allows, however many rows in the batches cannot be sent. |
 | `import_plan.zig` | Applying a plan to the model and planning again yields no actions. No plan deletes. |
 | `migrate_plan.zig` | Each missing version is applied once, in order, and the server may start only when none is missing. |
 
@@ -800,8 +833,11 @@ Fuzz targets, each with the property it checks:
 - No two guests share an email, and a verified email never changes.
 - A party never has more plus-ones than its limit allowed when they were added. Every plus-one is a yes with no email, phone or token.
 - A session belongs to a guest with an email. Once a code is accepted for a guest, that guest has no unverified session.
-- Nothing a guest does changes a party whose round is closed, or creates a session from a link whose round has not opened.
-- An import never removes a guest, changes a token, or touches a plus-one.
+- Nothing a guest does changes a party whose round is not open, except that a claim in a closed round sets that guest's email and creates a session. It changes no attendance, dietary need, plus-one, message or other member's email. No link whose round has not opened creates a session.
+- An import never removes a guest, changes a token, or touches a plus-one. It changes a listed guest's name only to one that matches it.
+- Logging out revokes that session and no other.
+
+Its committed corpus is a few sequences written by hand, and a test replays them under `zig build test` and fails unless they reach every outcome of every decision and each case above: a link and a session in a round not yet open, a claim in a closed round, a code that revokes an unverified session, a party at its limit, an import that keeps plus-ones and tokens, respells a name, or warns of a lowered limit or a changed phone, an unlink that revokes sessions, and a logout that leaves another session signed in. A guest step never reaches its decision's `round_not_open`, because a session in a round not yet open signs nobody in; the decisions' example tests cover it. The generator favours the likely case, such as the right code or the email used last, and can move time to just before, at or just after the next instant at which something changes.
 
 ### Database tests
 
@@ -928,7 +964,7 @@ All owned by Jared. None blocks milestone 1.
 
 | Open item | Blocks |
 | --- | --- |
-| Event content: names, time, venue, the event's UTC offset | Nothing. `core/event.zig` holds placeholders and an all-day event until it is known |
+| Event content: names, time, venue | Nothing. `core/event.zig` holds placeholders and an all-day event until it is known |
 | The wording of the invitation text | The first real send; `invite_message.txt` holds a placeholder until then |
 | Visual direction and which animations to build | Package 8 |
 
