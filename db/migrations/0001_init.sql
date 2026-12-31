@@ -16,7 +16,7 @@ create table parties (
   id              bigint generated always as identity primary key,
   label           text not null unique,           -- from the guest list; never shown to guests
   round_id        bigint not null references invite_rounds (id),
-  max_plus_ones   integer not null default 0 check (max_plus_ones >= 0),
+  max_plus_ones   integer not null default 0 check (max_plus_ones between 0 and 8),
   message         text not null default '',       -- note from the party to the couple
   notes           text not null default '',       -- operator notes
   rsvp_updated_at timestamp,                      -- null: never submitted
@@ -30,8 +30,8 @@ create table guests (
   name              text not null check (name <> ''),
   is_plus_one       boolean not null default false,
   invited_by        inviter,                      -- whose guest this is, and who texts them
-  phone             text check (phone ~ '^\+1[2-9][0-9]{9}$'),    -- US, E.164; read only by send-invites
-  invite_token      text unique check (invite_token ~ '^[A-Za-z0-9_-]{22}$'),  -- null: no phone, no link
+  phone             text check (phone ~ '^\+1[2-9][0-9]{2}[2-9][0-9]{6}$'),    -- US, E.164; read by send-invites and the operator reports, never by the site
+  invite_token      text unique check (invite_token ~ '^[A-Za-z0-9_-]{21}[AQgw]$'),  -- null: no phone, no link
   invite_sent_at    timestamp,                    -- null: not texted yet
   email             text unique check (email = lower(email)),     -- added by the guest
   email_verified_at timestamp,

@@ -1,0 +1,1 @@
+Hi {first_name}! You're invited to our wedding. Your invitation, with the details and the RSVP, is here: {link}

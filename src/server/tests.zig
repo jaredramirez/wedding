@@ -12,6 +12,7 @@ const core = @import("core");
 const db = @import("db");
 const main = @import("main.zig");
 const app_module = @import("app.zig");
+const tools = @import("tools");
 
 const limits = core.limits;
 const routes = main.routes;
@@ -2287,4 +2288,77 @@ test "the log of a whole RSVP holds no name, email, message, token or cookie" {
         logged,
         "POST /party/members/:id/email 422 ",
     ) != null);
+}
+
+// `wedding send-invites` during a guest's requests.
+
+/// A sender that, while it holds Ana's text, sends Luis's answers and Ana's own claim through
+/// `dispatch`, as guests may while Messages sends.
+const RequestsDuringHandOff = struct {
+    harness: *Harness,
+    luis: []const u8,
+    statuses: [2]u16 = .{ 0, 0 },
+    calls_count: u32 = 0,
+
+    fn send(context: *anyopaque, _: std.Io, _: tools.send_invites.Message) !void {
+        const during: *RequestsDuringHandOff = @ptrCast(@alignCast(context));
+        during.calls_count += 1;
+        const harness = during.harness;
+        var saved = try harness.send(postForm(&routes.rsvp_save, during.luis, both_answer));
+        defer saved.deinit();
+        during.statuses[0] = saved.status();
+        var claimed = try harness.send(.{
+            .route = &routes.claim,
+            .method = .POST,
+            .token = ana_token,
+            .form = claimForm("ana@example.com"),
+        });
+        defer claimed.deinit();
+        during.statuses[1] = claimed.status();
+    }
+};
+
+fn noPause(_: std.Io, _: tools.send_invites.Wait) !void {}
+
+test "a guest's RSVP and claim go through while send-invites hands their text to Messages" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set phone = '+12125550101' where id = 1", .{});
+    var luis_buffer: CookieBuffer = undefined;
+    const luis = try claimAs(harness, luis_token, claimForm("luis@example.com"), &luis_buffer);
+
+    var environ = try std.testing.environ.createMap(gpa);
+    defer environ.deinit();
+    try db.testing.pointAt(&environ, harness.test_db.name());
+    var memory: tools.Memory = undefined;
+    try memory.init(gpa);
+    defer memory.deinit(gpa);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    var in: std.Io.Reader = .fixed("");
+    const context: tools.env.Context = .{
+        .io = std.testing.io,
+        .gpa = gpa,
+        .scratch = memory.freshScratch(),
+        .environ_map = &environ,
+        .out = &out.writer,
+        .err = &err.writer,
+        .in = &in,
+        .buffers = &memory.buffers,
+        .now = .fromMicroseconds(std.Io.Timestamp.now(std.testing.io, .real).toMicroseconds()),
+    };
+    var during: RequestsDuringHandOff = .{ .harness = harness, .luis = luis };
+    const sender: tools.send_invites.Sender = .{
+        .context = &during,
+        .send = RequestsDuringHandOff.send,
+    };
+    const args = &.{ "dev", "Round 1", "--send" };
+    try std.testing.expect(try tools.send_invites.run(context, args, sender, noPause));
+    try std.testing.expectEqualStrings("", err.written());
+    try std.testing.expectEqual(1, during.calls_count);
+    try std.testing.expectEqual([2]u16{ 303, 303 }, during.statuses);
+    try harness.expectRows(1, "select count(*) from guests where id = 1 and rsvp = 'yes' " ++
+        "and email = 'ana@example.com' and invite_sent_at is not null");
 }

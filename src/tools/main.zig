@@ -5,7 +5,13 @@ const lint = @import("lint.zig");
 const fuzz = @import("fuzz.zig");
 const dev_db = @import("dev_db.zig");
 const smoke = @import("smoke.zig");
-const limits = @import("core").limits;
+pub const env = @import("env.zig");
+const changes = @import("changes.zig");
+const reports = @import("reports.zig");
+const import_list = @import("import.zig");
+pub const send_invites = @import("send_invites.zig");
+const core = @import("core");
+const limits = core.limits;
 
 const usage =
     \\usage: wedding <command> [options]
@@ -14,6 +20,25 @@ const usage =
     \\  fuzz --runs <n>    run every fuzz test n times, such as 50K, and keep what fails
     \\  dev-db [stop|reset] run the development database in .dev/postgres/
     \\  smoke              drive the built server through the guest flow, JavaScript off
+    \\
+    \\Operator commands take an environment, dev or prod. AGENTS.md says when to run each.
+    \\
+    \\  report <env>                          counts per round: answers, plus-ones, dietary
+    \\  parties <env> [--round <name>]        every party with its members and answers
+    \\  unclaimed <env> [--invited-by <who>]  guests texted and not set up, for a nudge
+    \\  link <env> <party> <name>             a guest's link
+    \\  outbox <env>                          emails waiting or failing, and today's count
+    \\  query <env> "<select ...>"            any read-only question, a JSON object per row;
+    \\                                        name each column, as select 1, 2 repeats a key
+    \\  export <env>                          every guest as CSV, under data/exports/
+    \\  import <env> <file.csv> [--apply]     make the database match a guest list
+    \\  send-invites <env> <round> [--invited-by <who>] [--send]
+    \\  round <env> <name> [--open <date>] [--rsvp-by <date>] [--apply]
+    \\  move-party <env> <party> <round> [--apply]
+    \\  unlink-email <env> <email> [--apply]
+    \\  reset-invite <env> <party> <name> [--apply]
+    \\  set-rsvp <env> <party> <name> <yes|no|pending> [--apply]
+    \\  plus-one <env> <party> <add|remove> <name> [--dietary <need>] [--apply]
     \\
 ;
 
@@ -25,19 +50,23 @@ pub fn main(init: std.process.Init) !void {
     var stdout_buffer: [limits.tool_output_buffer_bytes_max]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
-    // So the lines a command printed before failing with an error still reach the terminal.
-    defer stdout.flush() catch |err| std.log.err("cannot write to standard output: {t}", .{err});
+    var stderr_buffer: [limits.tool_output_buffer_bytes_max]u8 = undefined;
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
+    const stderr = &stderr_writer.interface;
+    const output: Output = .{ .stdout = &stdout_writer, .stderr = &stderr_writer };
 
     const command = if (args.len >= 2) args[1] else "";
     const known = for (commands) |name| {
         if (std.mem.eql(u8, command, name)) break true;
     } else false;
     if (known and !isRepositoryRoot(io, std.Io.Dir.cwd())) {
-        try stdout.print("wedding {s}: run it from the repository's root, the directory that " ++
+        try stderr.print("wedding {s}: run it from the repository's root, the directory that " ++
             "holds build.zig.zon and whose .gitignore ignores /.dev/\n", .{command});
-        try stdout.flush();
+        try stderr.flush();
         std.process.exit(1);
     }
+    // So the lines a command printed before failing with an error still reach the terminal.
+    defer stdout.flush() catch |err| std.log.err("cannot write to standard output: {t}", .{err});
     const passed = if (std.mem.eql(u8, command, "lint"))
         try lint.run(gpa, io, std.Io.Dir.cwd(), stdout)
     else if (std.mem.eql(u8, command, "fuzz"))
@@ -50,16 +79,177 @@ pub fn main(init: std.process.Init) !void {
         break :blk try dev_db.run(gpa, scratch.allocator(), context, &buffers, args[2..]);
     } else if (std.mem.eql(u8, command, "smoke"))
         try smoke.run(gpa, .{ .io = io, .w = stdout, .environ_map = init.environ_map }, args[2..])
+    else if (operatorCommand(command)) |run|
+        runOperator(init, output, run, .{ .command = command, .args = args[2..] }) catch |err|
+            stopped(output, .{ .command = command, .err = err })
     else blk: {
         try stdout.writeAll(usage);
         break :blk false;
     };
-    try stdout.flush();
-    if (!passed) std.process.exit(1);
+    // A write that fails, such as to a full disk, fails the command.
+    const written = if (stdout.flush()) true else |err| failed: {
+        output.endIfClosed();
+        std.log.err("cannot write to standard output: {t}", .{err});
+        break :failed false;
+    };
+    stderr.flush() catch |err| std.log.err("cannot write to standard error: {t}", .{err});
+    if (!passed or !written) std.process.exit(1);
 }
 
+/// An operator command that stopped on an error no refusal names, such as the database
+/// closing the connection or refusing a statement.
+pub const Stop = struct {
+    command: []const u8,
+    err: anyerror,
+    /// The server's message, when it refused a statement.
+    server: []const u8 = "",
+    /// Whether the command was run with `--apply`.
+    applying: bool = false,
+};
+
+/// Writes one line, with no trace, for a command that stopped, and returns false, its result.
+fn stopped(output: Output, stop: Stop) bool {
+    output.endIfClosed();
+    output.stdout.interface.flush() catch output.endIfClosed();
+    writeStopped(&output.stderr.interface, stop) catch |err|
+        std.log.err("cannot write to standard error: {t}", .{err});
+    return false;
+}
+
+pub fn writeStopped(w: *std.Io.Writer, stop: Stop) !void {
+    const refused = stop.err == error.PG and stop.server.len > 0;
+    if (refused) {
+        try w.print("wedding {s}: stopped: the database refused it: {s}", .{
+            stop.command,
+            stop.server,
+        });
+    } else {
+        try w.print("wedding {s}: stopped: {t}", .{ stop.command, stop.err });
+    }
+    // Every `--apply` runs in one transaction. A refused statement rolls it back; a connection
+    // that fails during the commit may or may not have committed it.
+    if (stop.applying) try w.writeAll(if (stop.err == error.PG)
+        "; nothing was changed"
+    else
+        "; whether it was applied is not known, so run it again without --apply to see");
+    try w.writeByte('\n');
+}
+
+/// Standard output and error, as files, to tell a reader that closed its end.
+const Output = struct {
+    stdout: *std.Io.File.Writer,
+    stderr: *std.Io.File.Writer,
+
+    /// Ends the command at once, quietly and failed, when whatever read its output has closed
+    /// it, as `| head -1` does: nothing else it prints can reach anyone.
+    fn endIfClosed(output: Output) void {
+        const failed = output.stdout.err orelse return;
+        if (failed == error.BrokenPipe) std.process.exit(1);
+    }
+};
+
 /// Every command reads or writes paths from the repository's root, such as `src/` and `.dev/`.
-const commands = [_][]const u8{ "lint", "fuzz", "dev-db", "smoke" };
+const commands = [_][]const u8{ "lint", "fuzz", "dev-db", "smoke" } ++ operator_names;
+
+const Operator = *const fn (context: env.Context, args: []const []const u8) anyerror!bool;
+
+const operators = [_]struct { []const u8, Operator }{
+    .{ "report", reports.report },
+    .{ "parties", reports.parties },
+    .{ "unclaimed", reports.unclaimed },
+    .{ "link", reports.link },
+    .{ "outbox", reports.outbox },
+    .{ "query", reports.query },
+    .{ "export", reports.exportGuests },
+    .{ "import", import_list.run },
+    .{ "send-invites", sendInvites },
+    .{ "round", changes.round },
+    .{ "move-party", changes.moveParty },
+    .{ "unlink-email", changes.unlinkEmail },
+    .{ "reset-invite", changes.resetInvite },
+    .{ "set-rsvp", changes.setRsvp },
+    .{ "plus-one", changes.plusOne },
+};
+
+pub const operator_names = names: {
+    var found: [operators.len][]const u8 = undefined;
+    for (operators, &found) |entry, *name| name.* = entry[0];
+    break :names found;
+};
+
+fn operatorCommand(command: []const u8) ?Operator {
+    for (operators) |entry| if (std.mem.eql(u8, entry[0], command)) return entry[1];
+    return null;
+}
+
+/// The real sender, Messages through `osascript`, and the real pause.
+fn sendInvites(context: env.Context, args: []const []const u8) !bool {
+    return send_invites.run(context, args, send_invites.messages, send_invites.sleep);
+}
+
+/// An operator command's name and arguments, after the command.
+const Invocation = struct { command: []const u8, args: []const []const u8 };
+
+/// Runs an operator command with its memory taken up front, the clock read once, and
+/// refusals on standard error. An error from the command itself ends in its stop line here,
+/// while the session's memory still holds what the server said.
+fn runOperator(
+    init: std.process.Init,
+    output: Output,
+    run: Operator,
+    invocation: Invocation,
+) !bool {
+    const io = init.io;
+    var memory: Memory = undefined;
+    try memory.init(init.gpa);
+    defer memory.deinit(init.gpa);
+    var stdin_buffer: [limits.confirm_line_bytes_max]u8 = undefined;
+    var stdin_reader = std.Io.File.stdin().readerStreaming(io, &stdin_buffer);
+    const now: core.time.Timestamp = .fromMicroseconds(
+        std.Io.Timestamp.now(io, .real).toMicroseconds(),
+    );
+    if (!core.time.isInRange(now)) return error.ClockOutOfRange;
+    return run(.{
+        .io = io,
+        .gpa = init.gpa,
+        .scratch = memory.scratch.allocator(),
+        .environ_map = init.environ_map,
+        .out = &output.stdout.interface,
+        .err = &output.stderr.interface,
+        .in = &stdin_reader.interface,
+        .buffers = &memory.buffers,
+        .now = now,
+    }, invocation.args) catch |err| stopped(output, .{
+        .command = invocation.command,
+        .err = err,
+        .server = memory.buffers.failure.message(),
+        .applying = for (invocation.args) |arg| {
+            if (std.mem.eql(u8, arg, "--apply")) break true;
+        } else false,
+    });
+}
+
+/// The memory an operator command runs in, and the allocator over its scratch, which the
+/// database tests take too.
+pub const Memory = struct {
+    buffers: env.Buffers,
+    scratch: std.heap.FixedBufferAllocator,
+
+    pub fn init(memory: *Memory, gpa: std.mem.Allocator) !void {
+        memory.buffers = try .init(gpa);
+        memory.scratch = .init(memory.buffers.scratch);
+    }
+
+    /// The scratch allocator, emptied, for the next command.
+    pub fn freshScratch(memory: *Memory) std.mem.Allocator {
+        memory.scratch.reset();
+        return memory.scratch.allocator();
+    }
+
+    pub fn deinit(memory: *Memory, gpa: std.mem.Allocator) void {
+        memory.buffers.deinit(gpa);
+    }
+};
 
 /// Whether `dir` is the repository's root: it holds `build.zig.zon`, and its `.gitignore` ignores
 /// `/.dev/`, where `wedding dev-db` writes the cluster's private keys. Run from `src/`, dev-db
@@ -99,4 +289,9 @@ test {
     _ = fuzz;
     _ = dev_db;
     _ = smoke;
+    _ = env;
+    _ = changes;
+    _ = reports;
+    _ = import_list;
+    _ = send_invites;
 }

@@ -101,6 +101,44 @@ fn isDue(row: Row, now: Timestamp) bool {
     };
 }
 
+/// Where an unsent row stands, as `wedding outbox` reports it.
+pub const Status = enum {
+    /// Due, and never tried.
+    waiting,
+    /// Due, and tried at least once without success.
+    failing,
+    /// Out of attempts: the worker never tries it again.
+    failed,
+    /// A login code past its lifetime, which the worker never sends.
+    expired,
+};
+
+/// The status of `row`, which is unsent, at `now`. The worker sends a row exactly when it is
+/// `waiting` or `failing` and the day's caps allow.
+pub fn status(row: Row, now: Timestamp) Status {
+    assert(!row.sent);
+    if (row.attempts >= limits.outbox_attempts_max) return .failed;
+    if (!isDue(row, now)) return .expired;
+    return if (row.attempts == 0) .waiting else .failing;
+}
+
+test "an unsent row waits, fails, runs out of attempts, or expires as a login code" {
+    const stale = test_now.plus(-login.code_lifetime_us);
+    var code = testRow(1, .login_code, 0);
+    try std.testing.expectEqual(.waiting, status(code, test_now));
+    code.attempts = limits.outbox_attempts_max - 1;
+    try std.testing.expectEqual(.failing, status(code, test_now));
+    code.attempts = limits.outbox_attempts_max;
+    try std.testing.expectEqual(.failed, status(code, test_now));
+    code.attempts = 0;
+    code.created_at = stale;
+    try std.testing.expectEqual(.expired, status(code, test_now));
+    // A confirmation has no lifetime.
+    var confirmation = testRow(2, .claim_confirmation, 1);
+    confirmation.created_at = stale;
+    try std.testing.expectEqual(.failing, status(confirmation, test_now));
+}
+
 fn oldest(rows: []const Row, kind: state.EmailKind, now: Timestamp) ?state.OutboxId {
     var found: ?state.OutboxId = null;
     for (rows) |row| {
@@ -331,6 +369,15 @@ fn checkNext(_: void, smith: *std.testing.Smith) !void {
         .wait => try std.testing.expectEqual(null, expected),
         .send => |id| try std.testing.expectEqual(expected, @backingInt(id)),
     }
+    // `wedding outbox` calls a row of its own kind waiting or failing exactly when it is due.
+    for ([_][]const Row{ batch.login_codes, batch.confirmations }) |rows| for (rows) |row| {
+        if (row.sent) continue;
+        const shown = status(row, test_now);
+        const due = row.attempts < 5 and
+            (row.kind == .claim_confirmation or lifetime_start.before(row.created_at));
+        try std.testing.expectEqual(due, shown == .waiting or shown == .failing);
+        if (due) try std.testing.expectEqual(row.attempts == 0, shown == .waiting);
+    };
 }
 
 /// The smallest id of a due row of `kind` in `rows`, by the rule stated in `checkNext`.

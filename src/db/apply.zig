@@ -30,7 +30,21 @@ pub const EmailText = struct {
 /// them, in the same order.
 pub fn applyAll(conn: *pg.Conn, taken: []const Action, emails: []const EmailText) !void {
     var queue: EmailQueue = .{ .texts = emails };
-    for (taken) |*action| try apply(conn, action, &queue);
+    for (taken) |*action| _ = try apply(conn, action, &queue);
+    assert(queue.used == emails.len);
+}
+
+/// `applyAll`, and the rows each action changed in `changed`, as an operator command prints
+/// them. `changed` has a count for each action.
+pub fn applyCounting(
+    conn: *pg.Conn,
+    taken: []const Action,
+    emails: []const EmailText,
+    changed: []u32,
+) !void {
+    assert(changed.len >= taken.len);
+    var queue: EmailQueue = .{ .texts = emails };
+    for (taken, changed[0..taken.len]) |*action, *rows| rows.* = try apply(conn, action, &queue);
     assert(queue.used == emails.len);
 }
 
@@ -45,8 +59,8 @@ const EmailQueue = struct {
     }
 };
 
-fn apply(conn: *pg.Conn, action: *const Action, queue: *EmailQueue) !void {
-    switch (action.*) {
+fn apply(conn: *pg.Conn, action: *const Action, queue: *EmailQueue) !u32 {
+    return switch (action.*) {
         .set_email => |payload| try setEmail(conn, payload),
         .clear_email => |payload| try one(conn, clear_email_sql, .{key(payload.guest)}),
         .verify_email => |payload| try one(conn, verify_email_sql, idAt(payload.guest, payload.at)),
@@ -93,7 +107,7 @@ fn apply(conn: *pg.Conn, action: *const Action, queue: *EmailQueue) !void {
         .set_invite_token => |payload| try setInviteToken(conn, payload),
         .mark_invite_sent => |payload| try one(conn, sent_sql, idAt(payload.guest, payload.at)),
         .clear_invite_sent => |payload| try one(conn, clear_sent_sql, .{key(payload.guest)}),
-    }
+    };
 }
 
 // Signing in.
@@ -164,14 +178,14 @@ pub fn emailTaken(conn: *const pg.Conn) bool {
     return unique_violation and std.mem.eql(u8, constraint, "guests_email_key");
 }
 
-fn setEmail(conn: *pg.Conn, payload: @FieldType(Action, "set_email")) !void {
+fn setEmail(conn: *pg.Conn, payload: @FieldType(Action, "set_email")) !u32 {
     check.assertEmail(payload.email.slice());
-    try one(conn, set_email_sql, .{ key(payload.guest), payload.email.slice() });
+    return one(conn, set_email_sql, .{ key(payload.guest), payload.email.slice() });
 }
 
-fn createSession(conn: *pg.Conn, payload: @FieldType(Action, "create_session")) !void {
+fn createSession(conn: *pg.Conn, payload: @FieldType(Action, "create_session")) !u32 {
     assert(payload.created_at.before(payload.expires_at));
-    try one(conn, create_session_sql, .{
+    return one(conn, create_session_sql, .{
         key(payload.guest),
         &payload.token_hash.bytes,
         payload.verified,
@@ -180,9 +194,9 @@ fn createSession(conn: *pg.Conn, payload: @FieldType(Action, "create_session")) 
     });
 }
 
-fn createLoginCode(conn: *pg.Conn, payload: @FieldType(Action, "create_login_code")) !void {
+fn createLoginCode(conn: *pg.Conn, payload: @FieldType(Action, "create_login_code")) !u32 {
     assert(payload.created_at.before(payload.expires_at));
-    try one(conn, create_login_code_sql, .{
+    return one(conn, create_login_code_sql, .{
         key(payload.guest),
         &payload.code_hash.bytes,
         us(payload.created_at),
@@ -194,12 +208,12 @@ fn queueEmail(
     conn: *pg.Conn,
     payload: @FieldType(Action, "queue_email"),
     text: *const EmailText,
-) !void {
+) !u32 {
     assert((payload.kind == .login_code) == (payload.code != null));
     check.assertEmail(payload.to.slice());
     check.assertIp(payload.requested_ip);
     assert(text.subject.len > 0 and text.text.len > 0 and text.html.len > 0);
-    try one(conn, queue_email_sql, .{
+    return one(conn, queue_email_sql, .{
         payload.kind,
         payload.to.slice(),
         text.subject,
@@ -232,14 +246,14 @@ const remove_plus_one_sql =
     \\delete from guests where id = $1 and is_plus_one
 ;
 
-fn setPartyMessage(conn: *pg.Conn, payload: @FieldType(Action, "set_party_message")) !void {
+fn setPartyMessage(conn: *pg.Conn, payload: @FieldType(Action, "set_party_message")) !u32 {
     check.assertMessage(payload.message);
-    try one(conn, set_message_sql, .{ key(payload.party), payload.message });
+    return one(conn, set_message_sql, .{ key(payload.party), payload.message });
 }
 
-fn addPlusOne(conn: *pg.Conn, payload: @FieldType(Action, "add_plus_one")) !void {
+fn addPlusOne(conn: *pg.Conn, payload: @FieldType(Action, "add_plus_one")) !u32 {
     check.assertName(payload.name);
-    try one(conn, add_plus_one_sql, .{
+    return one(conn, add_plus_one_sql, .{
         key(payload.party),
         payload.name,
         payload.dietary,
@@ -247,9 +261,9 @@ fn addPlusOne(conn: *pg.Conn, payload: @FieldType(Action, "add_plus_one")) !void
     });
 }
 
-fn updatePlusOne(conn: *pg.Conn, payload: @FieldType(Action, "update_plus_one")) !void {
+fn updatePlusOne(conn: *pg.Conn, payload: @FieldType(Action, "update_plus_one")) !u32 {
     check.assertName(payload.name);
-    try one(conn, update_plus_one_sql, .{ key(payload.guest), payload.name, payload.dietary });
+    return one(conn, update_plus_one_sql, .{ key(payload.guest), payload.name, payload.dietary });
 }
 
 // The guest list and rounds.
@@ -291,54 +305,54 @@ const set_token_sql =
     \\where id = $1 and not is_plus_one and invite_token is null
 ;
 
-fn createRound(conn: *pg.Conn, name: []const u8) !void {
+fn createRound(conn: *pg.Conn, name: []const u8) !u32 {
     check.assertLabel(name);
-    try one(conn, create_round_sql, .{name});
+    return one(conn, create_round_sql, .{name});
 }
 
-fn setRoundDates(conn: *pg.Conn, payload: @FieldType(Action, "set_round_dates")) !void {
+fn setRoundDates(conn: *pg.Conn, payload: @FieldType(Action, "set_round_dates")) !u32 {
     if (payload.opens_at) |opens_at| if (payload.rsvp_closes_at) |closes_at| {
         assert(!closes_at.before(opens_at));
     };
-    try one(conn, set_round_dates_sql, .{
+    return one(conn, set_round_dates_sql, .{
         key(payload.round),
         optionalUs(payload.opens_at),
         optionalUs(payload.rsvp_closes_at),
     });
 }
 
-fn createParty(conn: *pg.Conn, payload: @FieldType(Action, "create_party")) !void {
+fn createParty(conn: *pg.Conn, payload: @FieldType(Action, "create_party")) !u32 {
     check.assertLabel(payload.label);
     check.assertLabel(payload.round_name);
     check.assertMaxPlusOnes(payload.max_plus_ones);
-    try one(conn, create_party_sql, .{
+    return one(conn, create_party_sql, .{
         payload.label,
         payload.round_name,
         payload.max_plus_ones,
     });
 }
 
-fn setPartyRound(conn: *pg.Conn, payload: @FieldType(Action, "set_party_round")) !void {
+fn setPartyRound(conn: *pg.Conn, payload: @FieldType(Action, "set_party_round")) !u32 {
     check.assertLabel(payload.round_name);
-    try one(conn, set_party_round_sql, .{ key(payload.party), payload.round_name });
+    return one(conn, set_party_round_sql, .{ key(payload.party), payload.round_name });
 }
 
 fn setPartyMaxPlusOnes(
     conn: *pg.Conn,
     payload: @FieldType(Action, "set_party_max_plus_ones"),
-) !void {
+) !u32 {
     check.assertMaxPlusOnes(payload.max_plus_ones);
-    try one(conn, set_max_plus_ones_sql, .{ key(payload.party), payload.max_plus_ones });
+    return one(conn, set_max_plus_ones_sql, .{ key(payload.party), payload.max_plus_ones });
 }
 
-fn createGuest(conn: *pg.Conn, payload: @FieldType(Action, "create_guest")) !void {
+fn createGuest(conn: *pg.Conn, payload: @FieldType(Action, "create_guest")) !u32 {
     check.assertLabel(payload.party_label);
     check.assertName(payload.name);
     const phone: ?[]const u8 = if (payload.phone) |*found| found.slice() else null;
     if (phone) |text| check.assertPhone(text);
     const invite_token: ?[]const u8 = if (payload.invite_token) |*found| found.slice() else null;
     if (invite_token) |text| check.assertInviteToken(text);
-    try one(conn, create_guest_sql, .{
+    return one(conn, create_guest_sql, .{
         payload.party_label,
         payload.name,
         payload.invited_by,
@@ -347,20 +361,20 @@ fn createGuest(conn: *pg.Conn, payload: @FieldType(Action, "create_guest")) !voi
     });
 }
 
-fn setGuestName(conn: *pg.Conn, payload: @FieldType(Action, "set_guest_name")) !void {
+fn setGuestName(conn: *pg.Conn, payload: @FieldType(Action, "set_guest_name")) !u32 {
     check.assertName(payload.name);
-    try one(conn, set_name_sql, .{ key(payload.guest), payload.name });
+    return one(conn, set_name_sql, .{ key(payload.guest), payload.name });
 }
 
-fn setGuestPhone(conn: *pg.Conn, payload: @FieldType(Action, "set_guest_phone")) !void {
+fn setGuestPhone(conn: *pg.Conn, payload: @FieldType(Action, "set_guest_phone")) !u32 {
     const phone: ?[]const u8 = if (payload.phone) |*found| found.slice() else null;
     if (phone) |text| check.assertPhone(text);
-    try one(conn, set_phone_sql, .{ key(payload.guest), phone });
+    return one(conn, set_phone_sql, .{ key(payload.guest), phone });
 }
 
-fn setInviteToken(conn: *pg.Conn, payload: @FieldType(Action, "set_invite_token")) !void {
+fn setInviteToken(conn: *pg.Conn, payload: @FieldType(Action, "set_invite_token")) !u32 {
     check.assertInviteToken(payload.invite_token.slice());
-    try one(conn, set_token_sql, .{ key(payload.guest), payload.invite_token.slice() });
+    return one(conn, set_token_sql, .{ key(payload.guest), payload.invite_token.slice() });
 }
 
 // Invitations.
@@ -400,15 +414,17 @@ const clear_sent_sql =
 ///   for listed guests it loaded; nothing else sets a token.
 /// - `mark_invite_sent`, `clear_invite_sent`: send-invites and reset-invite (`inviteGuest` or
 ///   `operatorGuest`, the guest).
-fn one(conn: *pg.Conn, sql: []const u8, args: anytype) !void {
+fn one(conn: *pg.Conn, sql: []const u8, args: anytype) !u32 {
     const changed = try conn.exec(sql, args);
     assert(changed.? == 1);
+    return 1;
 }
 
 /// Runs a statement that may change any number of rows, none included.
-fn any(conn: *pg.Conn, sql: []const u8, args: anytype) !void {
+fn any(conn: *pg.Conn, sql: []const u8, args: anytype) !u32 {
     const changed = try conn.exec(sql, args);
     assert(changed.? >= 0);
+    return @intCast(changed.?);
 }
 
 /// An id as its `bigint` column binds it.

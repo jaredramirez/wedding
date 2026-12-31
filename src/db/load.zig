@@ -13,7 +13,10 @@
 //! - the guest's newest code, for a code, which is used once;
 //! - the round's, party's or guest's row for the operator commands that change it;
 //! - for the import, a transaction-level advisory lock, so two imports run one after the other,
-//!   and then every party's row, so the import and a party decision cannot deadlock.
+//!   and then every party's row, so the import and a party decision cannot deadlock;
+//! - for `wedding send-invites`, `trySendLock`, a transaction-level advisory lock per guest held
+//!   while Messages takes the text, so two runs text a guest once, and the guest's row only
+//!   to record it, so the guest's own requests never wait for Messages.
 //!
 //! With `.read` it takes no lock, so a page load, a report or a read-only transaction can call
 //! it. Then nothing the caller applies may depend on what it read.
@@ -58,7 +61,9 @@ pub fn holdsLocks(conn: *const pg.Conn) bool {
     return conn._state == .transaction;
 }
 
-/// A query, and the same query locking the rows the decision depends on.
+/// A query of one table, and the same query locking the rows the decision depends on. When a
+/// row it waited for changed, Postgres checks the row's new version against the `where`, so
+/// what it returns is what the other transaction committed.
 const Lockable = struct {
     read: []const u8,
     change: []const u8,
@@ -78,15 +83,44 @@ const Lockable = struct {
     }
 };
 
+/// A query that joins the row a decision depends on to the rows it points at, such as a guest
+/// to its party and round. Locked in the same statement, a row that changed while the
+/// statement waited for it is checked anew, but the rows joined to it are the ones the
+/// statement read before it waited: a party moved to another round, or a guest to another
+/// party, matches nothing, and the loader finds no row. So `.change` locks the row in a
+/// statement of its own, `lock`, and then runs `read`, which takes a new snapshot and sees what
+/// the transaction it waited for committed. Both take the same arguments.
+const LockedJoin = struct {
+    lock: []const u8,
+    read: []const u8,
+
+    /// For `.change`, locks the row and returns whether one matched. When none did, the caller
+    /// reads nothing: a row `read` found then would not be locked. For `.read`, locks nothing.
+    fn lockRow(locked: LockedJoin, conn: *pg.Conn, intent: Intent, args: anytype) !bool {
+        switch (intent) {
+            .read => return true,
+            .change => {
+                assert(holdsLocks(conn));
+                var found = (try conn.row(locked.lock, args)) orelse return false;
+                try found.deinit();
+                return true;
+            },
+        }
+    }
+};
+
 // Signing in.
 
-const claim_guest_sql: Lockable = .init(
+const claim_guest_sql: LockedJoin = .{
+    .lock = "select 1 from guests where invite_token = $1 for no key update",
+    .read =
     \\select g.id, g.name, g.email is not null, r.opens_at, r.rsvp_closes_at
     \\from guests g
     \\join parties p on p.id = g.party_id
     \\join invite_rounds r on r.id = p.round_id
     \\where g.invite_token = $1
-, "for no key update of g");
+    ,
+};
 
 /// The guest an invite link names, their row locked for `.change`. Their name is copied into
 /// `scratch`.
@@ -96,8 +130,9 @@ pub fn claimGuest(
     invite_token: token.InviteToken,
     intent: Intent,
 ) !?claim.Guest {
-    const sql = claim_guest_sql.sql(conn, intent);
-    var found = (try conn.row(sql, .{invite_token.slice()})) orelse return null;
+    const args = .{invite_token.slice()};
+    if (!try claim_guest_sql.lockRow(conn, intent, args)) return null;
+    var found = (try conn.row(claim_guest_sql.read, args)) orelse return null;
     errdefer finish(found.result);
     const guest: claim.Guest = .{
         .id = try id(state.GuestId, found.row, 0),
@@ -168,21 +203,25 @@ pub fn counts(conn: *pg.Conn, request: Request) !rate_limit.Counts {
     return result;
 }
 
-const request_guest_sql: Lockable = .init(
+const guest_by_email_lock_sql = "select 1 from guests where email = $1 for no key update";
+const request_guest_sql: LockedJoin = .{
+    .lock = guest_by_email_lock_sql,
+    .read =
     \\select g.id, r.opens_at, r.rsvp_closes_at
     \\from guests g
     \\join parties p on p.id = g.party_id
     \\join invite_rounds r on r.id = p.round_id
     \\where g.email = $1
-, "for no key update of g");
+    ,
+};
 
 /// `POST /login`. With `.change`, the guest's row is locked, so `wedding unlink-email` cannot
 /// remove the email between this load and the code it creates.
 pub fn requestState(conn: *pg.Conn, request: Request, intent: Intent) !login.RequestState {
     const guest: ?login.Guest = guest: {
-        const sql = request_guest_sql.sql(conn, intent);
-        var found = (try conn.row(sql, .{request.email.slice()})) orelse
-            break :guest null;
+        const args = .{request.email.slice()};
+        if (!try request_guest_sql.lockRow(conn, intent, args)) break :guest null;
+        var found = (try conn.row(request_guest_sql.read, args)) orelse break :guest null;
         errdefer finish(found.result);
         const guest: login.Guest = .{
             .id = try id(state.GuestId, found.row, 0),
@@ -194,13 +233,16 @@ pub fn requestState(conn: *pg.Conn, request: Request, intent: Intent) !login.Req
     return .{ .guest = guest, .counts = try counts(conn, request) };
 }
 
-const code_guest_sql: Lockable = .init(
+const code_guest_sql: LockedJoin = .{
+    .lock = guest_by_email_lock_sql,
+    .read =
     \\select g.id, g.email_verified_at is not null, r.opens_at, r.rsvp_closes_at
     \\from guests g
     \\join parties p on p.id = g.party_id
     \\join invite_rounds r on r.id = p.round_id
     \\where g.email = $1
-, "for no key update of g");
+    ,
+};
 // The newest code is the only one that counts, so one row is all this asks for. It is the
 // last created, by id, as the model takes it; a clock that steps back cannot reorder them.
 // `login_codes_guest_id_idx` finds the guest's codes and sorts the few it finds.
@@ -216,9 +258,10 @@ const newest_code_sql: Lockable = .init(
 /// `.change`.
 pub fn codeState(conn: *pg.Conn, email: EmailAddress, intent: Intent) !login.CodeState {
     const guest: login.CodeGuest = guest: {
-        const sql = code_guest_sql.sql(conn, intent);
-        var found = (try conn.row(sql, .{email.slice()})) orelse
-            return .{ .guest = null, .newest_code = null };
+        const args = .{email.slice()};
+        const none: login.CodeState = .{ .guest = null, .newest_code = null };
+        if (!try code_guest_sql.lockRow(conn, intent, args)) return none;
+        var found = (try conn.row(code_guest_sql.read, args)) orelse return none;
         errdefer finish(found.result);
         const guest: login.CodeGuest = .{
             .id = try id(state.GuestId, found.row, 0),
@@ -274,12 +317,15 @@ pub fn session(conn: *pg.Conn, session_token: token.SessionToken) !?login.Sessio
 
 // Parties.
 
-const party_sql: Lockable = .init(
+const party_sql: LockedJoin = .{
+    .lock = "select 1 from parties where id = $1 for no key update",
+    .read =
     \\select p.max_plus_ones, r.opens_at, r.rsvp_closes_at
     \\from parties p
     \\join invite_rounds r on r.id = p.round_id
     \\where p.id = $1
-, "for no key update of p");
+    ,
+};
 const party_guests_sql: Lockable = .init(std.fmt.comptimePrint(
     \\select id, name, is_plus_one, rsvp, dietary, email, email_verified_at is not null
     \\from guests
@@ -299,8 +345,9 @@ pub fn party(
 ) !?state.Party {
     // In a block of its own, so the row is not released twice when reading the guests fails.
     const max_plus_ones: u8, const party_round: state.Round = row: {
-        const sql = party_sql.sql(conn, intent);
-        var found = (try conn.row(sql, .{key(party_id)})) orelse return null;
+        const args = .{key(party_id)};
+        if (!try party_sql.lockRow(conn, intent, args)) return null;
+        var found = (try conn.row(party_sql.read, args)) orelse return null;
         errdefer finish(found.result);
         const max_plus_ones = try found.get(i32, 0);
         check.assertMaxPlusOnes(max_plus_ones);
@@ -380,12 +427,15 @@ pub fn roundState(conn: *pg.Conn, round_name: []const u8, intent: Intent) !?oper
     return result;
 }
 
-const moving_party_sql: Lockable = .init(
+const moving_party_sql: LockedJoin = .{
+    .lock = "select 1 from parties where label = $1 for no key update",
+    .read =
     \\select p.id, r.name
     \\from parties p
     \\join invite_rounds r on r.id = p.round_id
     \\where p.label = $1
-, "for no key update of p");
+    ,
+};
 
 /// The party labelled `label` and its round's name, its row locked for `.change`, for
 /// `wedding move-party`.
@@ -397,8 +447,8 @@ pub fn movingParty(
     intent: Intent,
 ) !?operator.MovingParty {
     check.assertLabel(label);
-    const sql = moving_party_sql.sql(conn, intent);
-    var found = (try conn.row(sql, .{label})) orelse return null;
+    if (!try moving_party_sql.lockRow(conn, intent, .{label})) return null;
+    var found = (try conn.row(moving_party_sql.read, .{label})) orelse return null;
     errdefer finish(found.result);
     const result: operator.MovingParty = .{
         .id = try id(state.PartyId, found.row, 0),
@@ -432,27 +482,77 @@ pub fn operatorGuest(
     return result;
 }
 
-const invite_guest_sql: Lockable = .init(
-    \\select is_plus_one, phone is not null, invite_sent_at is not null, invited_by from guests
-    \\where id = $1
+const email_guest_sql: Lockable = .init(
+    \\select id, invite_sent_at is not null from guests where email = $1
 , "for no key update");
 
-/// A guest of the round `wedding send-invites` texts, their row locked for `.change`.
+/// The guest who has `email`, their row locked for `.change`, for `wedding unlink-email`. One
+/// table, so when another transaction changed the guest's email while this waited, its `where`
+/// is checked against the new one, and a guest whose email is gone is not found.
+pub fn emailGuest(conn: *pg.Conn, email: EmailAddress, intent: Intent) !?operator.GuestState {
+    const sql = email_guest_sql.sql(conn, intent);
+    var found = (try conn.row(sql, .{email.slice()})) orelse return null;
+    errdefer finish(found.result);
+    const result: operator.GuestState = .{
+        .id = try id(state.GuestId, found.row, 0),
+        .has_email = true,
+        .invite_sent = try found.get(bool, 1),
+    };
+    try found.deinit();
+    return result;
+}
+
+const invite_guest_sql: LockedJoin = .{
+    .lock = "select 1 from guests where id = $1 for no key update",
+    .read =
+    \\select g.is_plus_one, g.phone, g.invite_sent_at is not null, g.invited_by,
+    \\  r.id, r.opens_at, r.rsvp_closes_at
+    \\from guests g
+    \\join parties p on p.id = g.party_id
+    \\join invite_rounds r on r.id = p.round_id
+    \\where g.id = $1
+    ,
+};
+
+/// A guest `wedding send-invites` texts, with their party's round read in the same statement,
+/// their row locked for `.change`.
 pub fn inviteGuest(conn: *pg.Conn, guest_id: state.GuestId, intent: Intent) !?operator.InviteGuest {
-    const sql = invite_guest_sql.sql(conn, intent);
-    var found = (try conn.row(sql, .{key(guest_id)})) orelse return null;
+    const args = .{key(guest_id)};
+    if (!try invite_guest_sql.lockRow(conn, intent, args)) return null;
+    var found = (try conn.row(invite_guest_sql.read, args)) orelse return null;
     errdefer finish(found.result);
     const result: operator.InviteGuest = .{
         .id = guest_id,
         .is_plus_one = try found.get(bool, 0),
-        .has_phone = try found.get(bool, 1),
+        .phone = try optionalPhone(found.row, 1),
         .invite_sent = try found.get(bool, 2),
         .invited_by = try found.get(?state.Inviter, 3),
+        .round_id = try id(state.RoundId, found.row, 4),
+        .round = try round(found.row, 5),
     };
     try found.deinit();
-    if (result.is_plus_one) assert(!result.has_phone and result.invited_by == null);
+    if (result.is_plus_one) assert(result.phone == null and result.invited_by == null);
     if (!result.is_plus_one) assert(result.invited_by != null);
     return result;
+}
+
+/// Any number, the same in every binary, unlike the import's and `migrate.zig`'s keys. With a
+/// guest's id it is the key of the advisory lock `trySendLock` takes.
+pub const send_lock_class: i32 = 0x7765_6433; // "wed3"
+
+/// Tries to take the transaction-level advisory lock that keeps other `wedding send-invites`
+/// runs from the guest while a text to them is handed over, and returns whether it did. It
+/// never waits: a lock lost with its run's connection would be handed to a waiter that then
+/// texts the guest again. Nothing else takes it, and it is taken before the guest's row.
+pub fn trySendLock(conn: *pg.Conn, guest_id: state.GuestId) !bool {
+    assert(holdsLocks(conn));
+    const object = std.math.cast(i32, key(guest_id)) orelse return error.GuestIdTooLarge;
+    const sql = "select pg_try_advisory_xact_lock($1, $2)";
+    var found = (try conn.row(sql, .{ send_lock_class, object })).?;
+    errdefer finish(found.result);
+    const taken = try found.get(bool, 0);
+    try found.deinit();
+    return taken;
 }
 
 /// Memory `importCurrent` writes into, sized for every row the limits allow.

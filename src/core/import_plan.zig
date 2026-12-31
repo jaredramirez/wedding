@@ -61,13 +61,26 @@ pub const Warning = union(enum) {
     limit_below_plus_ones: struct { party: []const u8, max_plus_ones: u8, plus_ones_count: u8 },
     /// In the database and not in the file. Removing it is a separate, deliberate step.
     party_not_in_file: []const u8,
-    guest_not_in_file: struct { party: []const u8, name: []const u8 },
+    guest_not_in_file: struct {
+        party: []const u8,
+        name: []const u8,
+        /// The first row of the file with this guest's phone number, which `send-invites`
+        /// would text too, with another link.
+        shares_phone_with: ?Holder,
+    },
     /// A plus-one the party added has the name of a guest the list adds.
     plus_one_shares_name: struct { party: []const u8, name: []const u8 },
     /// The guest was texted at their old number. The new one is not texted until the operator
     /// runs `wedding reset-invite` for them.
     phone_changed_after_invite: struct { party: []const u8, name: []const u8 },
+    /// Two rows of the file have one phone number, so `send-invites` texts it twice, with two
+    /// links, as when a guest moved to another party in the file. `with` is the first row
+    /// that has it.
+    shared_phone: struct { party: []const u8, name: []const u8, with: Holder },
 };
+
+/// A listed guest, by party and name.
+pub const Holder = struct { party: []const u8, name: []const u8 };
 
 pub const Problem = enum {
     /// The row adds a round past `limits.rounds_max`.
@@ -133,6 +146,7 @@ pub fn plan(
     planner.planRounds();
     planner.planParties();
     planner.planGuests();
+    planner.warnSharedPhones();
     planner.listMissing();
     return .{
         .actions = planner.actions.items,
@@ -158,7 +172,7 @@ const Planner = struct {
 
     fn warn(planner: *Planner, warning: Warning) void {
         // `import_warnings_max` covers every warning: `current` is within its limits, and each
-        // party and row of the file warns at most twice.
+        // party and row of the file warns at most three times.
         planner.warnings.appendBounded(warning) catch unreachable;
     }
 
@@ -364,20 +378,98 @@ const Planner = struct {
         return token.inviteToken(&random);
     }
 
+    /// Lists each party and listed guest the file leaves out. A guest of a party the file leaves
+    /// out is listed only when a row has their phone number.
     fn listMissing(planner: *Planner) void {
         for (planner.current.parties) |*party| {
-            if (!planner.inFile(party.label, null)) {
-                planner.warn(.{ .party_not_in_file = party.label });
-                continue;
-            }
+            const party_in_file = planner.inFile(party.label, null);
+            if (!party_in_file) planner.warn(.{ .party_not_in_file = party.label });
             for (planner.current.guests) |guest| {
                 if (guest.party != party.id or guest.is_plus_one) continue;
-                if (planner.inFile(party.label, guest.name)) continue;
-                planner.warn(
-                    .{ .guest_not_in_file = .{ .party = party.label, .name = guest.name } },
-                );
+                if (!party_in_file and planner.sharer(guest.phone) == null) continue;
+                if (party_in_file and planner.inFile(party.label, guest.name)) continue;
+                planner.warn(.{ .guest_not_in_file = .{
+                    .party = party.label,
+                    .name = guest.name,
+                    .shares_phone_with = planner.sharer(guest.phone),
+                } });
             }
         }
+        planner.warnKeptSharedPhones();
+    }
+
+    /// Warns of each guest the database keeps and the file leaves out whose phone number no row
+    /// has and an earlier such guest has, naming the first. A row's number is warned of with the
+    /// guest who is not in the file.
+    fn warnKeptSharedPhones(planner: *Planner) void {
+        for (planner.current.guests) |guest| {
+            if (!planner.kept(guest)) continue;
+            const number = guest.phone orelse continue;
+            if (planner.firstRowWith(&number) != null) continue;
+            // The guest itself is kept and has it, so a first one is found.
+            const first = planner.firstKeptWith(&number).?;
+            if (first.id == guest.id) continue;
+            planner.warn(.{ .shared_phone = .{
+                .party = planner.partyLabel(guest.party),
+                .name = guest.name,
+                .with = .{ .party = planner.partyLabel(first.party), .name = first.name },
+            } });
+        }
+    }
+
+    /// Whether the database keeps `guest`, a listed guest no row of the file names.
+    fn kept(planner: *const Planner, guest: Guest) bool {
+        return !guest.is_plus_one and !planner.inFile(planner.partyLabel(guest.party), guest.name);
+    }
+
+    /// The first guest the database keeps with `phone`.
+    fn firstKeptWith(planner: *const Planner, number: *const Phone) ?Guest {
+        for (planner.current.guests) |guest| {
+            if (!planner.kept(guest)) continue;
+            const found = guest.phone orelse continue;
+            if (std.mem.eql(u8, found.slice(), number.slice())) return guest;
+        }
+        return null;
+    }
+
+    fn partyLabel(planner: *const Planner, id: state.PartyId) []const u8 {
+        for (planner.current.parties) |party| if (party.id == id) return party.label;
+        // `Current` holds every guest's party.
+        unreachable;
+    }
+
+    /// Warns of each row whose phone number an earlier row has, naming the first.
+    fn warnSharedPhones(planner: *Planner) void {
+        for (planner.rows, 0..) |row, index| {
+            const number = row.phone orelse continue;
+            // The row itself has it, so a first row is found.
+            const first = planner.firstRowWith(&number).?;
+            if (first == index) continue;
+            planner.warn(.{ .shared_phone = .{
+                .party = row.party,
+                .name = row.name,
+                .with = planner.holder(first),
+            } });
+        }
+    }
+
+    /// The index of the first row with `phone`.
+    fn firstRowWith(planner: *const Planner, number: *const Phone) ?usize {
+        for (planner.rows, 0..) |row, index| {
+            const found = row.phone orelse continue;
+            if (std.mem.eql(u8, found.slice(), number.slice())) return index;
+        }
+        return null;
+    }
+
+    /// The first row with `phone`, when there is one.
+    fn sharer(planner: *const Planner, number: ?Phone) ?Holder {
+        const found = number orelse return null;
+        return planner.holder(planner.firstRowWith(&found) orelse return null);
+    }
+
+    fn holder(planner: *const Planner, index: usize) Holder {
+        return .{ .party = planner.rows[index].party, .name = planner.rows[index].name };
     }
 
     /// Whether a row has the party, and the guest's name in it when `name` is given.
@@ -460,10 +552,10 @@ fn testRow(
 }
 
 const example_rows = [_]csv.GuestRow{
-    testRow("Round 1", "Rivera household", "Ana Rivera", "(555) 010-1234", 1),
-    testRow("Round 1", "Rivera household", "Luis Rivera", "555-010-5678", 0),
+    testRow("Round 1", "Rivera household", "Ana Rivera", "(555) 210-1234", 1),
+    testRow("Round 1", "Rivera household", "Luis Rivera", "555-210-5678", 0),
     testRow("Round 1", "Rivera household", "Mia Rivera", null, 0),
-    testRow("Round 2", "Sam Okafor", "Sam Okafor", "555-010-9876", 1),
+    testRow("Round 2", "Sam Okafor", "Sam Okafor", "555-210-9876", 1),
 };
 
 test "an empty database gets the rounds, parties and guests, with a token for each phone" {
@@ -527,8 +619,8 @@ fn testCurrent(guests: []const Guest) Current {
 
 test "a list that matches the database plans nothing" {
     const guests = [_]Guest{
-        testGuest(1, 1, "Ana Rivera", "(555) 010-1234", true),
-        testGuest(2, 1, "Luis Rivera", "555-010-5678", true),
+        testGuest(1, 1, "Ana Rivera", "(555) 210-1234", true),
+        testGuest(2, 1, "Luis Rivera", "555-210-5678", true),
         testGuest(3, 1, "Mia Rivera", null, false),
     };
     var current = testCurrent(&guests);
@@ -545,7 +637,7 @@ test "changed phones, inviters and limits are set, and a token is added but neve
     plus_one.is_plus_one = true;
     plus_one.invited_by = null;
     const guests = [_]Guest{
-        testGuest(1, 1, "Ana Rivera", "555-010-0000", true),
+        testGuest(1, 1, "Ana Rivera", "555-210-0000", true),
         testGuest(2, 1, "Luis Rivera", null, false),
         testGuest(3, 1, "Mia Rivera", null, false),
         plus_one,
@@ -562,10 +654,10 @@ test "changed phones, inviters and limits are set, and a token is added but neve
     try std.testing.expectEqual(6, taken.len);
     try std.testing.expectEqualStrings("Round 2", taken[0].set_party_round.round_name);
     try std.testing.expectEqual(0, taken[1].set_party_max_plus_ones.max_plus_ones);
-    try std.testing.expectEqualStrings("+15550101234", taken[2].set_guest_phone.phone.?.slice());
+    try std.testing.expectEqualStrings("+15552101234", taken[2].set_guest_phone.phone.?.slice());
     try std.testing.expectEqual(.groom, taken[3].set_guest_inviter.invited_by);
     // Luis gains a phone, and so a token. Ana keeps hers.
-    try std.testing.expectEqualStrings("+15550105678", taken[4].set_guest_phone.phone.?.slice());
+    try std.testing.expectEqualStrings("+15552105678", taken[4].set_guest_phone.phone.?.slice());
     try std.testing.expectEqual(
         @as(state.GuestId, @fromBackingInt(2)),
         taken[5].set_invite_token.guest,
@@ -616,17 +708,17 @@ test "a row naming a listed guest in another case matches them, and respells the
 }
 
 test "a phone changed after the guest was texted is changed, with a warning" {
-    var texted = testGuest(1, 1, "Ana Rivera", "555-010-1234", true);
+    var texted = testGuest(1, 1, "Ana Rivera", "555-210-1234", true);
     texted.invite_sent = true;
     const guests = [_]Guest{texted};
     var current = testCurrent(&guests);
     current.parties = parties[0..1];
     var rows = [_]csv.GuestRow{
-        testRow("Round 1", "Rivera household", "Ana Rivera", "555-010-9999", 2),
+        testRow("Round 1", "Rivera household", "Ana Rivera", "555-210-9999", 2),
     };
     var result = plan(&rows, &current, &zeros, test_buffers);
     const changed = result.actions[0].set_guest_phone.phone.?;
-    try std.testing.expectEqualStrings("+15550109999", changed.slice());
+    try std.testing.expectEqualStrings("+15552109999", changed.slice());
     try std.testing.expectEqual(1, result.warnings.len);
     const warned = result.warnings[0].phone_changed_after_invite;
     try std.testing.expectEqualStrings("Ana Rivera", warned.name);
@@ -636,6 +728,39 @@ test "a phone changed after the guest was texted is changed, with a warning" {
     try std.testing.expectEqual(null, result.actions[0].set_guest_phone.phone);
     try std.testing.expectEqual(1, result.warnings.len);
     try std.testing.expect(result.warnings[0] == .party_without_phone);
+}
+
+test "a phone on two listed guests is warned of, naming both, from the file or the database" {
+    // Ana moved from Gone household to the Riveras in the file, so she would get a second
+    // guest with her phone and a second link. Luis and Sam share a number in the file.
+    const guests = [_]Guest{
+        testGuest(1, 2, "Ana Rivera", "555-210-1234", true),
+        testGuest(2, 2, "Bo Gone", "555-210-4444", true),
+        // Cy and Di, both left out of the file, share a number no row has.
+        testGuest(3, 2, "Cy Gone", "555-210-7777", true),
+        testGuest(4, 2, "Di Gone", "555-210-7777", true),
+    };
+    var rows = [_]csv.GuestRow{
+        testRow("Round 1", "Rivera household", "Ana Rivera", "555-210-1234", 0),
+        testRow("Round 1", "Rivera household", "Luis Rivera", "555-210-5678", 0),
+        testRow("Round 2", "Sam Okafor", "Sam Okafor", "(555) 210-5678", 0),
+    };
+    const result = plan(&rows, &testCurrent(&guests), &zeros, test_buffers);
+    try std.testing.expectEqual(4, result.warnings.len);
+    const shared = result.warnings[0].shared_phone;
+    try std.testing.expectEqualStrings("Sam Okafor", shared.name);
+    try std.testing.expectEqualStrings("Luis Rivera", shared.with.name);
+    try std.testing.expectEqualStrings("Rivera household", shared.with.party);
+    try std.testing.expectEqualStrings("Gone household", result.warnings[1].party_not_in_file);
+    // Of Gone household's guests only Ana, whose number a row has, is listed by name.
+    const moved = result.warnings[2].guest_not_in_file;
+    try std.testing.expectEqualStrings("Ana Rivera", moved.name);
+    try std.testing.expectEqualStrings("Gone household", moved.party);
+    try std.testing.expectEqualStrings("Rivera household", moved.shares_phone_with.?.party);
+    const kept = result.warnings[3].shared_phone;
+    try std.testing.expectEqualStrings("Di Gone", kept.name);
+    try std.testing.expectEqualStrings("Gone household", kept.party);
+    try std.testing.expectEqualStrings("Cy Gone", kept.with.name);
 }
 
 /// A database for the limit tests, too large for a test's stack.
@@ -769,7 +894,7 @@ var fuzz_current: model.Model.ImportBuffers = undefined;
 const fuzz_rounds = [_][]const u8{ "Round 1", "Round 2", "Round 3" };
 const fuzz_parties = [_][]const u8{ "P0", "P1", "P2", "P3", "P4" };
 const fuzz_names = [_][]const u8{ "Ana", "Bo", "Cy", "Di", "Ed" };
-const fuzz_phones = [_][]const u8{ "555-010-0001", "555-010-0002", "555-010-0003" };
+const fuzz_phones = [_][]const u8{ "555-210-0001", "555-210-0002", "555-210-0003" };
 
 /// A guest list the fuzzer chose, valid as `csv.parseGuestList` would return it.
 fn fuzzRows(

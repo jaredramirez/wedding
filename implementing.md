@@ -217,6 +217,6 @@ Some "Done when" checks need the owner, because they need a Mac, a real account 
 | --- | --- |
 | 0 | A deliberately broken property makes `wedding fuzz` fail on a Mac. |
 | 3 | The calendar file imports into Apple Calendar and Google Calendar, and the "Add to Google Calendar" link opens the event with the right date. |
-| 5 | On a Mac, a test round holding only the couple receives its texts. |
+| 5 | On a Mac, a test round holding only the couple and one phone without iMessage receives its texts on every phone. The script that hands a text to Messages has never run, and may reach iMessage users only; see "Sending the invitations" in the design. |
 | 6 | With a real Resend API key, a queued row arrives in an inbox once. |
 | 7 | Everything in its "Done when": it all needs the AWS account, the DNS records and a deployed server. |

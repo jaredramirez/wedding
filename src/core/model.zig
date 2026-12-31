@@ -689,9 +689,11 @@ pub const Model = struct {
         return .{
             .id = id,
             .is_plus_one = found.is_plus_one,
-            .has_phone = found.phone != null,
+            .phone = found.phone,
             .invite_sent = found.invite_sent_at != null,
             .invited_by = found.invited_by,
+            .round_id = model.parties[slot(found.party, model.parties_count)].round,
+            .round = model.roundOf(found.party),
         };
     }
 
@@ -702,6 +704,12 @@ pub const Model = struct {
             .has_email = found.email != null,
             .invite_sent = found.invite_sent_at != null,
         };
+    }
+
+    /// The guest who has `email`, as `wedding unlink-email` finds them.
+    pub fn emailGuest(model: *const Model, email: EmailAddress) ?operator.GuestState {
+        const id = model.emailOwner(email) orelse return null;
+        return model.operatorGuest(id);
     }
 };
 
@@ -765,7 +773,7 @@ const test_lower_names = [_][]const u8{ "ana", "bo", "cy", "di" };
 const test_plus_one_names = [_][]const u8{ "Sam", "Jo", "ana", "Lee" };
 const test_messages = [_][]const u8{ "", "See you!", "Allergic to nuts" };
 const dietary_choices = [_]state.Dietary{ .none, .gluten_free, .vegetarian };
-const test_phones = [_][]const u8{ "555-010-0001", "555-010-0002", "555-010-0003" };
+const test_phones = [_][]const u8{ "555-210-0001", "555-210-0002", "555-210-0003" };
 
 pub const Step = enum {
     advance_time,
@@ -1435,6 +1443,7 @@ fn importList(run: *Run, params: Params) !void {
         .party_not_in_file,
         .guest_not_in_file,
         .plus_one_shares_name,
+        .shared_phone,
         => {},
     };
     run.apply(planned.actions);
@@ -1521,7 +1530,7 @@ fn byte(value: u64, index: u3) u8 {
 /// `wedding unlink-email` for the email `a` picks.
 fn unlinkEmail(run: *Run, a: u64) !void {
     const owner = test_model.emailOwner(run.email(a));
-    const guest = if (owner) |id| test_model.operatorGuest(id) else null;
+    const guest = test_model.emailGuest(run.email(a));
     const decision = operator.decideUnlinkEmail(guest, run.now);
     run.apply(decision.slice());
     reach(run, decision.outcome);
@@ -1573,18 +1582,29 @@ fn resetInvite(run: *Run, a: u64) !void {
 }
 
 /// `wedding send-invites` reaching the listed guest `a` picks, with `--invited-by` by
-/// `(a >> 32) % 3`, of none, the bride and the groom.
+/// `(a >> 32) % 3`, of none, the bride and the groom, run for the guest's own round, or when
+/// bit 40 of `a` is set for the round after it, as when the guest moved since the run began.
+/// A text it decides to send is recorded as the command records it, after the hand-off.
 fn sendInvite(run: *Run, a: u64) !void {
     const id = pickListed(a) orelse return;
     const filters = [_]?state.Inviter{ null, .bride, .groom };
+    const guest = test_model.inviteGuest(id);
+    const other = (a >> 40) & 1;
     const input: operator.SendInput = .{
-        .round = test_model.roundOf(test_model.guestAt(id).party),
-        .guest = test_model.inviteGuest(id),
+        .round_id = @fromBackingInt(@backingInt(guest.round_id) + @as(i64, @intCast(other))),
+        .guest = guest,
         .invited_by = filters[(a >> 32) % filters.len],
     };
     const decision = operator.decideSendInvite(input, run.now);
-    run.apply(decision.slice());
     reach(run, decision.outcome);
+    if (decision.outcome == .send) {
+        const record = operator.decideRecordSent(.{
+            .guest = test_model.inviteGuest(id),
+            .texted = guest.phone.?,
+        }, run.now);
+        try std.testing.expectEqual(.recorded, record.outcome);
+        run.apply(record.slice());
+    }
     // A second run texts nobody the first one texted.
     var again = input;
     again.guest = test_model.inviteGuest(id);
@@ -1900,6 +1920,11 @@ const corpus_operator = sequence(park_in_round_2, &.{
     .{ .claim, .{ .a = 4 * 1, .b = 4 } },
     .{ .unlink_email, .{ .a = 1 } },
     .{ .unlink_email, .{ .a = 2 } },
+    // Every round closed an hour ago: a send is refused.
+    .{ .set_round_dates, .{ .a = 0 | (2 << 8) | (4 << 16) } },
+    .{ .set_round_dates, .{ .a = 1 | (2 << 8) | (4 << 16) } },
+    .{ .set_round_dates, .{ .a = 2 | (2 << 8) | (4 << 16) } },
+    .{ .send_invite, .{ .a = 0 } },
 });
 
 /// One IP sends ten emails in an hour, and its next claim is refused.

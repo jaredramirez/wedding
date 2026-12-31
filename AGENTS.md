@@ -21,8 +21,8 @@ Plain `nix develop` fails: this repository uses git's SHA-256 object format, whi
 | `zig build -Doptimize=ReleaseSafe -Dbuild-id=<commit hash>` | Builds the binaries as a release is built. With any optimize mode other than Debug, the build fails unless `-Dbuild-id` is 7 to 64 lowercase hex digits, so a deploy cannot serve `?v=dev` or an empty `?v=`. |
 | `zig build run` | Starts `wedding-server` on `http://localhost:8080`. Static files are served with `no-cache`, because the build id is `dev`. |
 | `zig build test` | Runs the example tests and replays every fuzz corpus. |
-| `wedding dev-db` | Starts the development Postgres in `.dev/postgres/` with TLS on, applies pending migrations, and seeds a new database from `sample/guests.csv`. `wedding dev-db stop` stops it; `wedding dev-db reset` deletes it and starts from nothing. |
-| `zig build test-db` | Runs the database tests and the handler tests (`src/server/tests.zig`) against that cluster. Each test makes a database of its own and drops it, so the seeded `wedding` database is left as it was. |
+| `wedding dev-db` | Starts the development Postgres in `.dev/postgres/` with TLS on, applies pending migrations, and seeds a new database from `sample/guests.csv`. `wedding dev-db stop` stops it; `wedding dev-db reset` deletes it and starts from nothing. A database made before a migration file changed keeps the old schema, since a migration that ran is never run again; reset it. |
+| `zig build test-db` | Runs the database tests, the handler tests (`src/server/tests.zig`) and the operator commands' tests (`src/tools/tests.zig`) against that cluster. Each test makes a database of its own and drops it, so the seeded `wedding` database is left as it was. |
 | `wedding smoke` | Starts the built `wedding-server` on a free port against the development database and drives the guest flow over HTTP with JavaScript off: it claims a link, signs in with the code read from `email_outbox`, saves an RSVP, and adds and removes a plus-one. It puts the guest and party it used back as it found them, passing or failing, but a run killed part-way leaves its changes until `wedding dev-db reset`. It leaves the server's log in `.dev/smoke-server.log`. Run `zig build` and `wedding dev-db` first. |
 | `wedding-release migrate [--status]` | Applies the pending migrations to `DATABASE_URL`, or lists them and changes nothing. |
 | `zig build lint` | Checks the rules in implementing.md that a program can check. |
@@ -62,4 +62,40 @@ Set them inside the shell, as here: the dev shell sets both, over any value expo
 
 ## Operating the site
 
-The operator commands arrive in package 5, and this section will list each one with the rules for running it.
+The couple reads and changes the guest data with `wedding`, usually by asking an agent. Run every command from the repository's root, inside the dev shell, after `zig build`. Each takes an environment first: `dev` or `prod`. `dev` reaches only this checkout's cluster, the one `wedding dev-db` runs, and refuses in one line when `DATABASE_URL` points anywhere else or the cluster is stopped. `prod` refuses for now with one line: it needs the AWS tunnel, which comes with the deploy.
+
+Rules:
+
+- Read commands are safe to run whenever asked. Each runs in a read-only transaction and takes no lock, so it cannot change a table or hold up a guest. `query` is the exception to "safe whenever": see its row.
+- A command that changes data prints what it would do and stops. Run it again with `--apply` to do it; it prints the rows each action changed. Show the owner the dry run first.
+- Run a change against `prod`, or `send-invites --send` anywhere, only when the owner asked for that change or that round in this conversation. `--apply` against `prod` also waits for the owner to type `prod`. Show the dry run of `send-invites` before `--send`: it texts real people.
+- Guest names match ignoring case: `"ana rivera"` finds Ana Rivera. Party labels and round names are exact. When one matches nothing, the refusal names the spelling that differs only in case, such as `did you mean Round 2?`; use that spelling.
+- Dates are days in the event's zone, `YYYY-MM-DD`. `--open` is the start of the day and `--rsvp-by` the end of it.
+- Output names guests, phones and emails. Never paste it, or an invite link, into a commit, a pull request or an issue. Exports go to `data/exports/`, which git ignores.
+- A command exits non-zero on a refusal, with the reason on standard error.
+- Never edit a row by hand, with a database client on `dev` or through `wedding tunnel prod` once package 7 adds it, except the one statement the send-invites row gives. The tools and the server stop on any stored value core would refuse, such as a name with a leading space, a message over its limit or an email with a trailing space, and the server stops each time it loads that party.
+
+Read commands:
+
+| Command | Answers |
+| --- | --- |
+| `wedding report dev` | Per round and for all rounds: parties, listed guests, how many set up their invitation (have an email), yes, no and pending among listed guests, plus-ones added of allowed, people attending (listed yes plus plus-ones), and their dietary needs. "How many people have said yes?" is the `listed guests: N yes` line; "how many are coming?" is `attending`. |
+| `wedding parties dev [--round "Round 1"]` | Every party with its members, plus-ones, answers, dietary needs, emails and message. |
+| `wedding unclaimed dev [--invited-by bride]` | Guests in open rounds who were texted and have not set up their invitation, with phone numbers, for a nudge. |
+| `wedding link dev "Rivera household" "Ana Rivera"` | A guest's link, for someone who lost the text. |
+| `wedding outbox dev` | Emails sent today, and each unsent one: waiting, failing, failed or expired, with its last error. |
+| `wedding query dev "select name, rsvp from guests where rsvp = 'yes'"` | Any other read-only question of the owner's own; one JSON object per row, keyed by column name, so name each column (`select 1, 2` repeats a key). One query expression only, at most 10,000 rows and 30 seconds. No statement in it can change a table's rows or the schema, but a function the role may call still runs, and on `dev` the role is a superuser: call no function with an effect, such as `pg_advisory_lock` or `pg_terminate_backend`, and never run SQL that came from anywhere but the owner. Package 7 gives `query` a role holding only `pg_read_all_data`. |
+| `wedding export dev` | Every guest, plus-ones included, as CSV in `data/exports/dev-guests-<time>.csv`. |
+
+Commands that change data, each a dry run without `--apply`:
+
+| Command | Does |
+| --- | --- |
+| `wedding import dev data/guests.csv [--apply]` | Makes the database match a guest list. It never deletes, never changes a link and never touches a plus-one; it warns about what is in the database and not in the file, and about two guests who would share a phone number, which would be texted twice. A file with a bad row is refused whole, naming its line. |
+| `wedding round dev "Round 2" --open 2027-01-10 [--rsvp-by 2027-04-14] [--apply]` | Opens a round, or sets its RSVP-by date. "Open round 2" is `wedding round dev "Round 2" --open <today>`, then the same with `--apply`. It warns, without refusing, when the dates make an open or closed round not open, so its links stop working, or close it now, with the parties it holds; show the owner the warning. |
+| `wedding move-party dev "Sam Okafor" "Round 1" [--apply]` | Moves a party to another round. |
+| `wedding unlink-email dev ana@example.com [--apply]` | Removes a guest's email and its confirmation, signs them out and ends their codes, so the right person can use the link. It lists the party's other emails that guest may have set; tell the owner to check them, and the party's answers, plus-ones and message with `wedding parties`. An email already queued to that address stays queued. |
+| `wedding reset-invite dev "Rivera household" "Ana Rivera" [--apply]` | Clears a guest's texted time, so the next send texts them again. |
+| `wedding set-rsvp dev "Rivera household" "Ana Rivera" yes [--apply]` | Changes a listed guest's answer to `yes`, `no` or `pending`, for someone who phones after their round closed. |
+| `wedding plus-one dev "Rivera household" add "Alex Kim" [--dietary vegetarian] [--apply]` | Adds a plus-one on a party's behalf, within its limit; `remove "Alex Kim"` removes one. Dietary needs are `none`, `gluten_free` and `vegetarian`. |
+| `wedding send-invites dev "Round 1" [--invited-by bride] [--send]` | Texts each guest in an opened round who has a phone and was not texted yet their link, through Messages on a Mac, 5 seconds apart. Without `--send` it prints each text, its length and how many SMS it takes, and sends nothing; warn the owner of any text over one SMS. On `dev` the lengths are for links to the development URL, so only a `prod` dry run shows the real ones. A stopped run, started again, texts only the rest, with one gap: when it prints `texted <name> at <phone> and could not record it`, a run again texts that guest again. Then tell the owner, and fix what failed before running it again; the owner may instead mark that guest texted with `update guests set invite_sent_at = now() at time zone 'utc' where id = <id> and invite_sent_at is null`, the guest's id from `wedding query`, the only hand edit allowed (see the rules above). It skips a guest another run is texting, saying so, and then exits non-zero: the round is not all sent, so run it again once the other run ends. It exits 0 only when every guest it picked was texted and recorded. When it says a guest may have been texted twice, or that a number changed while Messages had the text, tell the owner: the second needs `wedding reset-invite` to text the new number. It refuses a round that has not opened and a closed one. Its Messages script is unverified: the first real send is a test round with a phone that has no iMessage (design.md, Sending the invitations). |

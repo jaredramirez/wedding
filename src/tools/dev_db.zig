@@ -540,7 +540,7 @@ fn importSample(
     try openFirstRound(conn, rows[0].round, now);
 }
 
-const SeedBuffers = struct {
+pub const SeedBuffers = struct {
     current: db.load.ImportBuffers,
     actions: [limits.import_actions_max]core.actions.Action,
     warnings: [limits.import_warnings_max]core.import_plan.Warning,

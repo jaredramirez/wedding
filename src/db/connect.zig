@@ -331,8 +331,12 @@ pub fn readTransaction(
 /// partway into the first message of a result, leaves it idle or in its transaction. An error
 /// of our own, such as `error.TooManyRows`, closes a connection that was still in step, which
 /// costs a reconnect.
+///
+/// A server error of severity FATAL or PANIC, such as an administrator ending the session,
+/// comes with the server closing the connection, so after one it too sends nothing and marks
+/// the connection failed.
 pub fn rollback(conn: *pg.Conn, cause: ?anyerror) void {
-    const in_step = if (cause) |found| found == error.PG else true;
+    const in_step = if (cause) |found| found == error.PG and !sessionEnded(conn) else true;
     if (!in_step) {
         conn._state = .fail;
         return;
@@ -350,6 +354,15 @@ pub fn rollback(conn: *pg.Conn, cause: ?anyerror) void {
         // pg.zig marks the connection failed, so a pool closes it.
         std.log.err("database: rollback failed: {t}", .{err});
     };
+}
+
+/// Whether the server error `conn` holds ended the session, closing the connection. The `V`
+/// field, pg.zig's `severity2`, is never translated; the `S` field, `severity`, is in the
+/// server's language, and only a server before 9.6, which sends no `V`, needs it.
+fn sessionEnded(conn: *const pg.Conn) bool {
+    const server_error = conn.err orelse return false;
+    const severity = server_error.severity2 orelse server_error.severity;
+    return std.mem.eql(u8, severity, "FATAL") or std.mem.eql(u8, severity, "PANIC");
 }
 
 /// Whether `conn` can run another statement: it is in step with the server and not inside

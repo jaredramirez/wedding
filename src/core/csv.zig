@@ -431,6 +431,56 @@ pub fn writeField(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void 
     try w.writeByte('"');
 }
 
+/// The first characters that make a spreadsheet read a cell as a formula, or, for tab and
+/// carriage return, that some spreadsheets skip before reading one.
+const formula_starts = "=+-@\t\r";
+
+/// Writes `text`, which a guest or the guest list gave, as one field of a file a spreadsheet
+/// opens, such as `wedding export`'s. A cell whose text starts with one of `formula_starts` is
+/// run as a formula, which could reach the network or other files, so such text is written
+/// with a `'` before it, which a spreadsheet shows as plain text. Only a cell's first character
+/// counts: a line break inside a quoted cell, followed by `=`, starts no formula, so a message
+/// whose second line starts with `=` is written as it is. Text the tool writes itself, such as
+/// a phone number's leading `+`, goes through `writeField` instead.
+pub fn writeSpreadsheetText(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    const formula = text.len > 0 and std.mem.findScalar(u8, formula_starts, text[0]) != null;
+    if (!formula) return writeField(w, text);
+    // Quoted, so the quote and what follows read as one field whatever `text` holds.
+    try w.writeAll("\"'");
+    for (text) |c| {
+        if (c == '"') try w.writeByte('"');
+        try w.writeByte(c);
+    }
+    try w.writeByte('"');
+}
+
+test "a spreadsheet cell that would start a formula starts with a quote mark instead" {
+    var buffer: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    for ([_][]const u8{ "=1+1", "+1", "-1", "@SUM(A1)", "\tx", "\rx", "=\"a\"" }) |text| {
+        try writeSpreadsheetText(&w, text);
+        try w.writeByte('|');
+    }
+    try std.testing.expectEqualStrings(
+        "\"'=1+1\"|\"'+1\"|\"'-1\"|\"'@SUM(A1)\"|\"'\tx\"|\"'\rx\"|\"'=\"\"a\"\"\"|",
+        w.buffered(),
+    );
+}
+
+test "spreadsheet text that starts no formula is written as writeField writes it" {
+    var buffer: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    // A message whose second line starts with `=`, a comma, a quote, and a plain name.
+    for ([_][]const u8{ "See you\n=soon", "Okafor, Sam", "Jo \"JJ\" Park", "Ana", "" }) |text| {
+        try writeSpreadsheetText(&w, text);
+        try w.writeByte('|');
+    }
+    try std.testing.expectEqualStrings(
+        "\"See you\n=soon\"|\"Okafor, Sam\"|\"Jo \"\"JJ\"\" Park\"|Ana||",
+        w.buffered(),
+    );
+}
+
 fn isSpace(c: u8) bool {
     return c == ' ' or c == '\t';
 }
@@ -454,10 +504,10 @@ fn expectErrors(expected: []const RowError, parsed: *const Parsed) !void {
 test "the design's example list reads as four rows" {
     const parsed = testParse(
         \\round,party,name,phone,invited_by,plus_ones
-        \\Round 1,Rivera household,Ana Rivera,(555) 010-1234,bride,1
-        \\Round 1,Rivera household,Luis Rivera,555-010-5678,bride,
+        \\Round 1,Rivera household,Ana Rivera,(555) 210-1234,bride,1
+        \\Round 1,Rivera household,Luis Rivera,555-210-5678,bride,
         \\Round 1,Rivera household,Mia Rivera,,bride,
-        \\Round 2,Sam Okafor,Sam Okafor,555-010-9876,groom,1
+        \\Round 2,Sam Okafor,Sam Okafor,555-210-9876,groom,1
         \\
     );
     try expectErrors(&.{}, &parsed);
@@ -466,7 +516,7 @@ test "the design's example list reads as four rows" {
     try std.testing.expectEqualStrings("Round 1", ana.round);
     try std.testing.expectEqualStrings("Rivera household", ana.party);
     try std.testing.expectEqualStrings("Ana Rivera", ana.name);
-    try std.testing.expectEqualStrings("+15550101234", ana.phone.?.slice());
+    try std.testing.expectEqualStrings("+15552101234", ana.phone.?.slice());
     try std.testing.expectEqual(.bride, ana.invited_by);
     try std.testing.expectEqual(1, ana.plus_ones);
     try std.testing.expectEqual(null, parsed.rows[2].phone);
@@ -734,7 +784,7 @@ const fuzz_corpus: []const []const u8 = &.{
         .{ .eos = false },         .{ .int = 1 },              .{ .slice = "Okafor, \"Jr\"" },
         .{ .slice = "Bo Okafor" }, .{ .slice = "" },           .{ .int = 1 },
         .{ .int = 0 },             .{ .eos = false },          .{ .int = 0 },
-        .{ .slice = "x" },         .{ .slice = "Ana Rivera" }, .{ .slice = "(555) 010-1234" },
+        .{ .slice = "x" },         .{ .slice = "Ana Rivera" }, .{ .slice = "(555) 210-1234" },
         .{ .int = 0 },             .{ .int = 1 },              .{ .eos = true },
     }),
 };

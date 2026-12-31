@@ -140,6 +140,17 @@ pub const Party = struct {
         return if (found.is_plus_one) null else found;
     }
 
+    /// The listed member whose name matches `name` by `namesMatch`, as an operator command
+    /// names a guest. The command parses `name` with `forms.parseText` first. A party lists
+    /// no two matching names, so there is one at most.
+    pub fn listedNamed(party: *const Party, name: []const u8) ?*const Member {
+        assert(name.len > 0 and name.len <= limits.name_bytes_max);
+        for (party.members) |*candidate| {
+            if (!candidate.is_plus_one and namesMatch(candidate.name, name)) return candidate;
+        }
+        return null;
+    }
+
     /// The plus-one with `id`, or null when the party has none.
     pub fn plusOne(party: *const Party, id: GuestId) ?*const Member {
         const found = party.member(id) orelse return null;
@@ -157,6 +168,39 @@ pub const Party = struct {
         return @intCast(party.members.len - party.plusOnesCount());
     }
 };
+
+test "an operator names a listed member in any ASCII case, and never a plus-one" {
+    const members = [_]Member{
+        .{
+            .id = @fromBackingInt(1),
+            .name = "Ana Rivera",
+            .is_plus_one = false,
+            .rsvp = .pending,
+            .dietary = .none,
+            .email = null,
+            .email_verified = false,
+        },
+        .{
+            .id = @fromBackingInt(2),
+            .name = "Jo Park",
+            .is_plus_one = true,
+            .rsvp = .yes,
+            .dietary = .none,
+            .email = null,
+            .email_verified = false,
+        },
+    };
+    const party: Party = .{
+        .id = @fromBackingInt(1),
+        .round = .{ .opens_at = null, .rsvp_closes_at = null },
+        .max_plus_ones = 1,
+        .members = &members,
+    };
+    const ana: GuestId = @fromBackingInt(1);
+    try std.testing.expectEqual(ana, party.listedNamed("ana RIVERA").?.id);
+    try std.testing.expectEqual(null, party.listedNamed("Jo Park"));
+    try std.testing.expectEqual(null, party.listedNamed("Ana Riviera"));
+}
 
 test "a round is not opened until opens_at, then open through rsvp_closes_at" {
     const opens = time.startOfEventDay(.{ .year = 2027, .month = 1, .day = 10 });

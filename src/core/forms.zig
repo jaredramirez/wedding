@@ -1036,7 +1036,7 @@ test "a message keeps invisible and bidi characters a paste may carry" {
     const rsvp = parseRsvp(&.{.{ .name = "message", .value = emoji }});
     try std.testing.expectEqualStrings(emoji, rsvp.form.message);
     // A phone number wrapped in a left-to-right embedding, as some contact cards paste it.
-    const pasted = "Call me: \u{202a}+1 555 010 1234\u{202c}";
+    const pasted = "Call me: \u{202a}+1 555 210 1234\u{202c}";
     const card = parseRsvp(&.{.{ .name = "message", .value = pasted }});
     try std.testing.expectEqualStrings(pasted, card.form.message);
 }

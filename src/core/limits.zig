@@ -76,7 +76,7 @@ pub const label_bytes_max = 128;
 pub const email_bytes_max = 254;
 /// Bytes of the part of an email address before `@`, as RFC 5321 limits it.
 pub const email_local_bytes_max = 64;
-/// Bytes of a phone number as typed, such as `+1 (555) 010-1234`.
+/// Bytes of a phone number as typed, such as `+1 (555) 210-1234`.
 pub const phone_bytes_max = 32;
 /// Bytes of a party's message to the couple, after trimming.
 pub const message_bytes_max = 4000;
@@ -127,9 +127,9 @@ pub const csv_errors_max = 64;
 pub const import_actions_max = rounds_max + 3 * parties_max + 4 * csv_rows_max;
 /// Warnings one import plan returns: per party in the file, no phone and a limit below what
 /// it added; per party in the database, missing from the file; per guest in the database,
-/// missing from the file; per row, a plus-one sharing its name and a phone changed after the
-/// guest was texted.
-pub const import_warnings_max = 3 * parties_max + guests_max + 2 * csv_rows_max;
+/// missing from the file, and a phone an earlier such guest has; per row, a plus-one sharing
+/// its name, a phone changed after the guest was texted, and a phone an earlier row has.
+pub const import_warnings_max = 3 * parties_max + 2 * guests_max + 3 * csv_rows_max;
 /// Errors one import plan returns, at most one per row.
 pub const import_errors_max = csv_rows_max;
 
@@ -246,6 +246,36 @@ pub const repository_path_bytes_max = 256;
 pub const tool_output_buffer_bytes_max = 4096;
 /// Bytes of the repository's `.gitignore`, which the tool reads to know it runs at the root.
 pub const gitignore_bytes_max = 4096;
+/// Bytes of the reason `dev_db.isThisCluster` gives, which an operator command folds into its
+/// one refusal line: two absolute paths and the server's refusal.
+pub const cluster_reason_bytes_max = 3 * 4096;
+/// Bytes of Postgres's message an operator command prints when the server refused a statement.
+pub const server_message_bytes_max = 1024;
+
+// The operator commands.
+
+/// Bytes of one action as a dry run prints it: two labels or names and the rest of the line.
+pub const action_line_bytes_max = 512;
+/// Bytes of the SQL `wedding query` takes.
+pub const query_sql_bytes_max = 16 * 1024;
+/// Rows `wedding query` prints. A query that returns more prints these, says it was cut off,
+/// and fails.
+pub const query_rows_max = 10_000;
+/// Milliseconds a `wedding query` statement runs before Postgres cancels it.
+pub const query_statement_timeout_ms_max = 30_000;
+/// Unsent outbox rows `wedding outbox` lists, the oldest; it counts the rest.
+pub const outbox_report_rows_max = 200;
+/// Seconds `wedding send-invites --send` waits after each text, so a run of similar texts does
+/// not look like spam.
+pub const invite_pause_seconds = 5;
+/// Times `wedding send-invites` tries to record a text Messages took, each on a fresh
+/// connection after the first, before it stops and names the guest as texted and not recorded.
+pub const invite_record_attempts_max = 3;
+/// Seconds `wedding send-invites` waits before each record try after the first, so a database
+/// that restarts has time to come back.
+pub const invite_record_retry_seconds = 2;
+/// Bytes of the line an operator types to confirm a production change.
+pub const confirm_line_bytes_max = 64;
 
 pub const lint_files_max = 512;
 /// Entries of every kind read while walking `src/`, outside `fuzz_corpus/` directories.

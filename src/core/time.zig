@@ -157,6 +157,33 @@ pub fn writeIsoUtc(w: *std.Io.Writer, timestamp: Timestamp) std.Io.Writer.Error!
     try w.print("T{d:0>2}:{d:0>2}:{d:0>2}Z", .{ at.hour, at.minute, at.second });
 }
 
+/// Writes an instant in the event's zone, as an operator command prints one, with its offset:
+/// `2027-04-14 23:59:59 -04:00` for `2027-04-15T03:59:59Z`.
+pub fn writeEventTime(w: *std.Io.Writer, timestamp: Timestamp) std.Io.Writer.Error!void {
+    const at = utcDateTime(timestamp.plus(offset_us));
+    assert(event.utc_offset_minutes < 0 and @mod(event.utc_offset_minutes, 60) == 0);
+    try writeDate(w, at.date);
+    try w.print(" {d:0>2}:{d:0>2}:{d:0>2} -{d:0>2}:00", .{
+        at.hour,
+        at.minute,
+        at.second,
+        @as(u8, @intCast(@divExact(-event.utc_offset_minutes, 60))),
+    });
+}
+
+test "an instant is written in the event's zone with its offset" {
+    var buffer: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    // The RSVP-by date's last second, and a UTC midnight, which is the evening before.
+    try writeEventTime(&w, endOfEventDay(.{ .year = 2027, .month = 4, .day = 14 }));
+    try w.writeByte('|');
+    try writeEventTime(&w, startOfUtcDay(.{ .year = 2027, .month = 1, .day = 1 }));
+    try std.testing.expectEqualStrings(
+        "2027-04-14 23:59:59 -04:00|2026-12-31 20:00:00 -04:00",
+        w.buffered(),
+    );
+}
+
 const month_names = [12][]const u8{
     "January", "February", "March",     "April",   "May",      "June",
     "July",    "August",   "September", "October", "November", "December",

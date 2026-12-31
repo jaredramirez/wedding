@@ -71,7 +71,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "server", .module = server },
         .{ .name = "tools", .module = tools },
     });
-    addTestDbStep(b, t, .{ .db = db, .server_imports = server_imports });
+    addTestDbStep(b, t, .{ .db = db, .server = server_imports, .tools = commands, .tool = tools });
     addLintStep(b, tools_exe);
 }
 
@@ -109,19 +109,32 @@ fn addExecutables(
 }
 
 /// The database tests need the cluster `wedding dev-db` starts, so they are their own step:
-/// the `db` module's, and the server's handler tests, which drive `dispatch` against it. They
-/// make their own databases on it and leave the seeded one alone, so they run every time.
+/// the `db` module's, the server's handler tests, which drive `dispatch` against it, and the
+/// operator commands' tests. They make their own databases on it and leave the seeded one
+/// alone, so they run every time.
 fn addTestDbStep(
     b: *std.Build,
     t: Target,
-    roots: struct { db: *std.Build.Module, server_imports: []const std.Build.Module.Import },
+    roots: struct {
+        db: *std.Build.Module,
+        /// The imports of the server's main and of the tool's, which the tests are rooted beside.
+        server: []const std.Build.Module.Import,
+        tools: []const std.Build.Module.Import,
+        /// The tool's main, which the handler tests run `send-invites` from, to show a
+        /// guest's requests go through while it hands a text to Messages.
+        tool: *std.Build.Module,
+    },
 ) void {
+    const server_tests = addModule(b, t, "src/server/tests.zig", roots.server);
+    server_tests.addImport("tools", roots.tool);
     const modules = [_]std.Build.Module.Import{
         .{ .name = "db", .module = roots.db },
         // The handler tests are rooted beside the server's main, with the same imports.
+        .{ .name = "server-db", .module = server_tests },
+        // The operator commands' tests are rooted beside the tool's main, with its imports.
         .{
-            .name = "server-db",
-            .module = addModule(b, t, "src/server/tests.zig", roots.server_imports),
+            .name = "tools-db",
+            .module = addModule(b, t, "src/tools/tests.zig", roots.tools),
         },
     };
     // `-Dtest-filter=plus-one` runs only the tests whose names hold that text.

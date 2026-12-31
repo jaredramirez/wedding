@@ -183,9 +183,9 @@ pub fn Decision(comptime Outcome: type) type {
 
 A handler holds no rules of its own. If it has an `if` about guests, rounds or limits, that `if` belongs in core.
 
-Every path takes its locks in one order, so no two transactions wait on each other: the import's advisory lock, then parties in id order, then guests in id order, then a guest's codes and sessions. A path may skip a step: a code request locks one guest and no party. The import alone writes guests in its file's order, which is safe because it holds every party's row first, and every path that locks more than one guest locks their party before them. A transaction that writes a session row without holding its guest's row, as a logout and `mark_session_seen` do, takes no other row lock, which is why `mark_session_seen` is applied in a short transaction of its own and never in one that loads a party. A transaction that holds the guest's row may write sessions and then codes: `unlink-email` revokes sessions and then ends codes, and a code entry revokes sessions and then inserts one. Rounds come last: the seed in `wedding dev-db` locks its first round after it has written every party and guest, which is safe because the round command, the only other path that locks a round, locks only its round. A foreign key check on a round takes a key-share lock, which a round's `for no key update` does not block. `db/load.zig` lists each loader's locks, and `db/apply.zig` shows, for each statement that must change one row, which lock keeps it there.
+Every path takes its locks in one order, so no two transactions wait on each other: an advisory lock, the import's or a guest's send lock, then parties in id order, then guests in id order, then a guest's codes and sessions. A path may skip a step: a code request locks one guest and no party. `send-invites` tries a guest's send lock, a transaction-level advisory lock keyed by the guest's id (`load.trySendLock`), first in that guest's transaction, and holds it while Messages has the text; it locks the guest's row only after the hand-off, to record `invite_sent_at`, so no request of the guest's party waits on the hand-off. It never waits for a send lock: a run that finds one taken skips that guest. Only `send-invites` takes a send lock, always before any row and one guest's at a time, and nothing waits on one, so the send locks cannot deadlock with anything. The import alone writes guests in its file's order, which is safe because it holds every party's row first, and every path that locks more than one guest locks their party before them. A transaction that writes a session row without holding its guest's row, as a logout and `mark_session_seen` do, takes no other row lock, which is why `mark_session_seen` is applied in a short transaction of its own and never in one that loads a party. A transaction that holds the guest's row may write sessions and then codes: `unlink-email` revokes sessions and then ends codes, and a code entry revokes sessions and then inserts one. Rounds come last: the seed in `wedding dev-db` locks its first round after it has written every party and guest, which is safe because the round command, the only other path that locks a round, locks only its round. A foreign key check on a round takes a key-share lock, which a round's `for no key update` does not block. `db/load.zig` lists each loader's locks, and `db/apply.zig` shows, for each statement that must change one row, which lock keeps it there.
 
-A loader that locks a row and joins another table in the same statement reads the joined row as it was before it waited. The party loader locks `parties` and joins `invite_rounds` in one statement, so a party whose `round_id` changes while a request waits on its row is not found, and that request answers 500 once and changes nothing. Likewise a guest moved to another party while a request waits on the guest's row gets the 404 once. Nothing changes either column while the server runs until the operator commands exist. Package 5, which adds them, must fix it by locking the row in a statement of its own and reading the party and its round in the next.
+A loader that locked a row and joined another table in the same statement would read the joined row as it was before it waited: a party whose `round_id` changed while a request waited on its row would not be found, and a guest moved to another party while a request waited on the guest's row would get the 404 once. `move-party` and `import` change those columns while the server runs, so every `.change` loader that joins, `LockedJoin` in `db/load.zig`, locks its row in a statement of its own and then reads the party and its round in the next, which takes a new snapshot and sees what the transaction it waited for committed. A loader of one table, such as `emailGuest`, locks and reads in one statement, since Postgres checks a waiting row's `where` against its new version. `zig build test-db` holds the row, moves the party or guest, and commits while each loader waits, and each answers as if it had arrived after the move.
 
 ### Actions as data
 
@@ -274,13 +274,14 @@ src/
     main.zig               migrate, sync-env, activate
   tools/                   wedding
     main.zig               picks the command
-    env.zig                dev and prod, and the tunnel to the production database
+    env.zig                dev and prod; prod's tunnel to the production database comes with the deploy
     import.zig, reports.zig, changes.zig, send_invites.zig
     invite_message.txt     the text guests receive
     dev_db.zig             local Postgres with TLS
     lint.zig               checks the rules in implementing.md that a program can check
     fuzz.zig               runs the fuzzer and fails on what it finds
     smoke.zig              drives a running server end to end
+    tests.zig              the operator commands' database tests, with a stub for Messages
 
 db/migrations/             0001_init.sql, then one file per change
 static/                    css/, js/, img/, fonts/, vendor/
@@ -313,7 +314,7 @@ create table parties (
   id              bigint generated always as identity primary key,
   label           text not null unique,           -- from the guest list; never shown to guests
   round_id        bigint not null references invite_rounds (id),
-  max_plus_ones   integer not null default 0 check (max_plus_ones >= 0),
+  max_plus_ones   integer not null default 0 check (max_plus_ones between 0 and 8),
   message         text not null default '',       -- note from the party to the couple
   notes           text not null default '',       -- operator notes
   rsvp_updated_at timestamp,                      -- null: never submitted
@@ -327,8 +328,8 @@ create table guests (
   name              text not null check (name <> ''),
   is_plus_one       boolean not null default false,
   invited_by        inviter,                      -- whose guest this is, and who texts them
-  phone             text check (phone ~ '^\+1[2-9][0-9]{9}$'),    -- US, E.164; read only by send-invites
-  invite_token      text unique check (invite_token ~ '^[A-Za-z0-9_-]{22}$'),  -- null: no phone, no link
+  phone             text check (phone ~ '^\+1[2-9][0-9]{2}[2-9][0-9]{6}$'),    -- US, E.164; read by send-invites and the operator reports, never by the site
+  invite_token      text unique check (invite_token ~ '^[A-Za-z0-9_-]{21}[AQgw]$'),  -- null: no phone, no link
   invite_sent_at    timestamp,                    -- null: not texted yet
   email             text unique check (email = lower(email)),     -- added by the guest
   email_verified_at timestamp,
@@ -724,7 +725,8 @@ The couple reads and changes data with the `wedding` tool on their own machines,
 
 Every operator command takes `dev` or `prod`. `src/tools/env.zig` holds what each needs that is not secret: the site's base URL, the AWS region, and the names of the server and the database.
 
-- `dev` connects to the local development database.
+- `dev` connects only to this checkout's development cluster, the one `wedding dev-db` runs from `.dev/postgres/`: before any read or write it checks, as `wedding smoke` does, that `DATABASE_URL` reaches that cluster and that it is running, and refuses otherwise, so a command given `dev` cannot reach a database with real guests. The operator commands read only `DATABASE_URL` and `DATABASE_CA_FILE`, never `SECRET_KEY` or `BASE_URL`.
+- Until package 7 adds the tunnel, every command given `prod` refuses in one line before it reads its environment or connects to anything.
 - `prod` has no public address, and the tool is never installed on the server. The command starts a Systems Manager port-forwarding session through the app server to RDS, reads the database password from Parameter Store, runs, and closes the session. Who may do this is decided by AWS: it needs the AWS CLI, its Session Manager plugin, and the operator's own AWS login. There is no SSH and no shared password. The connection is encrypted but skips the host-name check, because the local address does not match the database's certificate.
 
 ### Commands
@@ -736,13 +738,13 @@ Every operator command takes `dev` or `prod`. `src/tools/env.zig` holds what eac
 | `wedding unclaimed <env> [--invited-by <bride\|groom>]` | Guests in open rounds who were texted and have not set up their invitation, with phone numbers, for a nudge. |
 | `wedding link <env> <party> <name>` | A guest's link, for someone who lost the text. |
 | `wedding outbox <env>` | Emails waiting or failing, and how many were sent today. |
-| `wedding query <env> "<select ...>"` | Any read-only question the reports do not answer. Prints one JSON object per row. |
+| `wedding query <env> "<select ...>"` | Any read-only question of the owner's own that the reports do not answer. Prints one JSON object per row, keyed by column name, so name each column. |
 | `wedding export <env>` | One CSV row per guest, plus-ones included, written under `data/exports/`. |
 | `wedding import <env> <file.csv> [--apply]` | Reconciles a guest list with the database. |
 | `wedding send-invites <env> <round> [--invited-by <bride\|groom>] [--send]` | Texts guests in a round their links, from a Mac. |
-| `wedding round <env> <name> [--open <date>] [--rsvp-by <date>] [--apply]` | Opens a round or sets its RSVP-by date. |
+| `wedding round <env> <name> [--open <date>] [--rsvp-by <date>] [--apply]` | Opens a round or sets its RSVP-by date. When the new dates make a round that is open or closed now not open, by an `--open` date in the future, its links stop working until then; when they close a round that is not closed now, by an `--rsvp-by` date already past, its guests can no longer answer. The dry run and the apply each warn of either, saying what it does to its guests and how many parties the round holds. `operator.roundDatesEffect` decides it, and it does not refuse. |
 | `wedding move-party <env> <party> <round> [--apply]` | Moves a party to another round. |
-| `wedding unlink-email <env> <email> [--apply]` | Removes a guest's email and its verification, revokes their sessions and ends their codes, so the right person can use the link. |
+| `wedding unlink-email <env> <email> [--apply]` | Removes a guest's email and its verification, revokes their sessions and ends their codes, so the right person can use the link. It lists the party's other emails that guest may have set, and tells the operator to check the party's answers, plus-ones and message with `wedding parties`, since a session it ends could have changed them. An email already queued to the address stays queued, since no action ends an outbox row: a login code in it no longer works, and a confirmation still goes out. |
 | `wedding reset-invite <env> <party> <name> [--apply]` | Clears a guest's sent time, so the next send texts them again. |
 | `wedding set-rsvp <env> <party> <name> <yes\|no\|pending> [--apply]` | Changes a listed guest's answer, for someone who phones after their round closed. |
 | `wedding plus-one <env> <party> <add\|remove> <name> [--dietary <need>] [--apply]` | Adds or removes a plus-one on a party's behalf. |
@@ -750,12 +752,38 @@ Every operator command takes `dev` or `prod`. `src/tools/env.zig` holds what eac
 
 Rules, enforced by the commands and repeated in `AGENTS.md`:
 
-- Read commands run inside a read-only transaction. That includes `query`, so no SQL passed to it can change anything.
+- Read commands run inside a read-only transaction. That includes `query`, so no SQL passed to it can change a table's rows or the schema. A function the connected role may call still runs, whatever it does outside the tables; on `dev` that role is a superuser, so `query` is for the owner's own questions and never for SQL from anywhere else. See [Querying](#querying).
 - A command that changes data works out its actions, prints them and stops. With `--apply` it performs them in one transaction and prints the rows it changed. The actions are the same data either way; see [Code structure](#code-structure).
 - `--apply` against `prod` also waits for the operator to type `prod`. An agent runs a production change only when the owner asked for that change in the same conversation.
 - `send-invites --send` texts real people. An agent runs it only when the owner asked for that round to be sent in the same conversation, and after showing them the dry run.
 - Guest data stays out of git. `data/` is ignored, and guest names, phone numbers, emails and invite links never go into commits, pull requests or issue text.
 - Dates typed into a command are days in the event's zone. `--open 2027-01-10` means the start of that day, and `--rsvp-by 2027-04-14` the end of it. The zone's one offset is Eastern daylight time's, so a date for a day in standard time, roughly November to mid-March, is an hour off: `--open 2027-01-10` opens the round at 23:00 Eastern on January 9, and an `--rsvp-by` date in those months closes at 22:59:59 Eastern that day. The command converts them to UTC before anything is stored. `core/operator.zig` holds both conversions.
+- A guest's name in an argument matches by `state.namesMatch`, ignoring ASCII case, as it does everywhere in a party. A party's label and a round's name match exactly, as the import matches them, because two parties may be labelled alike but for case. A label or name that matches nothing is refused in one line, which lists those that differ from it only in ASCII case, so the operator sees the exact spelling.
+- A command stopped by an error no refusal names prints one line, `wedding <command>: stopped: ...`, with no trace, and exits non-zero. When the database refused a statement, the line carries Postgres's message. With `--apply` it also says what happened to the change: every apply is one transaction, so a statement the database refused changed nothing, and a connection that failed may have failed during the commit, so whether the change was applied is not known until a dry run shows it. A write to standard output that fails, such as to a full disk, exits non-zero too.
+- A command prints what the operator asked for on standard output, and refusals and errors on standard error, and exits non-zero on a refusal.
+
+### What the reports count
+
+`wedding report` prints each round, whether it is open, and a row for all rounds together:
+
+- **Set up** counts listed guests with an email: they claimed their link, or a party-mate added it.
+- **Yes, no and pending** count listed guests only, so they add up to the listed guests.
+- **Plus-ones** are shown as added of allowed, where allowed is the sum of the round's parties' limits.
+- **Attending** is the listed guests who said yes and every plus-one, since a plus-one exists only while attending. The dietary counts cover the people attending.
+
+`wedding unclaimed` lists, by `operator.awaitsNudge`, listed guests in a round open now who were texted, have a phone and have no email. `wedding outbox` counts the emails sent since 00:00 UTC, when the daily cap resets, and lists the oldest 200 unsent, each `waiting`, `failing`, `failed` (out of attempts) or `expired` (a login code past its lifetime), by `outbox.status`, with its last error. It never prints a body, which may hold a code.
+
+### Exporting
+
+`wedding export <env>` writes `data/exports/<env>-guests-<UTC instant>.csv`, such as `dev-guests-20270110T150405Z.csv`, and refuses to write over a file of that name. Its columns are `round,party,name,plus_one,invited_by,phone,email,email_confirmed,invited,rsvp,dietary,party_message`: one row per guest, plus-ones included, with `invited` the day the guest was texted, in the event's zone. It holds no token and no link. Rows end in CRLF and fields are quoted as RFC 4180 says.
+
+A spreadsheet runs a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return as a formula, which can reach the network. Text a guest or the guest list gave, names, labels, emails, messages and round names, is written with a `'` before it when it starts with one of those, which a spreadsheet shows as plain text. Only a cell's first character counts: a message whose second line starts with `=` is written as it is. What the tool writes itself, such as a phone number's leading `+`, is left alone. `csv.writeSpreadsheetText` holds the rule.
+
+### Querying
+
+`wedding query <env> "<sql>"` runs one query expression, wrapped as `select row_to_json(q)::text from (<sql>) q limit 10001`, inside a transaction begun read only, under `set local statement_timeout = 30000`. pg.zig sends it by the extended protocol, which takes one statement. So a statement that is not a query, such as `insert`, `delete`, DDL, `copy` or `set transaction read write`, is a syntax error inside the parentheses; a second statement, or one that closes the parenthesis early, is a syntax error or "cannot insert multiple commands into a prepared statement"; a `with` that modifies must be at the top level; and a function that writes, or `nextval`, fails in the read-only transaction. A trailing `;` is dropped. It prints each row as one JSON object, at most 10,000 of them; a query that returns more prints the first 10,000 and then refuses with "stopped after 10000 rows; narrow the query, such as with a where or a limit". Each column becomes a key named as the column is, so two columns of one name, as in `select 1, 2`, repeat a key: name each column, as in `select 1 as a, 2 as b`. A query Postgres refuses prints Postgres's message, and any other failure, such as a `$1` parameter, one line naming it.
+
+What holds: no statement can change a table's rows or the schema. What does not: a function the connected role may call still runs, whatever it does outside the tables. On `dev` the role is the development cluster's superuser, so `pg_replication_origin_create` leaves a catalog row, and `pg_read_file`, `pg_reload_conf`, `pg_stat_reset`, `pg_logical_emit_message`, `pg_notify`, `pg_advisory_lock` and `pg_terminate_backend` all run. So `query` is for the owner's own questions, and never for SQL from anywhere else, such as a pasted message. Package 7 gives `query` a login role of its own that holds only `pg_read_all_data`, so in production such a function has no more power than that role; `dev` should get the same role then, so the tests cover it.
 
 ### Importing the guest list
 
@@ -763,14 +791,14 @@ The list is a CSV kept under `data/`, with one row per listed guest:
 
 ```
 round,party,name,phone,invited_by,plus_ones
-Round 1,Rivera household,Ana Rivera,(555) 010-1234,bride,1
-Round 1,Rivera household,Luis Rivera,555-010-5678,bride,
+Round 1,Rivera household,Ana Rivera,(555) 210-1234,bride,1
+Round 1,Rivera household,Luis Rivera,555-210-5678,bride,
 Round 1,Rivera household,Mia Rivera,,bride,
-Round 2,Sam Okafor,Sam Okafor,555-010-9876,groom,1
+Round 2,Sam Okafor,Sam Okafor,555-210-9876,groom,1
 ```
 
 - `party` groups rows into a party and becomes its label.
-- `phone` is optional. A guest with one gets a link. A party with no phone number at all can never get in, and the import warns about each one.
+- `phone` is optional: a US number, of ten digits or eleven starting with 1, whose area code and exchange each start with 2 to 9. A guest with one gets a link. A party with no phone number at all can never get in, and the import warns about each one.
 - `invited_by` is `bride` or `groom`: whose guest this is, and so whose phone texts them.
 - `plus_ones` is how many plus-ones that person may bring; empty means none. The party's limit is the total over its rows. Here the Riveras may bring one plus-one between them, Mia is a child with no phone, and Sam may bring one.
 
@@ -782,20 +810,26 @@ Round 2,Sam Okafor,Sam Okafor,555-010-9876,groom,1
 - It never deletes, and never touches plus-ones that guests have added. It lists parties and guests that are in the database but no longer in the file; removing them is a separate, deliberate step.
 - It refuses the whole file, and changes nothing, if a phone number or inviter is invalid, if a party lists two names that match, or if the file and what the database already holds would together pass a limit: 8 rounds, 512 parties, 1,024 listed guests, or 16 listed members in one party. Renaming a guest counts, because the old row is kept. Each error names the file's line its row starts on, as a text editor numbers it. Only a quoted line break makes that differ from the row a spreadsheet shows, since a spreadsheet counts a blank line as a row too.
 - When a guest who has already been texted gets a new phone number, it makes the change and warns that the new number will not be texted until `wedding reset-invite`. Removing a number needs no warning.
+- It warns, naming both guests, when two listed guests would share a phone number, two rows of the file or a row and a guest the database keeps, because `send-invites` would text that phone twice, with two links. Moving a guest to another party in the file does this: it makes a new guest with the same phone and a new link, and the old row stays, so the line for a guest in the database and no longer in the file says so too. `import_plan` decides both.
+- `plus_ones` must be empty or a whole number from 0 to 8, and a party's rows may add up to 8 at most.
 - A round it creates starts unopened, with no dates.
 
 ### Sending the invitations
 
 `wedding send-invites` texts each guest their link through the Messages app on a Mac, so the texts come from a number the guests know. With `--invited-by`, each of the couple runs it on their own Mac for their own guests. Without it, one Mac texts everyone in the round.
 
-- It picks the listed guests in the round who have a phone number and no `invite_sent_at`, and refuses a round that has not opened. `core/operator.zig` decides it, one guest at a time, and its action records `invite_sent_at`.
+- It picks the listed guests in the round who have a phone number and no `invite_sent_at`. It refuses a round that has not opened, and a closed round, whose guests can no longer answer. `core/operator.zig` decides it, one guest at a time, from the guest and their party's round as read together, including whether the guest is in the round the command names.
 - It builds each text from `src/tools/invite_message.txt`, filling in the guest's first name and their link.
-- Without `--send` it prints every recipient and message, sends nothing and writes nothing.
-- With `--send` it hands each text to Messages by running `osascript`, records `invite_sent_at` for that guest straight away, and waits a few seconds before the next, so a run of similar texts does not look like spam. An interrupted run can be started again and skips everyone already texted.
+- Without `--send` it prints every recipient and message, sends nothing and writes nothing. With each message it prints its length and how many SMS it takes: 160 GSM-7 characters for one, 153 each when split, or 70 and 67 when any character is outside GSM-7. It warns for each guest whose text takes more than one, since a phone without iMessage gets it in parts. `invite_text.segments` counts them. The lengths are for the links of the environment's `BASE_URL`, which the dry run names, so only a dry run against `prod` shows the lengths of the texts guests get.
+- With `--send` it first reads who it would text, then takes each guest in a transaction of its own: it takes the guest's send lock, decides again, hands the text to Messages by running `osascript`, then locks the guest's row, records `invite_sent_at` as `operator.decideRecordSent` says, and commits. The send lock keeps a second run from the guest during the hand-off, and the guest's row is free during it, so the guest's own requests and their party's never wait on Messages; see [One shape for every change](#one-shape-for-every-change). It waits 5 seconds between texts, so a run of similar texts does not look like spam.
+- The send lock never waits. A run that finds a guest's lock taken prints that another run is texting them, skips them, and at the end says on standard error how many it skipped and that a run again texts any of them the other run did not, and exits non-zero, so the round is not read as sent. A run exits 0 only when every guest it picked was texted and recorded. A waiting lock would be wrong: when the first run's connection dies during the hand-off, Postgres frees its lock, and a run waiting on it would find the guest still unrecorded and text them again. One gap remains. A second run that reaches the guest after the first run's connection died, and before that run's retry recorded the text, finds the lock free and the guest unrecorded, and texts them. The run whose record then finds the guest already texted prints that the guest may have been texted twice, and exits non-zero. Closing the gap would mean recording before the hand-off, which turns a repeat text into a text that was recorded and never sent, and the design keeps the repeat.
+- When the guest's number changes during the hand-off, as an import may do, the text went to the old number. It records the guest as texted, since that number has the link, and warns that `wedding reset-invite` texts the new one. An interrupted run can be started again and skips everyone already texted. When Messages refuses a text, that guest is left unrecorded and the run stops, saying how many it texted.
+- When recording fails after Messages took the text, such as when the database closes the connection, it tries again on a fresh connection, 3 tries in all (`limits.invite_record_attempts_max`). The first retry goes at once, since until the text is recorded another run could text the guest again; each later one waits 2 seconds (`limits.invite_record_retry_seconds`). When they all fail, it prints one line naming the guest as texted and not recorded, stops, and exits non-zero. A run again would text that guest again, and so would a run killed after Messages took a text and before the commit. No command marks a guest as texted by hand. The remedy is to fix what failed, then either accept one repeat text to that guest, or before the next run set their `invite_sent_at` with a database client through `wedding tunnel prod`, by this statement and no other: `update guests set invite_sent_at = now() at time zone 'utc' where id = <id> and invite_sent_at is null`, with the guest's id from `wedding query`. The column is a `timestamp` holding UTC, as the code writes it. No other column is ever edited by hand: the tools and the server assert that every row they load holds what core would accept, so a value core would refuse, such as a name with a leading space or a message over its limit, stops the tools and the server process for as long as it is stored.
 - Messages does not report delivery back, so "sent" means handed to Messages. After a run, look through the Messages app for texts marked as not delivered, reset those guests with `wedding reset-invite`, and run it again.
 - The function that calls `osascript` is passed in, and tests pass a stub, so the rest of the command is tested on Linux and in CI.
+- **The script is unverified.** Nobody has run it on a Mac. It sends through the service whose type is iMessage, so it may reach only phones with iMessage: Apple developer forum threads 666623 and 667705 report that such a send to a number without iMessage is not delivered and raises no error, so the guest would be recorded as texted and get nothing. Before any real send, run a test round that includes a phone without iMessage. If that phone gets nothing, change the service the script picks, in `sendWithMessages` in `src/tools/send_invites.zig`, to the one whose type is SMS, and test again.
 
-Set-up on each Mac that sends, to be confirmed with a test round that holds only the couple before any real send:
+Set-up on each Mac that sends, to be confirmed with a test round that holds the couple and one phone without iMessage before any real send:
 
 - A checkout of this repository, the dev shell, and an AWS login that can open the tunnel.
 - Messages is signed in to the Apple ID that should send the texts.
@@ -895,7 +929,7 @@ These run against the local Postgres, over verified TLS as production does. They
 - **Agreement.** A few hundred action sequences from a fixed seed are applied by `db/apply.zig` to Postgres and by `core/model.zig` in memory. The state loaded back from Postgres must equal the model's. This is what lets the model stand in for the database everywhere else.
 - **Constraints.** The database itself refuses what core should never produce: a plus-one with an email, a second guest with the same email, an invalid phone number.
 - **Handlers**, through `httpz.testing`: sessions, the origin check, status codes, the htmx and plain-form paths. They are `src/server/tests.zig`, a second test binary of `zig build test-db` that calls `App.dispatch` with the routes `main.zig` registers, on a database of its own made by the `db` tests' `TestDb`. `dispatch` reads the real clock, so a test places the rows it writes by hand relative to the database's `now()`.
-- **Operator commands**, with a stub in place of Messages.
+- **Operator commands**, through the commands' own entry points with their output caught, with a stub in place of Messages and a pause that does not wait. They are `src/tools/tests.zig`, a third test binary of `zig build test-db`, `tools-db`, on a database of its own made by `TestDb`. A test of something that must change nothing compares a hash of every row of every table before and after.
 - **Migrations and the outbox worker.**
 
 Behaviour these tests must pin down, beyond what the pure tests cover:
@@ -906,7 +940,7 @@ Behaviour these tests must pin down, beyond what the pure tests cover:
 | Codes and sessions | A code fails after expiry, after 5 wrong attempts, and after use. The first accepted code revokes that guest's unverified sessions and nobody else's. A POST without a matching `Origin` is rejected. |
 | Rate limits | Each limit blocks at its threshold and not one request before, for requests made one after another. |
 | RSVP | Two requests adding a plus-one at the same moment cannot exceed the limit. A `/party` route refuses a guest from another party. After a round closes, every party-editing route returns 403. |
-| Operator commands | A read command, `query` included, cannot change data. A command that changes data does nothing without `--apply`. `send-invites` sends nothing without `--send`, texts each guest once across two runs, honours `--invited-by`, and refuses an unopened round. |
+| Operator commands | A read command, `query` included, cannot change a table. A command that changes data does nothing without `--apply`, and a confirmed change refuses when the data changed after the dry run that was confirmed. Every command given `prod` refuses before it reads `DATABASE_URL`. `send-invites` sends nothing without `--send`, texts each guest once across two runs and across two runs at once, honours `--invited-by`, and refuses an unopened or a closed round. While it hands a text over, the guest's RSVP and claim go through `dispatch`. A record that fails on a broken connection is made on a fresh one, and when no fresh one opens, the run stops in one line naming the guest. |
 | Migrations | `migrate` applies each pending file once, and running it twice changes nothing. The server refuses to start when the database is missing a migration, and starts when the database is ahead. |
 | Outbox | It never sends a row twice, and stops at the daily cap. |
 
@@ -947,6 +981,7 @@ The site lives at `wedding.jaredramirez.omg.lol`, under the omg.lol address Jare
 - It sits in two private subnets in different availability zones, which RDS requires, with no route to the internet and no public address. Its security group accepts port 5432 from the server's security group only.
 - The app connects with `sslmode=verify-full` against the RDS certificate bundle, which cloud-init downloads to the server. RDS keeps its default of refusing unencrypted connections.
 - OpenTofu generates the password and stores it in Systems Manager Parameter Store. It is never committed.
+- `wedding query` connects as its own login role, which holds only `pg_read_all_data`, so it reads every table, writes none, and cannot call a function only a superuser may. Package 7 creates it beside the app's role, and gives the development cluster the same role, so `zig build test-db` covers it.
 - Automated backups are on with 7 days of retention, which allows a restore to any moment in that window. Deletion protection is on. Take a manual snapshot before the invitations go out and again before the wedding.
 - Package 7 is not done until someone has restored a snapshot into a scratch instance, compared guest counts, and deleted it. `infra/README.md` documents the steps.
 
@@ -956,7 +991,7 @@ pg.zig marks its TLS support experimental, so there are two checkpoints. Package
 2. Remove the OpenSSL options from `build.zig` and the TLS set-up from `dev_db.zig`.
 3. Record the change in this section.
 
-Each server session ends a statement after 3 seconds, a lock wait after 1 and a transaction left idle after 10, and `db/connect.zig` gives the socket of every TLS connection the server takes from its pool a 5-second read and write timeout. So a database that stops answering on an open connection fails the request after one 5-second wait, a 503 for `/healthz` and a 500 for a request in a transaction. That holds when it stops between messages and when it stops partway through one, as Postgres does when a row over its 8 kB send buffer is followed by one that is slow to come: `zig build test-db` measures 5.08 seconds for both, in a transaction and out of one. The error path calls `db/connect.zig`'s `rollback`, which after any error but a server error sends nothing, since a rollback would read the late answer as its own, and marks the connection failed, and the pool closes it when it is released. `connect.transaction` begins only on an idle connection, so nothing runs on a connection marked failed. `wedding-release` and `wedding` set no session timeouts and a 120-second socket timeout, so a migration statement, or a wait for another migrator's lock, that is silent for 120 seconds fails with `SSLReadFailed`; a connection with `sslmode=disable` gets no socket timeout, for the reason under [Stack](#stack). Until pg.zig can bound a connection it is opening, a connection the pool opens while the database does not answer waits as long as the kernel lets it: about 127 seconds for the TCP connect to a host that is gone (Linux's 6 SYN retries), indefinitely for a server that accepts the connection and never answers, and about 15 minutes if the host goes away after accepting it. Each such wait holds a handler thread, so with eight of them held the site answers nothing, `/healthz` included, until the database answers or the opens fail; once it answers, every waiting request completes.
+Each server session ends a statement after 3 seconds, a lock wait after 1 and a transaction left idle after 10, and `db/connect.zig` gives the socket of every TLS connection the server takes from its pool a 5-second read and write timeout. So a database that stops answering on an open connection fails the request after one 5-second wait, a 503 for `/healthz` and a 500 for a request in a transaction. That holds when it stops between messages and when it stops partway through one, as Postgres does when a row over its 8 kB send buffer is followed by one that is slow to come: `zig build test-db` measures 5.08 seconds for both, in a transaction and out of one. The error path calls `db/connect.zig`'s `rollback`, which after any error but a server error sends nothing, since a rollback would read the late answer as its own, and marks the connection failed, and the pool closes it when it is released. `connect.transaction` begins only on an idle connection, so nothing runs on a connection marked failed. `wedding-release` and `wedding` set no session timeouts and a 120-second socket timeout, so a migration statement, or a wait for another migrator's lock, that is silent for 120 seconds fails with `SSLReadFailed`; a connection with `sslmode=disable` gets no socket timeout, for the reason under [Stack](#stack). Until pg.zig can bound a connection it is opening, a connection the pool opens while the database does not answer waits as long as the kernel lets it: about 127 seconds for the TCP connect to a host that is gone (Linux's 6 SYN retries), indefinitely for a server that accepts the connection and never answers, and about 15 minutes if the host goes away after accepting it. Each such wait holds a handler thread, so with eight of them held the site answers nothing, `/healthz` included, until the database answers or the opens fail; once it answers, every waiting request completes. After the database restarts, the first request on each connection the pool held fails with a 500, and the pool replaces that connection: pg.zig's pool does not test a connection before handing it out, a known limit.
 
 ### HTTPS
 

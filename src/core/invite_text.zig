@@ -72,7 +72,7 @@ pub fn write(w: *std.Io.Writer, invite: *const Invite) std.Io.Writer.Error!void 
             try w.writeAll(firstName(invite.guest_name));
             index += first_name_placeholder.len;
         } else if (std.mem.startsWith(u8, rest, link_placeholder)) {
-            try w.print("{s}/i/{s}", .{ invite.base_url, invite.invite_token.slice() });
+            try writeLink(w, invite.base_url, invite.invite_token);
             index += link_placeholder.len;
         } else {
             const next = std.mem.findScalarPos(u8, template, index, '{') orelse template.len;
@@ -81,6 +81,17 @@ pub fn write(w: *std.Io.Writer, invite: *const Invite) std.Io.Writer.Error!void 
             index = next;
         }
     }
+}
+
+/// Writes a guest's link, `BASE_URL/i/<token>`, as the text holds it and `wedding link`
+/// prints it. `base_url` has no trailing slash.
+pub fn writeLink(
+    w: *std.Io.Writer,
+    base_url: []const u8,
+    invite_token: token.InviteToken,
+) std.Io.Writer.Error!void {
+    assert(base_url.len > 0 and base_url[base_url.len - 1] != '/');
+    try w.print("{s}/i/{s}", .{ base_url, invite_token.slice() });
 }
 
 const test_token = token.parseInviteToken("AAAAAAAAAAAAAAAAAAAAAQ").?;
@@ -181,4 +192,121 @@ fn checkInvite(_: void, smith: *std.testing.Smith) !void {
         return;
     };
     try std.testing.expect(problem != .too_long);
+}
+
+/// How a text travels as SMS: in GSM-7, the 7-bit alphabet every phone reads, when every
+/// character is in it, and otherwise in UCS-2, two bytes a character.
+pub const Encoding = enum { gsm7, ucs2 };
+
+/// What sending `text` as SMS takes. A carrier splits a text longer than one message into
+/// segments that each carry a header, so they hold less. An iMessage is not split.
+pub const Segments = struct {
+    encoding: Encoding,
+    /// GSM-7 septets, where `^{}\[~]|€` and form feed take two, or UTF-16 code units.
+    units: u32,
+    segments: u32,
+};
+
+/// The units one message holds alone, and each holds when a text is split.
+const Sizes = struct { one: u32, split: u32 };
+
+const gsm7_sizes: Sizes = .{ .one = 160, .split = 153 };
+const ucs2_sizes: Sizes = .{ .one = 70, .split = 67 };
+
+/// GSM 03.38's basic table, beyond printable ASCII less `` ` ``, which is all in it.
+const gsm7_basic = "£¥èéùìòÇØøÅåΔΦΓΛΩΠΨΣΘΞÆæßÉ¤¡ÄÖÑÜ§¿äöñüà\n\r";
+/// Characters of the extension table, each sent as an escape and itself.
+const gsm7_extension = "^{}\\[~]|€\x0c";
+
+/// The segments `text`, valid UTF-8, takes as SMS. A segment boundary that would split an
+/// escaped character moves it whole into the next segment, which this does not count; a text
+/// near a boundary may take one segment more.
+pub fn segments(text: []const u8) Segments {
+    assert(std.unicode.utf8ValidateSlice(text));
+    var septets: u32 = 0;
+    var utf16_units: u32 = 0;
+    var gsm7 = true;
+    var view: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
+    // Each pass reads one character, which takes at least one byte.
+    for (0..text.len) |_| {
+        const c = view.nextCodepoint() orelse break;
+        utf16_units += if (c > 0xffff) 2 else 1;
+        if (!gsm7) continue;
+        if (containsCodepoint(gsm7_extension, c)) {
+            septets += 2;
+        } else if ((c >= ' ' and c <= '~' and c != '`') or containsCodepoint(gsm7_basic, c)) {
+            septets += 1;
+        } else {
+            gsm7 = false;
+        }
+    }
+    const units = if (gsm7) septets else utf16_units;
+    return .{
+        .encoding = if (gsm7) .gsm7 else .ucs2,
+        .units = units,
+        .segments = segmentsOf(units, if (gsm7) gsm7_sizes else ucs2_sizes),
+    };
+}
+
+fn containsCodepoint(set: []const u8, c: u21) bool {
+    var view: std.unicode.Utf8Iterator = .{ .bytes = set, .i = 0 };
+    for (0..set.len) |_| {
+        const each = view.nextCodepoint() orelse return false;
+        if (each == c) return true;
+    }
+    return false;
+}
+
+fn segmentsOf(units: u32, sizes: Sizes) u32 {
+    if (units <= sizes.one) return 1;
+    // `split` is never 0.
+    return std.math.divCeil(u32, units, sizes.split) catch unreachable;
+}
+
+test "a text of up to 160 GSM-7 characters is one SMS, and longer ones take 153 each" {
+    try std.testing.expectEqual(
+        Segments{ .encoding = .gsm7, .units = 160, .segments = 1 },
+        segments(as(160, "")),
+    );
+    try std.testing.expectEqual(
+        Segments{ .encoding = .gsm7, .units = 161, .segments = 2 },
+        segments(as(161, "")),
+    );
+    try std.testing.expectEqual(2, segments(as(306, "")).segments);
+    try std.testing.expectEqual(3, segments(as(307, "")).segments);
+    // `é`, `£` and a line break are in the alphabet; `€` and `{` take two septets each.
+    try std.testing.expectEqual(
+        Segments{ .encoding = .gsm7, .units = 3, .segments = 1 },
+        segments("é£\n"),
+    );
+    try std.testing.expectEqual(
+        Segments{ .encoding = .gsm7, .units = 4, .segments = 1 },
+        segments("€{"),
+    );
+    try std.testing.expectEqual(2, segments(as(159, "€")).segments);
+}
+
+test "one character outside GSM-7 sends the text as UCS-2, 70 a message and 67 when split" {
+    try std.testing.expectEqual(
+        Segments{ .encoding = .ucs2, .units = 70, .segments = 1 },
+        segments(as(69, "ó")),
+    );
+    try std.testing.expectEqual(
+        Segments{ .encoding = .ucs2, .units = 71, .segments = 2 },
+        segments(as(70, "ó")),
+    );
+    try std.testing.expectEqual(2, segments(as(133, "ó")).segments);
+    try std.testing.expectEqual(3, segments(as(134, "ó")).segments);
+    // A backtick is not in the alphabet, and an emoji takes two UTF-16 units.
+    try std.testing.expectEqual(.ucs2, segments("`").encoding);
+    try std.testing.expectEqual(
+        Segments{ .encoding = .ucs2, .units = 2, .segments = 1 },
+        segments("😀"),
+    );
+}
+
+/// `count` letters `a`, then `tail`.
+fn as(comptime letters_count: usize, comptime tail: []const u8) []const u8 {
+    const letters: [letters_count]u8 = @splat('a');
+    return &letters ++ tail;
 }

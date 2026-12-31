@@ -85,7 +85,7 @@ pub const TestDb = struct {
         return test_db;
     }
 
-    fn name(test_db: *const TestDb) []const u8 {
+    pub fn name(test_db: *const TestDb) []const u8 {
         return &test_db.name_buffer;
     }
 
@@ -465,20 +465,79 @@ test "the database refuses a second guest with the same email" {
     );
 }
 
-test "the database refuses a phone number that is not +1 and ten digits" {
+test "the database accepts a phone number, a token or a plus-one limit only when core does" {
     const test_db = try TestDb.create(.{ .migrated = true });
     defer test_db.destroy();
     var conn = try test_db.open();
     defer conn.deinit();
     _ = try conn.exec(constraint_rows_sql, .{});
 
-    const refused = [_][]const u8{ "2125550101", "+1212555010", "+121255501011", "+11125550101" };
-    for (refused) |phone| {
+    // Every loader asserts a stored phone normalizes to itself, so the check may accept
+    // nothing more. `+12121550111` and `+12120550111` have an exchange starting 1 and 0.
+    const phones = [_][]const u8{
+        "+12125550101",  "+12122550101", "+19995550101", "2125550101",   "+1212555010",
+        "+121255501011", "+11125550101", "+10125550101", "+12121550111", "+12120550111",
+    };
+    for (phones) |phone| {
+        const core_accepts = if (core.phone.normalize(phone)) |found|
+            std.mem.eql(u8, found.slice(), phone)
+        else
+            false;
         var sql_buffer: [128]u8 = undefined;
         const sql = try std.fmt.bufPrint(&sql_buffer, "update guests set phone = '{s}'", .{phone});
-        try expectRefused(&conn, sql, .{ .code = "23514", .constraint = "guests_phone_check" });
+        try expectAgreement(&conn, sql, .{
+            .accepts = core_accepts,
+            .constraint = "guests_phone_check",
+        });
     }
-    try expectAccepted(&conn, "update guests set phone = '+12125550101'");
+    // A token is 16 random bytes in 22 characters, so the last holds 2 bits: A, Q, g or w.
+    const tokens = [_][]const u8{
+        "AAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAQ", "_-_-_-_-_-_-_-_-_-_-_g",
+        "zzzzzzzzzzzzzzzzzzzzzw", "AAAAAAAAAAAAAAAAAAAAAB", "AAAAAAAAAAAAAAAAAAAAA_",
+        "AAAAAAAAAAAAAAAAAAAAA",  "AAAAAAAAAAAAAAAAAAAA+A",
+    };
+    for (tokens) |text| {
+        const core_accepts = token.parseInviteToken(text) != null;
+        var sql_buffer: [128]u8 = undefined;
+        const sql = try std.fmt.bufPrint(
+            &sql_buffer,
+            "update guests set invite_token = '{s}'",
+            .{text},
+        );
+        try expectAgreement(&conn, sql, .{
+            .accepts = core_accepts,
+            .constraint = "guests_invite_token_check",
+        });
+    }
+    for ([_]i64{ -1, 0, 1, limits.plus_ones_max, limits.plus_ones_max + 1 }) |max_plus_ones| {
+        const core_accepts = max_plus_ones >= 0 and max_plus_ones <= limits.plus_ones_max;
+        var sql_buffer: [128]u8 = undefined;
+        const sql = try std.fmt.bufPrint(
+            &sql_buffer,
+            "update parties set max_plus_ones = {d}",
+            .{max_plus_ones},
+        );
+        try expectAgreement(&conn, sql, .{
+            .accepts = core_accepts,
+            .constraint = "parties_max_plus_ones_check",
+        });
+    }
+}
+
+/// Runs `sql`, which changes one row, and checks the database accepts it exactly when core
+/// does, and refuses it otherwise with `constraint`.
+fn expectAgreement(
+    conn: *pg.Conn,
+    sql: []const u8,
+    expected: struct { accepts: bool, constraint: []const u8 },
+) !void {
+    if (!expected.accepts) {
+        return expectRefused(conn, sql, .{ .code = "23514", .constraint = expected.constraint });
+    }
+    expectAccepted(conn, sql) catch |err| {
+        std.debug.print("refused: {s}\n", .{sql});
+        return err;
+    };
 }
 
 // Agreement. The model test's generator takes the steps; each step's actions are applied to
@@ -817,6 +876,8 @@ fn expectLoadersMatch(
             );
         }
         try std.testing.expectEqual(model.emailOwner(email), try load.emailOwner(conn, email));
+        const email_guest = try load.emailGuest(conn, email, intent);
+        try std.testing.expectEqualDeep(model.emailGuest(email), email_guest);
         const loaded = try load.codeState(conn, email, intent);
         try std.testing.expectEqualDeep(model.codeState(email), loaded);
     }
@@ -1421,7 +1482,129 @@ test "an unlink while a code is requested for the guest waits, and ends the new 
     try std.testing.expectEqual(test_now.microseconds(), try row.get(i64, 0));
 }
 
+// A loader that waits on a row another transaction moves: the party to another round, or the
+// guest to another party. Once the mover commits, the loader answers with the row as moved, as
+// if its request had come after the move.
+
+const moved_rows_sql =
+    \\insert into invite_rounds (name, opens_at, rsvp_closes_at)
+    \\  values ('Round 2', '2026-12-01', '2026-12-15 03:59:59');
+    \\insert into parties (label, round_id) values ('Okafor', 2);
+    \\update guests set invite_token = 'AAAAAAAAAAAAAAAAAAAAAA' where id = 1;
+;
+/// Round 2's dates, as `moved_rows_sql` writes them: it closed before `test_now`.
+const round_2: state.Round = .{
+    .opens_at = core.time.startOfUtcDay(.{ .year = 2026, .month = 12, .day = 1 }),
+    .rsvp_closes_at = core.time.startOfUtcDay(.{ .year = 2026, .month = 12, .day = 15 })
+        .plus(3 * std.time.us_per_hour + 59 * std.time.us_per_min + 59 * std.time.us_per_s),
+};
+const move_party_sql = "update parties set round_id = 2 where id = 1";
+const move_guest_sql = "update guests set party_id = 2 where id = 1";
+
+const MovedLoader = enum { claim, request, code, party, moving_party };
+
+const LoadMoved = struct {
+    loader: MovedLoader,
+    round: ?state.Round = null,
+    round_name: ?[]const u8 = null,
+    scratch: TestScratch = .{},
+
+    fn run(body: *LoadMoved, conn: *pg.Conn) !void {
+        try connect.transaction(conn, work, .{ body, conn });
+    }
+
+    fn work(body: *LoadMoved, conn: *pg.Conn) !void {
+        const scratch = body.scratch.scratch();
+        const email = core.email_address.normalize("ana@example.com").address;
+        const request: load.Request = .{ .email = email, .ip = "203.0.113.1", .now = test_now };
+        const invite_token = token.parseInviteToken("AAAAAAAAAAAAAAAAAAAAAA").?;
+        switch (body.loader) {
+            .claim => {
+                const guest = try load.claimGuest(conn, scratch, invite_token, .change);
+                body.round = if (guest) |found| found.round else null;
+            },
+            .request => {
+                const guest = (try load.requestState(conn, request, .change)).guest;
+                body.round = if (guest) |found| found.round else null;
+            },
+            .code => {
+                const guest = (try load.codeState(conn, email, .change)).guest;
+                body.round = if (guest) |found| found.round else null;
+            },
+            .party => {
+                const party = try load.party(conn, scratch, party_id_1, .change);
+                body.round = if (party) |found| found.round else null;
+            },
+            .moving_party => {
+                const party = try load.movingParty(conn, scratch, "Rivera", .change);
+                body.round_name = if (party) |found| found.round_name else null;
+            },
+        }
+    }
+};
+
+const MoveCase = struct { loader: MovedLoader, mover_sql: []const u8 };
+
+const move_cases = [_]MoveCase{
+    .{ .loader = .claim, .mover_sql = move_guest_sql },
+    .{ .loader = .request, .mover_sql = move_guest_sql },
+    .{ .loader = .code, .mover_sql = move_guest_sql },
+    .{ .loader = .party, .mover_sql = move_party_sql },
+    .{ .loader = .moving_party, .mover_sql = move_party_sql },
+};
+
+test "a loader waiting on a row that is moved meanwhile answers with the row as moved" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var mover = try test_db.open();
+    defer mover.deinit();
+    var observer = try test_db.open();
+    defer observer.deinit();
+    _ = try mover.exec(open_round_sql, .{minutesAfter(test_now, -60).microseconds()});
+    _ = try mover.exec(one_place_left_sql, .{});
+    _ = try mover.exec(moved_rows_sql, .{});
+
+    for (move_cases) |case| {
+        errdefer std.debug.print("loader: {t}\n", .{case.loader});
+        try mover.begin();
+        _ = try mover.exec(case.mover_sql, .{});
+        var waiter: Waiter(LoadMoved) = .{
+            .conn = try test_db.open(),
+            .body = .{ .loader = case.loader },
+        };
+        defer waiter.conn.deinit();
+        defer waiter.body.scratch.reset();
+        try waiter.start();
+        try waitUntilBlockedOrDone(&observer, &waiter.done);
+        try std.testing.expect(!waiter.done.load(.acquire));
+        try mover.commit();
+        try waiter.join();
+        // Before the fix, each found nothing: the moved row joined to the round or party it
+        // had before the move.
+        if (case.loader == .moving_party) {
+            try expectText("Round 2", waiter.body.round_name);
+        } else {
+            try std.testing.expectEqualDeep(@as(?state.Round, round_2), waiter.body.round);
+        }
+        // Back where the next case starts.
+        _ = try mover.exec("update guests set party_id = 1 where id = 1", .{});
+        _ = try mover.exec("update parties set round_id = 1 where id = 1", .{});
+    }
+}
+
 const test_key: token.SecretKey = .{ .bytes = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" };
+
+/// Sets the database `DATABASE_URL` in `environ` names to `database`, as a command run against
+/// a test's database is given: the URL is `postgresql://.../<database>?...`.
+pub fn pointAt(environ: *std.process.Environ.Map, database: []const u8) !void {
+    const url = environ.get("DATABASE_URL").?;
+    const query_start = std.mem.findScalar(u8, url, '?') orelse url.len;
+    const path_start = std.mem.findScalarLast(u8, url[0..query_start], '/').? + 1;
+    var buffer: [limits.database_url_bytes_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try w.print("{s}{s}{s}", .{ url[0..path_start], database, url[query_start..] });
+    try environ.put("DATABASE_URL", w.buffered());
+}
 
 pub fn countRows(conn: *pg.Conn, sql: []const u8) !i64 {
     var row = (try conn.row(sql, .{})).?;
@@ -1707,6 +1890,7 @@ const probed_loaders = [_]Loader{
     .{ .name = "roundState", .run = probeRound, .probes = &.{round_row} },
     .{ .name = "movingParty", .run = probeMovingParty, .probes = &.{party_row} },
     .{ .name = "operatorGuest", .run = probeOperatorGuest, .probes = &.{luis_row} },
+    .{ .name = "emailGuest", .run = probeEmailGuest, .probes = &.{ana_row} },
     .{ .name = "inviteGuest", .run = probeInviteGuest, .probes = &.{luis_row} },
     .{
         .name = "importCurrent",
@@ -1755,6 +1939,11 @@ const luis_id: state.GuestId = @fromBackingInt(2);
 
 fn probeOperatorGuest(conn: *pg.Conn, intent: load.Intent) !void {
     try std.testing.expect(try load.operatorGuest(conn, luis_id, intent) != null);
+}
+
+fn probeEmailGuest(conn: *pg.Conn, intent: load.Intent) !void {
+    const email = probeRequestValue().email;
+    try std.testing.expect(try load.emailGuest(conn, email, intent) != null);
 }
 
 fn probeInviteGuest(conn: *pg.Conn, intent: load.Intent) !void {
@@ -2207,4 +2396,24 @@ test "a transaction whose body or commit fails ends, frees its locks, and the po
         try std.testing.expectEqual(case.kept, try backendPid(next) == pid);
         try expectAnswers(next);
     }
+}
+
+test "a session the server ends mid-transaction is marked failed, and rollback sends nothing" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var conn = try test_db.open();
+    defer conn.deinit();
+    var admin = try test_db.open();
+    defer admin.deinit();
+    try conn.begin();
+    var pid_row = (try conn.row("select pg_backend_pid()", .{})).?;
+    const pid = try pid_row.get(i32, 0);
+    try pid_row.deinit();
+    _ = try admin.exec("select pg_terminate_backend($1, 5000)", .{pid});
+    const failed = conn.exec("select 1", .{});
+    try std.testing.expectError(error.PG, failed);
+    try std.testing.expectEqualStrings("FATAL", conn.err.?.severity2.?);
+    // A rollback written to the closed socket would fail, and log a line that fails the test.
+    connect.rollback(&conn, error.PG);
+    try std.testing.expect(!connect.usable(&conn));
 }

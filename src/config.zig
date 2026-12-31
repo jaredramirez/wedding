@@ -70,6 +70,28 @@ pub fn parse(env: *const std.process.Environ.Map, problem: *Problem) error{Inval
     return config;
 }
 
+/// Reads only what the operator commands use, `DATABASE_URL` and `DATABASE_CA_FILE`, so `wedding`
+/// runs without the server's secret key or origin. Every other field holds its default, or
+/// is empty where it has none; no operator command reads them, and nothing passes this
+/// `Config` to the server.
+pub fn parseForCommands(
+    env: *const std.process.Environ.Map,
+    problem: *Problem,
+) error{Invalid}!Config {
+    return .{
+        .database_url = try required(env, "DATABASE_URL", problem),
+        .database_ca_file = env.get("DATABASE_CA_FILE"),
+        .base_url = "",
+        .secret_key_hex = "",
+        .listen_port = listen_port_default,
+        .mailer = .log,
+        .resend_api_key = null,
+        .email_from = null,
+        .email_daily_cap = email_daily_cap_default,
+        .cookie_secure = true,
+    };
+}
+
 fn required(
     env: *const std.process.Environ.Map,
     variable: []const u8,
@@ -251,4 +273,25 @@ test "parse refuses a BASE_URL a browser would not send as its Origin" {
     }
     try env.put("BASE_URL", "http://localhost:8080");
     _ = try parse(&env, &problem);
+}
+
+test "the operator commands need only DATABASE_URL" {
+    var env = try testEnv(&.{
+        .{ "DATABASE_URL", "postgresql://localhost/wedding?sslmode=disable" },
+        .{ "DATABASE_CA_FILE", "ca.crt" },
+    });
+    defer env.deinit();
+    var problem: Problem = undefined;
+    const config = try parseForCommands(&env, &problem);
+    try std.testing.expectEqualStrings(
+        "postgresql://localhost/wedding?sslmode=disable",
+        config.database_url,
+    );
+    try std.testing.expectEqualStrings("ca.crt", config.database_ca_file.?);
+    // The server's parse refuses the same environment.
+    try std.testing.expectError(error.Invalid, parse(&env, &problem));
+    var empty = try testEnv(&.{});
+    defer empty.deinit();
+    try std.testing.expectError(error.Invalid, parseForCommands(&empty, &problem));
+    try std.testing.expectEqualStrings("DATABASE_URL", problem.variable);
 }
