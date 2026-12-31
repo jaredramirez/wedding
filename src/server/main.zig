@@ -4,6 +4,8 @@ const std = @import("std");
 const httpz = @import("httpz");
 const limits = @import("core").limits;
 const config_module = @import("config");
+const pg = @import("pg");
+const db = @import("db");
 const build_options = @import("build_options");
 const App = @import("app.zig").App;
 const static = @import("static.zig");
@@ -40,11 +42,15 @@ pub fn main(init: std.process.Init) !void {
     defer static_dir.close(io);
     log.info("static files: serving the directory '{s}'", .{static_directory});
 
+    const pool = openDatabase(io, gpa, &config);
+    defer pool.deinit();
+
     var app: App = .{
         .config = &config,
         .io = io,
         .static_dir = static_dir,
         .build_id = build_options.build_id,
+        .pool = pool,
     };
     var server = try httpz.Server(*App).init(io, gpa, serverConfig(config.listen_port), &app);
     defer server.deinit();
@@ -57,6 +63,43 @@ pub fn main(init: std.process.Init) !void {
 
     log.info("listening on http://127.0.0.1:{d}", .{config.listen_port});
     try server.listen();
+}
+
+/// Opens the pool and checks the database has every migration this binary was built with, or
+/// exits saying what is wrong. A database ahead of the binary is fine: every migration leaves
+/// the schema usable by the release before it.
+fn openDatabase(io: std.Io, gpa: std.mem.Allocator, config: *const config_module.Config) *pg.Pool {
+    var storage: db.connect.Storage = undefined;
+    var problem: db.connect.Problem = undefined;
+    const target: db.connect.Target = .{ .config = config, .program = .@"wedding-server" };
+    const options = db.connect.options(target, &storage, &problem) catch {
+        log.err("database: {s}", .{problem.message()});
+        std.process.exit(1);
+    };
+    // The pool copies what it keeps of `options`, so `storage` may go.
+    const pool = db.connect.openPool(io, gpa, options) catch |err| {
+        log.err("database: cannot connect: {t}", .{err});
+        std.process.exit(1);
+    };
+    const conn = db.connect.acquire(pool) catch |err| {
+        log.err("database: cannot connect: {t}", .{err});
+        std.process.exit(1);
+    };
+    defer pool.release(conn);
+    var applied: db.migrate.Applied = undefined;
+    const plan = db.migrate.pending(conn, &applied) catch |err| {
+        log.err("database: cannot read schema_migrations: {t}", .{err});
+        std.process.exit(1);
+    };
+    if (!plan.mayStart()) {
+        for (plan.slice()) |index| {
+            log.err("database: missing migration {s}", .{db.migrate.embedded[index].version});
+        }
+        log.err("database: run wedding-release migrate first", .{});
+        std.process.exit(1);
+    }
+    log.info("database: connected, with every migration this binary has", .{});
+    return pool;
 }
 
 /// Every option is set here from limits, so no size comes from a library default.

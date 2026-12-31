@@ -132,6 +132,57 @@ pub const outbox_login_code_reserve = 20;
 pub const year_min = 2000;
 pub const year_max = 2099;
 
+// The database. pg.zig sizes each connection's memory from these, and the pool's from the
+// connection count.
+
+/// Connections the server's pool holds: one per handler thread, and one for the outbox worker.
+pub const database_connections_max = handler_threads_count + 1;
+/// Connections the server opens before it serves, so it stops at start-up when the database
+/// cannot be reached.
+pub const database_connections_opened_at_start = 1;
+/// Milliseconds a request waits for a free connection before it fails.
+pub const database_acquire_timeout_ms_max = 2_000;
+/// What pg.zig's `AuthOpts.timeout` is set to. At e3e9bed61e it bounds nothing: pg.zig sets no
+/// socket timeout. `database_socket_timeout_ms_max` bounds a login `db/connect.zig` runs
+/// itself, and nothing bounds the handshake and login of a connection pg.zig's pool opens.
+pub const database_login_timeout_ms_max = 5_000;
+/// Milliseconds a statement of the server's runs before Postgres cancels it.
+pub const database_statement_timeout_ms_max = 3_000;
+/// Milliseconds a statement of the server's waits for a lock before it fails.
+pub const database_lock_timeout_ms_max = 1_000;
+/// Milliseconds a server transaction may sit idle before Postgres ends the session.
+pub const database_idle_in_transaction_ms_max = 10_000;
+/// Milliseconds one read or write on the server's TLS connection may block before it fails.
+/// Longer than a statement may run, so a slow statement ends with Postgres's error first.
+pub const database_socket_timeout_ms_max = 5_000;
+/// The same for `wedding-release` and `wedding`, whose statements have no timeout: a frozen
+/// database ends a command after this long, and a migration statement must finish within it.
+pub const database_command_socket_timeout_ms_max = 120_000;
+/// Bytes of each connection's buffer for messages to the server. A larger message grows it
+/// for as long as it takes to send.
+pub const database_write_buffer_bytes = 8 * 1024;
+/// Bytes of each connection's buffer for messages from the server. A larger row grows it.
+pub const database_read_buffer_bytes = 16 * 1024;
+/// Columns of a result, and parameters of a query, that a connection keeps room for. A
+/// query with more allocates.
+pub const database_query_columns_max = 32;
+/// Seconds a connection is idle before the first TCP keepalive probe, the seconds between
+/// probes, and the probes left unanswered before the connection counts as dead.
+pub const database_keepalive_idle_seconds = 30;
+pub const database_keepalive_interval_seconds = 10;
+pub const database_keepalive_probes_max = 3;
+/// PBKDF2 iterations SCRAM may ask for. RDS asks for 4096; more would let a server keep a
+/// client busy.
+pub const database_scram_iterations_max = 100_000;
+/// Bytes of `DATABASE_URL`, and so of each part of it.
+pub const database_url_bytes_max = 512;
+/// Bytes of `DATABASE_CA_FILE`.
+pub const database_ca_file_bytes_max = 256;
+/// Bytes of a database's name, as Postgres limits an identifier.
+pub const database_name_bytes_max = 63;
+/// Of Postgres's reason for refusing a connection, kept for the message that reports it.
+pub const database_refusal_bytes_max = 256;
+
 // Migrations.
 
 /// Migration files embedded in a binary, and versions recorded in the database.
@@ -171,6 +222,8 @@ pub const view_types_checked_max = 64;
 pub const repository_path_bytes_max = 256;
 /// Bytes of the buffer behind the tool's standard output and standard error.
 pub const tool_output_buffer_bytes_max = 4096;
+/// Bytes of the repository's `.gitignore`, which the tool reads to know it runs at the root.
+pub const gitignore_bytes_max = 4096;
 
 pub const lint_files_max = 512;
 /// Entries of every kind read while walking `src/`, outside `fuzz_corpus/` directories.
@@ -223,4 +276,17 @@ comptime {
     assert(model_steps_max <= model_login_codes_max);
     assert(2 * model_steps_max <= model_outbox_rows_max);
     assert(year_min <= year_max);
+    // Every handler thread and the outbox worker can hold a connection at once.
+    assert(database_connections_max >= handler_threads_count + 1);
+    assert(database_connections_opened_at_start <= database_connections_max);
+    assert(database_connections_max <= std.math.maxInt(u16));
+    assert(database_refusal_bytes_max <= std.math.maxInt(u16));
+    assert(database_socket_timeout_ms_max > database_statement_timeout_ms_max);
+    assert(database_statement_timeout_ms_max > database_lock_timeout_ms_max);
+    assert(database_idle_in_transaction_ms_max > database_statement_timeout_ms_max);
+    assert(database_command_socket_timeout_ms_max > database_socket_timeout_ms_max);
+    // pg.zig takes buffer sizes in u16 and refuses a write buffer under 128 bytes.
+    assert(database_write_buffer_bytes >= 128);
+    assert(database_write_buffer_bytes <= std.math.maxInt(u16));
+    assert(database_read_buffer_bytes <= std.math.maxInt(u16));
 }

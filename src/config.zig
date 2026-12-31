@@ -6,7 +6,8 @@ const assert = std.debug.assert;
 
 pub const Config = struct {
     database_url: []const u8,
-    /// Set when `database_url` has `sslmode=verify-full`.
+    /// `db/connect.zig` requires it when `database_url` has `sslmode=verify-full`. It decides
+    /// the mode from the decoded URL, so `verify%2Dfull` counts too.
     database_ca_file: ?[]const u8,
     /// The public origin, with no trailing slash.
     base_url: []const u8,
@@ -42,11 +43,7 @@ pub fn parse(env: *const std.process.Environ.Map, problem: *Problem) error{Inval
     const secret_key_hex = try required(env, "SECRET_KEY", problem);
     try checkSecretKey(secret_key_hex, problem);
 
-    const verify_full = std.mem.indexOf(u8, database_url, "sslmode=verify-full") != null;
-    const database_ca_file = if (verify_full)
-        try required(env, "DATABASE_CA_FILE", problem)
-    else
-        env.get("DATABASE_CA_FILE");
+    const database_ca_file = env.get("DATABASE_CA_FILE");
 
     const mailer = try optionalEnum(Config.Mailer, env, "MAILER", .log, problem);
     const resend = mailer == .resend;
@@ -68,7 +65,6 @@ pub fn parse(env: *const std.process.Environ.Map, problem: *Problem) error{Inval
         ),
         .cookie_secure = try optionalBool(env, "COOKIE_SECURE", true, problem),
     };
-    if (verify_full) assert(config.database_ca_file != null);
     if (resend) assert(config.resend_api_key != null and config.email_from != null);
     return config;
 }
@@ -207,7 +203,7 @@ test "parse names the first missing required variable" {
     try std.testing.expectEqualStrings("BASE_URL", problem.variable);
 }
 
-test "parse requires the CA file with verify-full and the Resend settings with resend" {
+test "parse requires the Resend settings with resend" {
     var env = try testEnv(&.{
         .{ "DATABASE_URL", "postgresql://localhost/wedding?sslmode=verify-full" },
         .{ "BASE_URL", "http://localhost:8080" },
@@ -216,10 +212,6 @@ test "parse requires the CA file with verify-full and the Resend settings with r
     });
     defer env.deinit();
     var problem: Problem = undefined;
-    try std.testing.expectError(error.Invalid, parse(&env, &problem));
-    try std.testing.expectEqualStrings("DATABASE_CA_FILE", problem.variable);
-
-    try env.put("DATABASE_CA_FILE", ".dev/postgres/ca.crt");
     try std.testing.expectError(error.Invalid, parse(&env, &problem));
     try std.testing.expectEqualStrings("RESEND_API_KEY", problem.variable);
 }

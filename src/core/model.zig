@@ -809,6 +809,14 @@ const Run = struct {
     sessions: [limits.model_steps_max]token.SessionToken = undefined,
     sessions_count: usize = 0,
     last_email: usize = 0,
+    /// What the step being taken applied, for `Generator.taken`.
+    step_actions: std.ArrayList(Action) = .empty,
+
+    fn apply(run: *Run, taken: []const Action) void {
+        test_model.applyAll(taken);
+        // `step_actions_max` covers the most actions any step applies.
+        run.step_actions.appendSliceBounded(taken) catch unreachable;
+    }
 
     /// Random bytes for a token, a code or a session, unique to the draw. A login code is the
     /// number of the draw modulo a million.
@@ -864,22 +872,87 @@ test "fuzz: the model holds its invariants through any sequence of guest and ope
     try std.testing.fuzz(&reached, checkSequence, .{ .corpus = fuzz_corpus });
 }
 
+fn checkSequence(reached: *Reached, smith: *std.testing.Smith) !void {
+    var generator: Generator = undefined;
+    try generator.start(smith);
+    while (try generator.next()) {}
+    for (&reached.outcomes, generator.reached.outcomes) |*into, from| into.* |= from;
+    reached.states |= generator.reached.states;
+}
+
+/// The most actions one step applies: the import at the start of a sequence, which creates at
+/// most both rounds of `test_rounds`, three actions for each of three parties and four for
+/// each of their guests, or a session marked seen and one decision.
+pub const step_actions_max = @max(
+    2 + 3 * 3 + 4 * 3 * test_names.len,
+    1 + limits.actions_per_decision_max,
+);
+
+/// The model test's sequences, one step at a time, with the actions each step applied to the
+/// model, so the database's agreement test can apply the same actions to Postgres. It runs
+/// `test_model`, which `model` returns, so one generator runs at a time.
+///
 /// Every sequence starts with a guest list, read from the first three numbers as
 /// `import_list` reads them, and Round 1 open, so guests have something to do.
-fn checkSequence(reached: *Reached, smith: *std.testing.Smith) !void {
-    test_model.reset();
-    const start = time.startOfUtcDay(.{ .year = 2027, .month = 1, .day = 1 });
-    var run: Run = .{ .now = start, .reached = reached };
-    try runStep(&run, .import_list, readParams(smith));
-    if (test_model.findRound(test_rounds[0])) |first| test_model.apply(&.{
-        .set_round_dates = .{ .round = first, .opens_at = run.now, .rsvp_closes_at = null },
-    });
-    for (0..limits.model_steps_max) |_| {
-        if (smith.eos()) break;
-        const step = smith.value(Step);
-        try runStep(&run, step, readParams(smith));
+pub const Generator = struct {
+    run: Run,
+    smith: *std.testing.Smith,
+    reached: Reached,
+    actions: [step_actions_max]Action,
+    steps_count: usize,
+
+    /// Imports the list and opens Round 1. `generator` must stay where it is until the
+    /// sequence ends.
+    pub fn start(generator: *Generator, smith: *std.testing.Smith) !void {
+        test_model.reset();
+        generator.* = .{
+            .run = .{
+                .now = time.startOfUtcDay(.{ .year = 2027, .month = 1, .day = 1 }),
+                .reached = &generator.reached,
+            },
+            .smith = smith,
+            .reached = .{},
+            .actions = undefined,
+            .steps_count = 0,
+        };
+        const run = &generator.run;
+        run.step_actions = .initBuffer(&generator.actions);
+        try runStep(run, .import_list, readParams(smith));
+        if (test_model.findRound(test_rounds[0])) |first| run.apply(&.{.{
+            .set_round_dates = .{ .round = first, .opens_at = run.now, .rsvp_closes_at = null },
+        }});
     }
-}
+
+    /// Takes the next step, or returns false when the sequence has ended.
+    pub fn next(generator: *Generator) !bool {
+        if (generator.steps_count == limits.model_steps_max) return false;
+        if (generator.smith.eos()) return false;
+        generator.steps_count += 1;
+        generator.run.step_actions.clearRetainingCapacity();
+        const step = generator.smith.value(Step);
+        try runStep(&generator.run, step, readParams(generator.smith));
+        return true;
+    }
+
+    /// The actions the last call to `start` or `next` applied, in order.
+    pub fn taken(generator: *const Generator) []const Action {
+        return generator.run.step_actions.items;
+    }
+
+    pub fn model(_: *const Generator) *const Model {
+        return &test_model;
+    }
+
+    /// The sequence's clock, which only moves forward.
+    pub fn now(generator: *const Generator) Timestamp {
+        return generator.run.now;
+    }
+
+    /// Every session token the guests of the sequence were handed.
+    pub fn sessionTokens(generator: *const Generator) []const token.SessionToken {
+        return generator.run.sessions[0..generator.run.sessions_count];
+    }
+};
 
 fn readParams(smith: *std.testing.Smith) Params {
     const a = smith.value(u64);
@@ -1044,7 +1117,7 @@ fn stepClaim(run: *Run, params: Params) !void {
         run.now,
         &random,
     );
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
     switch (decision.outcome) {
         .claimed => |session_token| run.keepSession(session_token),
@@ -1070,7 +1143,7 @@ fn requestCode(run: *Run, a: u64) void {
         run.now,
         .{ .random = &run.random(), .key = test_key },
     );
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
 }
 
@@ -1093,7 +1166,7 @@ fn enterCode(run: *Run, a: u64) !void {
         run.now,
         .{ .random = &random, .key = test_key },
     );
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
     switch (decision.outcome) {
         .signed_in => |session_token| {
@@ -1131,7 +1204,7 @@ fn pickSession(run: *Run, choice: u64) ?login.Session {
 fn useSession(run: *Run, choice: u64) !?GuestId {
     const session = pickSession(run, choice);
     const decision = login.decideSession(if (session) |*found| found else null, run.now);
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
     if (decision.actions_count > 0) reachState(run, .session_marked_seen);
     if (session) |found| {
@@ -1151,7 +1224,7 @@ fn useSession(run: *Run, choice: u64) !?GuestId {
 fn logout(run: *Run, a: u64) !void {
     const session = pickSession(run, a);
     const decision = login.decideLogout(if (session) |*found| found else null, run.now);
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
     for (test_model.sessions[0..test_model.sessions_count], 0..) |*each, index| {
         const revoked_now = each.revoked_at != null and !test_before.revoked[index];
@@ -1243,7 +1316,7 @@ fn partyStep(run: *Run, step: PartyStep, params: Params) !void {
             break :taken decision.slice();
         },
     };
-    test_model.applyAll(taken);
+    run.apply(taken);
     // Nothing a guest does changes a party whose round is not open.
     if (party.round.phase(run.now) != .open) {
         try std.testing.expectEqual(digest, partyDigest(party_id, null));
@@ -1358,7 +1431,7 @@ fn importList(run: *Run, params: Params) !void {
         .plus_one_shares_name,
         => {},
     };
-    test_model.applyAll(planned.actions);
+    run.apply(planned.actions);
     try expectImportKept(run);
 }
 
@@ -1413,7 +1486,7 @@ fn setRoundDates(run: *Run, a: u64) void {
         .rsvp_closes_at = closes[byte(a, 2) % closes.len],
     };
     const decision = operator.decideRoundDates(round_state, input);
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
 }
 
@@ -1429,7 +1502,7 @@ fn moveParty(run: *Run, a: u64) void {
     };
     if (test_model.findRound(round_name) != null) input.round_name = round_name;
     const decision = operator.decideMoveParty(input);
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
 }
 
@@ -1444,7 +1517,7 @@ fn unlinkEmail(run: *Run, a: u64) !void {
     const owner = test_model.emailOwner(run.email(a));
     const guest = if (owner) |id| test_model.operatorGuest(id) else null;
     const decision = operator.decideUnlinkEmail(guest, run.now);
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
     const id = owner orelse return;
     // Unlinking is the one change that removes a verified email.
@@ -1487,7 +1560,7 @@ fn resetInvite(run: *Run, a: u64) !void {
     const guest = if (id) |found| test_model.operatorGuest(found) else null;
     const sent = if (id) |found| test_model.guestAt(found).invite_sent_at != null else false;
     const decision = operator.decideResetInvite(guest);
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
     try std.testing.expectEqual(sent, decision.outcome == .reset);
     if (id) |found| try std.testing.expectEqual(null, test_model.guestAt(found).invite_sent_at);
@@ -1504,7 +1577,7 @@ fn sendInvite(run: *Run, a: u64) !void {
         .invited_by = filters[(a >> 32) % filters.len],
     };
     const decision = operator.decideSendInvite(input, run.now);
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
     // A second run texts nobody the first one texted.
     var again = input;
@@ -1525,7 +1598,7 @@ fn operatorSetRsvp(run: *Run, params: Params) void {
     const rsvps = [_]state.Rsvp{ .pending, .yes, .no };
     const input: rsvp.OperatorInput = .{ .guest = guest, .rsvp = rsvps[params.b % rsvps.len] };
     const decision = rsvp.decideOperatorSet(&party, input, run.now);
-    test_model.applyAll(decision.slice());
+    run.apply(decision.slice());
     reach(run, decision.outcome);
 }
 
@@ -1544,12 +1617,12 @@ fn operatorPlusOne(run: *Run, params: Params) !void {
             .dietary = dietary_choices[(params.b >> 16) % dietary_choices.len],
         };
         const decision = plus_ones.decideAdd(&party, &form, .operator, run.now);
-        test_model.applyAll(decision.slice());
+        run.apply(decision.slice());
         reach(run, decision.outcome);
         try expectWithinLimit(party_id, party.plusOnesCount());
     } else if (plus_ones.findByName(&party, name)) |plus_one| {
         const decision = plus_ones.decideRemove(&party, plus_one, .operator, run.now);
-        test_model.applyAll(decision.slice());
+        run.apply(decision.slice());
         reach(run, decision.outcome);
     }
 }

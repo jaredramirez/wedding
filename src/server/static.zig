@@ -214,6 +214,8 @@ const TestSite = struct {
             .io = testing_io,
             .static_dir = site.static_dir,
             .build_id = "dev",
+            // Static files never reach the database.
+            .pool = undefined,
         };
     }
 

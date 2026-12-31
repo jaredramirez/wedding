@@ -16,11 +16,24 @@ jobs:
       # v6.0.3 and later check out repositories that use git's SHA-256 object format.
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
+      # Zig keeps fetched packages in zig-pkg/ and as tarballs in ~/.cache/zig/p/, and reads
+      # either before the network. Restored, a run fetches nothing unless a pin changed:
+      # build.zig.zon pins the dependencies, and the flake lock pins Zig.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            zig-pkg
+            ~/.cache/zig/p
+          key: zig-packages-${{ runner.os }}-${{ hashFiles('build.zig.zon', 'nix/flake.lock') }}
+          restore-keys: zig-packages-${{ runner.os }}-
       # The flake is addressed by path because Nix cannot open a SHA-256 repository.
       - run: nix develop path:./nix -c zig build lint
       - run: nix develop path:./nix -c zig build test
       - run: nix develop path:./nix -c zig build
       - run: nix develop path:./nix -c wedding fuzz --runs 50K
+      # The database tests run against the cluster dev-db starts, with TLS on as in production.
+      - run: nix develop path:./nix -c wedding dev-db
+      - run: nix develop path:./nix -c zig build test-db
       - if: failure()
         uses: actions/upload-artifact@v7
         with:

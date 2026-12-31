@@ -3,7 +3,10 @@
 const std = @import("std");
 const httpz = @import("httpz");
 const views = @import("views");
+const db = @import("db");
 const App = @import("../app.zig").App;
+
+const log = std.log.scoped(.server);
 
 /// `GET /`.
 pub fn index(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
@@ -17,9 +20,14 @@ pub fn index(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
     } });
 }
 
-/// `GET /healthz`. There is no database yet, so a response means the process is serving.
-/// Package 2 makes it 503 when the database does not answer.
-pub fn healthz(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
+/// `GET /healthz`: 200 when the database answers a query, 503 when it does not.
+pub fn healthz(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
     res.content_type = .TEXT;
+    db.connect.ping(app.pool) catch |err| {
+        log.warn("healthz: the database does not answer: {t}", .{err});
+        res.status = 503;
+        res.body = "database unavailable\n";
+        return;
+    };
     res.body = "ok\n";
 }

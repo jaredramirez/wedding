@@ -178,7 +178,12 @@ pub fn checkSource(w: *std.Io.Writer, source: Source) !u32 {
         }
         var code_buffer: [limits.lint_line_bytes_max]u8 = undefined;
         const code = codeOf(line, &code_buffer);
-        findings_count += try checkCode(w, at, code, .{ .pure = pure, .is_main = is_main });
+        const scope: Scope = .{
+            .pure = pure,
+            .is_main = is_main,
+            .is_connect = std.mem.eql(u8, source.path, connect_path),
+        };
+        findings_count += try checkCode(w, at, code, scope);
         const rest = source.text[lines.index orelse source.text.len ..];
         const start: FunctionStart = .{ .line = line, .rest = rest };
         if (functionLines(start)) |lines_count| {
@@ -199,12 +204,21 @@ const Location = struct {
 const Scope = struct {
     pure: bool,
     is_main: bool,
+    /// `db/connect.zig`, the one file that may call pg.zig's rollback.
+    is_connect: bool = false,
 };
+
+/// The file whose `rollback` decides whether pg.zig's may run.
+const connect_path = "src/db/connect.zig";
 
 fn checkCode(w: *std.Io.Writer, at: Location, code: []const u8, scope: Scope) !u32 {
     var findings_count: u32 = 0;
     if (!scope.is_main and std.mem.indexOf(u8, code, "std.heap") != null) {
         try report(w, at, "std.heap appears only in a main.zig");
+        findings_count += 1;
+    }
+    if (!scope.is_connect and callsPgRollback(code)) {
+        try report(w, at, "end a transaction with connect.rollback or connect.transaction");
         findings_count += 1;
     }
     if (std.mem.indexOf(u8, code, "catch {}") != null) {
@@ -644,6 +658,75 @@ test "std.heap is allowed only in a main.zig, and comments and strings are ignor
         .text = "const q = '\"'; const t = \"std.heap\";\n",
         .expected = "",
     });
+}
+
+/// pg.zig's `Conn.rollback`, `Conn.tryRollback` and `Conn.execIgnoringState` run in any state,
+/// however they are named: called as a method, through `pg.Conn`, by an alias or with `@call`.
+/// So the names `rollback` and `tryRollback` are findings unless `connect.` comes directly
+/// before them, and `execIgnoringState` is a finding anywhere.
+fn callsPgRollback(code: []const u8) bool {
+    return namesIdentifier(code, "rollback", "connect.") or
+        namesIdentifier(code, "tryRollback", "connect.") or
+        namesIdentifier(code, "execIgnoringState", null);
+}
+
+/// Whether `code` holds the whole identifier `name` anywhere but directly after `allowed`,
+/// which itself starts an identifier or follows a `.`.
+fn namesIdentifier(code: []const u8, name: []const u8, allowed: ?[]const u8) bool {
+    var start: usize = 0;
+    // Each pass moves `start` forward by at least one byte.
+    for (0..code.len + 1) |_| {
+        const index = std.mem.indexOfPos(u8, code, start, name) orelse return false;
+        start = index + 1;
+        const end = index + name.len;
+        const starts = index == 0 or !isWordByte(code[index - 1]);
+        const ends = end == code.len or !isWordByte(code[end]);
+        if (!starts or !ends) continue;
+        if (allowed) |prefix| {
+            const before = code[0..index];
+            if (std.mem.endsWith(u8, before, prefix)) {
+                const prefix_start = index - prefix.len;
+                if (prefix_start == 0 or !isWordByte(code[prefix_start - 1])) continue;
+            }
+        }
+        return true;
+    }
+    unreachable;
+}
+
+fn isWordByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+test "pg.zig's rollback is named only in db/connect.zig" {
+    const text =
+        \\    conn.rollback() catch |err| log(err);
+        \\    try conn.tryRollback();
+        \\    try pg.Conn.rollback(conn);
+        \\    const undo = pg.Conn.rollback;
+        \\    try @call(.auto, pg.Conn.tryRollback, .{conn});
+        \\    try conn.execIgnoringState("rollback");
+        \\    try myconnect.rollback(conn);
+        \\
+    ;
+    const finding = ": end a transaction with connect.rollback or connect.transaction\n";
+    const path = "src/db/migrate.zig";
+    try expectFindings(.{
+        .path = path,
+        .text = text,
+        .expected = path ++ ":1" ++ finding ++ path ++ ":2" ++ finding ++ path ++ ":3" ++
+            finding ++ path ++ ":4" ++ finding ++ path ++ ":5" ++ finding ++ path ++ ":6" ++
+            finding ++ path ++ ":7" ++ finding,
+    });
+    try expectFindings(.{ .path = "src/db/connect.zig", .text = text, .expected = "" });
+    const accepted =
+        \\    connect.rollback(conn, cause); // not conn.rollback()
+        \\    db.connect.rollback(conn, err);
+        \\    const s = "conn.execIgnoringState(rollback)";
+        \\    const rollback_count = rollbacks + 1;
+        \\
+    ;
+    try expectFindings(.{ .path = "src/db/tests.zig", .text = accepted, .expected = "" });
 }
 
 test "an allocator named allocator, and catch {}, are findings" {

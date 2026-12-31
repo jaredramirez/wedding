@@ -113,7 +113,18 @@ Facts that shape the code, checked against the 0.17.1 source and the library REA
 - pg.zig reads strictly by type: `integer` as `i32`, `bigint` as `i64`, and `timestamp` as `i64` microseconds since the Unix epoch, which is also how it is bound.
 - `row.to(T, .{ .map = .name })` fills a struct by column name and needs the `column_names` query option.
 - When a query fails with `error.PG`, the details are on `conn.err`.
+- `pg.Conn.openAndAuth` closes the connection when authentication fails, and Postgres's message, such as a refused `pg_hba.conf` entry, goes with it. `db/connect.zig` calls `open` and `auth` itself to keep it.
+- `Pool.initUri` and `Conn.openAndAuthUri` verify against the system's certificate authorities and have no way to name `DATABASE_CA_FILE`, so `db/connect.zig` reads the URL itself. `Pool.init` copies every string it keeps from its options.
+- `Result.deinit` does not read the rows left in a result. A loader that stops part-way, on `error.OutOfMemory` or `error.TooManyRows`, must call `result.drain()` first, or the connection refuses every later query with `error.ConnectionBusy`. `db/connect.zig`'s `finish` does both.
+- pg.zig binds an enum by its tag name, so an id, an `enum(i64)`, is bound through `@backingInt`.
+- `exec` with no arguments sends a simple query, which may hold several statements; with arguments it sends one prepared statement.
+- In `build.zig`, the build root is `b.root`, a `Cache.Path`; `b.build_root` is gone. `b.dependOnDirectoryContents` reruns the configure step when a directory's entries change.
 - pg.zig's TLS modes are `off`, `require` and `verify_full`. There is no mode that checks the certificate but not the host name.
+- pg.zig sets no socket timeout: `AuthOpts.timeout` and `QueryOpts.timeout` do nothing at `e3e9bed61e`. On a TLS connection its reads and writes are OpenSSL's own system calls, and a socket timeout set with `setsockopt` fails them with `error.SSLReadFailed` or `error.SSLWriteFailed`. Without TLS they go through `std.Io`, which treats the `EAGAIN` a timeout returns as a programmer's bug: it panics in a Debug build and returns `error.Unexpected` in ReleaseSafe.
+- pg.zig's `Conn.rollback` runs in any state and returns at the first ReadyForQuery it reads. After a read that failed, that is the late answer of the statement that failed, and the connection is left out of step with the server, so no code calls it except `db/connect.zig`'s `rollback`, and `zig build lint` holds that.
+- pg.zig does not mark every failed read. `Conn.peekForError`, which reads the first message of a result, leaves the connection idle or in its transaction when its read fails, as one does when the first row is over Postgres's 8 kB send buffer and the rest of it is late. `Conn.begin` sets the state to `.transaction` before it sends `begin`, whatever the state was. The reader keeps its own copy of the stream, so a failed read never clears `Conn._stream.valid`. So `db/connect.zig` marks a connection failed itself after any error but a server error, and begins only on an idle one.
+- `errdefer |err|` no longer exists. An error path that needs the error catches it: `body() catch |err| { ...; return err; }`.
+- `std.Io.net`'s connect takes a `timeout` option, but on Linux and macOS any value other than `.none` panics with a TODO in 0.17.1.
 - http.zig's `req.arena` and `res.arena` are a thread-local buffer of `thread_pool.buffer_size` bytes that falls back to the heap when full.
 - A fixed-capacity list is `std.ArrayList(T).initBuffer(buffer)` filled with `appendBounded`. `std.BoundedArray` no longer exists.
 - `std.process.Init` carries `gpa`, `arena`, `io`, `environ_map` and `minimal.args`. `main` takes its allocator from `init.gpa`, so no binary needs `std.heap` to start.
@@ -142,7 +153,7 @@ Everything that decides something is pure, and everything that touches the world
 Every handler and every operator command that changes data has the same five steps:
 
 1. **Parse.** `core/forms.zig` turns form fields, or `core/csv.zig` turns a file, into typed input or a list of errors.
-2. **Load.** `db/` reads the state the decision needs into plain structs, in a transaction. It locks the party's row when the decision depends on state it changes, such as the plus-one count.
+2. **Load.** `db/` reads the state the decision needs into plain structs, in a transaction. Each loader whose decision depends on state that decision changes takes an `Intent`, which the call site names. With `.change` it locks the rows that hold that state until the transaction ends, such as the party's row for the plus-one count, and asserts that the connection is in a transaction. With `.read` it locks nothing, and the caller begins the transaction read only, so an apply on it fails the first time the route runs.
 3. **Decide.** A core function takes the state, the input and the current time, and returns actions and an outcome.
 4. **Apply.** `db/apply.zig` performs the actions in the same transaction.
 5. **Render.** `views/` turns the outcome into HTML, or the tool prints it.
@@ -171,6 +182,8 @@ pub fn Decision(comptime Outcome: type) type {
 ```
 
 A handler holds no rules of its own. If it has an `if` about guests, rounds or limits, that `if` belongs in core.
+
+Every path takes its locks in one order, so no two transactions wait on each other: the import's advisory lock, then parties in id order, then guests in id order, then a guest's codes and sessions. A path may skip a step: a code request locks one guest and no party. The import alone writes guests in its file's order, which is safe because it holds every party's row first, and every path that locks more than one guest locks their party before them. A transaction that writes a session row without holding its guest's row, as a logout and `mark_session_seen` do, takes no other row lock, which is why `mark_session_seen` is applied in a short transaction of its own and never in one that loads a party. A transaction that holds the guest's row may write sessions and then codes: `unlink-email` revokes sessions and then ends codes, and a code entry revokes sessions and then inserts one. Rounds come last: the seed in `wedding dev-db` locks its first round after it has written every party and guest, which is safe because the round command, the only other path that locks a round, locks only its round. A foreign key check on a round takes a key-share lock, which a round's `for no key update` does not block. `db/load.zig` lists each loader's locks, and `db/apply.zig` shows, for each statement that must change one row, which lock keeps it there.
 
 ### Actions as data
 
@@ -238,10 +251,13 @@ src/
     templates/             .html and .txt files, embedded at build time
     fuzz_corpus/           inputs a fuzz run saved, replayed by zig build test; core/ has its own
   db/                      all SQL
+    connect.zig            DATABASE_URL into pg.zig options, connections and the pool
+    check.zig              what apply.zig asserts before a write and load.zig after a read
     migrate.zig            applies db/migrations
     load.zig               reads state into core structs
     apply.zig              performs core actions in a transaction
     reports.zig            read-only queries for the operator commands
+    tests.zig              the database tests, each in a database of its own
   server/                  wedding-server
     main.zig, app.zig      start-up, RequestContext, dispatch, error pages
     htmx.zig               request and response header helpers
@@ -381,10 +397,12 @@ Other notes:
 
 Migrations are an explicit step, never a side effect of starting the server.
 
-- `wedding-release migrate` creates `schema_migrations (version text primary key, applied_at timestamp)` if missing, takes a Postgres advisory lock, and applies each unrecorded file in `db/migrations/` in file-name order, each in its own transaction. The files are embedded in the binary at build time. It prints what it applied and exits non-zero on the first failure.
+- `wedding-release migrate` takes a Postgres advisory lock, creates `schema_migrations (version text primary key, applied_at timestamp)` if missing, and applies each unrecorded file in `db/migrations/` in file-name order, each in its own transaction. The files are embedded in the binary at build time. It prints what it applied and exits non-zero on the first failure.
 - `wedding-release migrate --status` lists what is pending and changes nothing.
 - `wedding-server` only checks. If the database is missing a migration the binary was built with, it exits with a message that says to migrate. If the database is ahead of the binary, it starts.
 - Locally, `wedding dev-db` applies pending migrations with the same code.
+
+A statement on which Postgres sends nothing for 120 seconds, the command socket timeout in `core/limits.zig`, fails the migration, and its transaction is not committed, unless the statement that goes silent is the commit itself: then the server may commit the migration and its row in `schema_migrations` although `migrate` reported a failure, and the next run finds nothing to apply. So after a timeout the operator runs `wedding-release migrate --status` before anything else. A migration that needs longer, such as an index build on a large table, is split into steps that each answer sooner, or is run by hand in `psql` from the server and then recorded in `schema_migrations` with the same version, so `migrate` skips it.
 
 The database is ahead of the binary between the migrate and deploy jobs, and after a rollback. So every migration must leave the schema usable by the release before it: add columns and tables in one release, and remove what they replace in a later one.
 
@@ -434,7 +452,7 @@ Every limit guards an email send, so they are all counts over `email_outbox`. In
 | Confirmation emails per day | `EMAIL_DAILY_CAP` minus a reserve of 20 for login codes | By the outbox worker |
 | All emails per day | `EMAIL_DAILY_CAP` | By the outbox worker |
 
-A request over its limit gets status 429 and a message to try again later, and changes nothing. The worker counts rows sent since 00:00 UTC, when Resend's quota resets. A confirmation delayed by a cap goes out the next day; the guest is signed in regardless.
+A request over its limit gets status 429 and a message to try again later, and changes nothing. The per-email limits are exact: a code request locks the guest's row, so two requests for one address run one after the other and the second counts the first's row. Nothing makes requests from one IP wait for each other, so requests that arrive together can pass the IP limit by up to `handler_threads_count` less one, 17 in an hour instead of 10. We accept that: the worker's daily caps bound what it costs. The worker counts rows sent since 00:00 UTC, when Resend's quota resets. A confirmation delayed by a cap goes out the next day; the guest is signed in regardless.
 
 The client IP comes from the `X-Forwarded-For` header set by Caddy, which can be trusted because the app listens only on localhost.
 
@@ -507,7 +525,7 @@ Every state-changing route is a POST, so each form also works as a plain HTML fo
 | `POST /party/plus-ones/:id` | Signed in | Changes a plus-one's name or dietary need. |
 | `POST /party/plus-ones/:id/remove` | Signed in | Removes a plus-one. |
 | `POST /party/members/:id/email` | Signed in | Sets or corrects a listed member's email while it is unverified. |
-| `GET /healthz` | Anyone | 200 when the database answers, 503 otherwise. Until package 2 adds the database, 200 whenever the server answers. |
+| `GET /healthz` | Anyone | 200 when the database answers, 503 otherwise. |
 | `GET /static/*` | Anyone | Files under `static/`. |
 
 Every `/party` route checks that the guest in the path belongs to the session's party. A guest id from another party gets a 404.
@@ -653,7 +671,7 @@ The whole site runs on a laptop with no network and no AWS account.
 
 1. `nix develop path:./nix`, or direnv, enters the dev shell: Zig, Postgres, OpenSSL, and the environment variables below. The flake lives in `nix/` and is addressed by path because this repository uses git's SHA-256 object format, which Nix 2.34 cannot open, so a plain `nix develop` fails. A path flake is copied whole into the world-readable Nix store, and keeping it in its own directory keeps `data/` and `.dev/` out of that copy.
 2. `zig build` produces the three binaries in `zig-out/bin/`.
-3. `wedding dev-db` starts a Postgres cluster in `.dev/postgres/`, which git ignores, with TLS on and its own certificate authority. It applies pending migrations. On first run it imports `sample/guests.csv`, a committed list of made-up guests, and opens its first round. `wedding dev-db stop` stops it and `wedding dev-db reset` starts again from nothing.
+3. `wedding dev-db` starts a Postgres cluster in `.dev/postgres/`, which git ignores, with TLS on and its own certificate authority. It applies pending migrations. On first run it imports `sample/guests.csv`, a committed list of made-up guests, and opens its first round. `wedding dev-db stop` stops it and `wedding dev-db reset` starts again from nothing. It decides whether the cluster runs by connecting to it and asking for its data directory, never by `postmaster.pid`, and deletes and makes again a cluster whose creation was interrupted.
 4. `zig build run` starts `wedding-server` on `http://localhost:8080`.
 5. `wedding link dev "Rivera household" "Ana Rivera"` prints an invite link to open. Emails and login codes appear in the server's output, because `MAILER=log`.
 
@@ -856,7 +874,7 @@ Behaviour these tests must pin down, beyond what the pure tests cover:
 | --- | --- |
 | Invite links | `GET /i/:token` changes nothing, however many times it is fetched. A link in an unopened round gets the same response as a link that does not exist, byte for byte. `POST /i/:token` refuses an email that belongs to another guest, and does not replace an email the guest already has. |
 | Codes and sessions | A code fails after expiry, after 5 wrong attempts, and after use. The first accepted code revokes that guest's unverified sessions and nobody else's. A POST without a matching `Origin` is rejected. |
-| Rate limits | Each limit blocks at its threshold and not one request before. |
+| Rate limits | Each limit blocks at its threshold and not one request before, for requests made one after another. |
 | RSVP | Two requests adding a plus-one at the same moment cannot exceed the limit. A `/party` route refuses a guest from another party. After a round closes, every party-editing route returns 403. |
 | Operator commands | A read command, `query` included, cannot change data. A command that changes data does nothing without `--apply`. `send-invites` sends nothing without `--send`, texts each guest once across two runs, honours `--invited-by`, and refuses an unopened round. |
 | Migrations | `migrate` applies each pending file once, and running it twice changes nothing. The server refuses to start when the database is missing a migration, and starts when the database is ahead. |
@@ -869,7 +887,7 @@ Behaviour these tests must pin down, beyond what the pure tests cover:
 | Every pull request and push to main | `zig build lint`, `zig build test`, `wedding fuzz --runs 50K`, `zig build test-db`, `wedding smoke` |
 | Every night | `wedding fuzz --runs 5M`, uploading any saved input |
 
-The run counts are starting points. Tune the first so the pull-request job stays under about two minutes.
+The run counts are starting points. Tune the first so the pull-request job stays under about five minutes. `zig build test-db` takes about 100 seconds of that: about a minute for the agreement test and about 25 for the socket-timeout tests, which each wait out a real timeout. The agreement test's comparisons after every step are what catch a broken window boundary, so its time is not cut by comparing less.
 
 For any change to how a page looks, capture and inspect screenshots at phone and desktop widths, including the error and closed states.
 
@@ -907,6 +925,8 @@ pg.zig marks its TLS support experimental, so there are two checkpoints. Package
 1. Set `rds.force_ssl=0` in the database's parameter group and `sslmode=disable` in `DATABASE_URL`. Traffic then travels unencrypted between the server and the private subnets, inside our own VPC.
 2. Remove the OpenSSL options from `build.zig` and the TLS set-up from `dev_db.zig`.
 3. Record the change in this section.
+
+Each server session ends a statement after 3 seconds, a lock wait after 1 and a transaction left idle after 10, and `db/connect.zig` gives the socket of every TLS connection the server takes from its pool a 5-second read and write timeout. So a database that stops answering on an open connection fails the request after one 5-second wait, a 503 for `/healthz` and a 500 for a request in a transaction. That holds when it stops between messages and when it stops partway through one, as Postgres does when a row over its 8 kB send buffer is followed by one that is slow to come: `zig build test-db` measures 5.08 seconds for both, in a transaction and out of one. The error path calls `db/connect.zig`'s `rollback`, which after any error but a server error sends nothing, since a rollback would read the late answer as its own, and marks the connection failed, and the pool closes it when it is released. `connect.transaction` begins only on an idle connection, so nothing runs on a connection marked failed. `wedding-release` and `wedding` set no session timeouts and a 120-second socket timeout, so a migration statement, or a wait for another migrator's lock, that is silent for 120 seconds fails with `SSLReadFailed`; a connection with `sslmode=disable` gets no socket timeout, for the reason under [Stack](#stack). Until pg.zig can bound a connection it is opening, a connection the pool opens while the database does not answer waits as long as the kernel lets it: about 127 seconds for the TCP connect to a host that is gone (Linux's 6 SYN retries), indefinitely for a server that accepts the connection and never answers, and about 15 minutes if the host goes away after accepting it. Each such wait holds a handler thread, so with eight of them held the site answers nothing, `/healthz` included, until the database answers or the opens fail; once it answers, every waiting request completes.
 
 ### HTTPS
 
