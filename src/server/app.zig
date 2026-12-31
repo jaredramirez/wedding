@@ -15,6 +15,7 @@ const db = @import("db");
 const Config = @import("config").Config;
 const ScratchPool = @import("main.zig").ScratchPool;
 const htmx = @import("htmx.zig");
+const static = @import("static.zig");
 
 const limits = core.limits;
 const login = core.login;
@@ -123,8 +124,8 @@ pub const App = struct {
                 error.OutOfMemory => try w.writeAll(": the request scratch is full"),
                 // Read on the thread that caught the error, right after: see `last_invalid`.
                 error.StoredRowInvalid => try w.print(
-                    ": a stored row breaks core's rules: {f}",
-                    .{db.check.lastInvalid()},
+                    ": {s}: {f}",
+                    .{ db.check.lastInvalid().lead(), db.check.lastInvalid() },
                 ),
                 else => {},
             }
@@ -313,6 +314,7 @@ fn answerItself(req: *const httpz.Request, res: *httpz.Response, answer: ItselfA
 /// whole page, which has its own empty alert, and an answer with no body, such as
 /// `HX-Redirect` or `HX-Refresh`, loads a page.
 fn clearRequestError(req: *const httpz.Request, res: *httpz.Response) ?anyerror {
+    if (sent(res)) return null;
     if (isSafe(req.method) or htmx.reply(req) == .page) return null;
     if (res.content_type != .HTML or res.writer().end == 0) return null;
     views.layout.renderRequestErrorCleared(res.writer()) catch |err| return err;
@@ -320,10 +322,22 @@ fn clearRequestError(req: *const httpz.Request, res: *httpz.Response) ?anyerror 
 }
 
 /// A page or fragment holds the guest's party once signed in, so the browser keeps none of
-/// them: back after signing out must not show one. Static files and the calendar file are not
-/// HTML and keep their own caching.
+/// them: back after signing out must not show one. Static files and the calendar file keep
+/// their own caching: the calendar is not HTML, and a static file, an HTML one too, sets its
+/// own header, even where nothing is sent yet, such as for a HEAD or an empty file.
 fn noStore(res: *httpz.Response) void {
+    if (sent(res) or res.headers.has(static.cache_control_header)) return;
     if (res.content_type == .HTML) res.header("Cache-Control", "no-store");
+}
+
+/// Whether the response has started going out, so no header or body can be added: a handler
+/// that streams, such as `static.zig`, sent its headers with its first chunk, or ended the
+/// response itself when the client went away. http.zig's `header` asserts it is not
+/// `written`, and a header added after the first chunk would never be sent. Only `noStore`'s
+/// use has a test, a static file cut off mid-body; no handler streams and then fails, so the
+/// guards in `clearRequestError` and `fail` are hardening no test reaches.
+fn sent(res: *const httpz.Response) bool {
+    return res.written or res.chunked;
 }
 
 fn isSafe(method: httpz.Method) bool {
@@ -357,6 +371,14 @@ fn loadSession(context: *RequestContext) !void {
 
 /// The response to a request that failed, which says nothing about why.
 fn fail(context: *RequestContext, _: anyerror) void {
+    // A response already going out cannot become a 500; the request line records the error.
+    // As `static.zig`'s `abort` does, `written` keeps http.zig from sending the final chunk,
+    // which would pass the cut-off body as whole, and the connection is closed.
+    if (sent(context.res)) {
+        context.res.written = true;
+        context.res.conn.handover = .close;
+        return;
+    }
     // Anything the handler set is dropped, a cookie included, since its change rolled back.
     context.res.headers.reset();
     context.res.clearWriter();

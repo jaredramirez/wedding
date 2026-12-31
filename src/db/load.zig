@@ -116,7 +116,8 @@ const LockedJoin = struct {
 const claim_guest_sql: LockedJoin = .{
     .lock = "select 1 from guests where invite_token = $1 for no key update",
     .read =
-    \\select g.id, g.name, g.email is not null, r.opens_at, r.rsvp_closes_at, r.id
+    \\select g.id, g.name, g.email is not null, r.opens_at, r.rsvp_closes_at, r.id,
+    \\  g.email_verified_at is not null
     \\from guests g
     \\join parties p on p.id = g.party_id
     \\join invite_rounds r on r.id = p.round_id
@@ -137,12 +138,16 @@ pub fn claimGuest(
     var found = (try conn.row(claim_guest_sql.read, args)) orelse return null;
     errdefer finish(found.result);
     const guest_id = try id(state.GuestId, found.row, 0, "guests");
+    const at: At = .{ .table = "guests", .id = key(guest_id) };
     const guest: claim.Guest = .{
         .id = guest_id,
-        .name = try name(scratch, found.row, 1, .{ .table = "guests", .id = key(guest_id) }),
+        .name = try name(scratch, found.row, 1, at),
         .has_email = try found.get(bool, 2),
         .round = try round(found.row, 3, 5),
     };
+    // A claim sets the email only where none is confirmed, so this state, which only a hand
+    // edit makes, would leave its `set_email` with no row to change.
+    if (!guest.has_email and try found.get(bool, 6)) return brokenRule(at, verified_without_email);
     try found.deinit();
     return guest;
 }

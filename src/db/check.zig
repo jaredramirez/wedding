@@ -31,7 +31,19 @@ pub const Invalid = struct {
         /// The values are each fine, and together break a rule, such as two party-mates whose
         /// names match. Which row to change is the owner's to decide.
         rule,
+        /// A change's statement found no row to change: something outside the code, such as
+        /// a hand edit, changed or deleted the row between its load and the statement.
+        /// `column` names the action.
+        missing,
     };
+
+    /// What the line says before the row: what went wrong, by kind.
+    pub fn lead(found: Invalid) []const u8 {
+        return switch (found.kind) {
+            .value, .rule => "a stored row breaks core's rules",
+            .missing => "a change found its row changed since it was loaded",
+        };
+    }
 
     pub fn format(found: Invalid, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{s} row {d}, {s}", .{ found.table, found.id, found.column });

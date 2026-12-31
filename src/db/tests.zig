@@ -1122,6 +1122,70 @@ test "a plus-one's row records the instant it was added" {
     try std.testing.expectEqual(added.microseconds(), try row.get(i64, 0));
 }
 
+const message_then_rename = [_]Action{
+    .{ .set_party_message = .{ .party = party_id_1, .message = "Changed" } },
+    .{ .set_guest_name = .{ .guest = luis_id, .name = "Luis R" } },
+};
+
+fn applyMessageThenRename(conn: *pg.Conn) !void {
+    try apply.applyAll(conn, &message_then_rename, &.{});
+}
+
+test "a change whose row was deleted after its load rolls back, naming the action and the row" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var conn = try test_db.open();
+    defer conn.deinit();
+    _ = try conn.exec(open_round_sql, .{test_now.microseconds()});
+    _ = try conn.exec(one_place_left_sql, .{});
+    // A database client deletes the guest the import read without a lock, before it applies.
+    _ = try conn.exec("delete from guests where id = 2", .{});
+    const found = connect.transaction(&conn, applyMessageThenRename, .{&conn});
+    try std.testing.expectError(error.StoredRowInvalid, found);
+    try expectInvalid(.{
+        .table = "guests",
+        .id = 2,
+        .column = "set_guest_name",
+        .kind = .missing,
+    });
+    // The message the first action set rolled back with it, on a connection still usable.
+    try std.testing.expect(connect.usable(&conn));
+    var row = (try conn.row("select message from parties where id = 1", .{})).?;
+    defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
+    try std.testing.expectEqualStrings("", try row.get([]const u8, 0));
+}
+
+const queued_email = [_]Action{.{ .queue_email = .{
+    .kind = .claim_confirmation,
+    .to = core.email_address.normalize("ana@example.com").address,
+    .requested_ip = "203.0.113.1",
+    .code = null,
+    .at = test_now,
+} }};
+
+fn applyQueuedEmail(conn: *pg.Conn) !void {
+    const text: apply.EmailText = .{ .subject = "s", .text = "t", .html = "h" };
+    try apply.applyAll(conn, &queued_email, &.{text});
+}
+
+test "an insert a trigger drops is an error that rolls back, not a crash" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var conn = try test_db.open();
+    defer conn.deinit();
+    // Something outside the code: a trigger, in this test's own database, that drops the row.
+    _ = try conn.exec(
+        \\create function drop_row() returns trigger language plpgsql as $$
+        \\begin return null; end $$;
+        \\create trigger drop_outbox before insert on email_outbox
+        \\  for each row execute function drop_row();
+    , .{});
+    const found = connect.transaction(&conn, applyQueuedEmail, .{&conn});
+    try std.testing.expectError(error.NoRowChanged, found);
+    try std.testing.expect(connect.usable(&conn));
+    try expectAnswers(&conn);
+}
+
 test "importCurrent loads the most rounds, parties and guests, and one more of any is too many" {
     const test_db = try TestDb.create(.{ .migrated = true });
     defer test_db.destroy();
@@ -2600,6 +2664,9 @@ const bad_label = "update parties set label = 'Rivera ' where id = 1";
 const bad_okafor = "update parties set label = 'Okafor ' where id = 2";
 const bad_message = "update parties set message = 'Hi' || chr(7) where id = 2";
 const luis_verified = "update guests set email_verified_at = '2027-01-01' where id = 2";
+// `update guests set email = null` by hand, in place of `wedding unlink-email`.
+const ana_cleared_by_hand =
+    "update guests set email = null, email_verified_at = '2027-01-01' where id = 1";
 const listed_17 = "insert into guests (party_id, name, invited_by) " ++
     "select 1, 'Guest ' || n, 'bride' from generate_series(1, 15) n";
 const guests_25 = "insert into guests (party_id, name, invited_by) " ++
@@ -2616,6 +2683,12 @@ const before_event_range = "'2000-01-01 03:59:59.999999'";
 const load_cases = [_]StoredCase{
     stored("load claimGuest name", bad_name, .claim_guest, guestRow(1, "name")),
     stored("load claimGuest round", bad_opens, .claim_guest, round1("opens_at")),
+    .{
+        .site = "load claimGuest verified without email",
+        .sql = ana_cleared_by_hand,
+        .loader = .claim_guest,
+        .invalid = rule("guests", 1, "email_verified_at without email"),
+    },
     .{
         .site = "load requestState round",
         .sql = "update invite_rounds set rsvp_closes_at = 'infinity'",

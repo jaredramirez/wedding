@@ -1832,3 +1832,28 @@ test "a stored id below 1 names the id, and tells no one to change the column" {
     try expectContains(line.written(), "guests row 0, id; this is not one value to correct; " ++
         "the owner decides how to repair it\n");
 }
+
+test "a change whose row changed while it ran stops with a line that says to run it again" {
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    try main.writeStopped(&line.writer, .{
+        .command = "import",
+        .err = error.StoredRowInvalid,
+        // Only `--apply` applies a change, so only it meets a row that changed.
+        .applying = true,
+        .invalid = .{ .table = "guests", .id = 7, .column = "set_guest_name", .kind = .missing },
+    });
+    try std.testing.expectEqualStrings("wedding import: stopped: a change found its row " ++
+        "changed since it was loaded: guests row 7, set_guest_name; the row changed while " ++
+        "the command ran; run it again, dry run first; nothing was changed\n", line.written());
+    // A statement that changed no row and names none, such as an insert a trigger dropped,
+    // rolled back too.
+    line.clearRetainingCapacity();
+    try main.writeStopped(&line.writer, .{
+        .command = "import",
+        .err = error.NoRowChanged,
+        .applying = true,
+    });
+    try std.testing.expectEqualStrings("wedding import: stopped: NoRowChanged; " ++
+        "nothing was changed\n", line.written());
+}

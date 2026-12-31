@@ -12,11 +12,17 @@ const App = @import("app.zig").App;
 const log = std.log.scoped(.static);
 
 pub const url_prefix = "/static/";
+/// The header's name as this file sets it, which `App`'s `noStore` looks for: http.zig matches
+/// header names case by case.
+pub const cache_control_header = "cache-control";
 const cache_control_release = "public, max-age=31536000, immutable";
 const cache_control_dev = "no-cache";
 
-/// The most segments a path accepted by `relativePath` can have: one byte and a slash each.
-const path_segments_max = limits.static_path_bytes_max / 2 + 1;
+/// The turns of a loop over the segments of a path `relativePath` accepts, for any
+/// `static_path_bytes_max`. A path of n bytes holds at most (n + 1) / 2 segments that are not
+/// empty, one byte and a slash each but the last; the loop's one more turn finds either the
+/// end or an empty segment, which `relativePath` refuses.
+const path_segments_max = (limits.static_path_bytes_max + 1) / 2 + 1;
 
 /// `GET /static/*`. A visitor controls the path, so nothing here asserts on it, and every
 /// path that does not name a regular file inside `static/` gets the same 404. No error is
@@ -132,7 +138,7 @@ fn stream(io: std.Io, file: std.Io.File, res: *httpz.Response, cache_control: []
             return if (offset == 0) internalError(res) else abort(res);
         };
         // The headers go out with the first chunk, or after the handler for an empty file.
-        if (offset == 0) res.header("cache-control", cache_control);
+        if (offset == 0) res.header(cache_control_header, cache_control);
         if (read_len == 0) return;
         res.chunk(chunk[0..read_len]) catch |err| {
             log.warn("send failed after {d} bytes: {t}", .{ offset, err });
@@ -157,7 +163,7 @@ fn headOnly(res: *httpz.Response, size: u64, cache_control: []const u8) void {
     const length = std.fmt.bufPrint(&content_length_text, "{d}", .{size}) catch unreachable;
     // http.zig writes no Content-Length of its own when the headers hold one.
     res.header("Content-Length", length);
-    res.header("cache-control", cache_control);
+    res.header(cache_control_header, cache_control);
 }
 
 fn abort(res: *httpz.Response) void {
@@ -201,6 +207,21 @@ test "relativePath takes static_path_bytes_max bytes and refuses one more" {
     const longest = url[0 .. url_prefix.len + limits.static_path_bytes_max];
     try std.testing.expectEqual(limits.static_path_bytes_max, relativePath(longest).?.len);
     try std.testing.expectEqual(null, relativePath(&url));
+}
+
+test "the path of the most segments that fits is accepted and opened, segment by segment" {
+    // `x/x/.../x`, one byte and a slash each but the last, at the longest odd length that fits.
+    const len = limits.static_path_bytes_max - 1 + limits.static_path_bytes_max % 2;
+    var url: [url_prefix.len + len]u8 = undefined;
+    @memcpy(url[0..url_prefix.len], url_prefix);
+    for (url[url_prefix.len..], 0..) |*c, index| c.* = if (index % 2 == 0) 'x' else '/';
+    const path = relativePath(&url).?;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing_io, std.Io.Dir.path.dirname(path).?);
+    try tmp.dir.writeFile(testing_io, .{ .sub_path = path, .data = "deep" });
+    const file = (try openInside(testing_io, tmp.dir, path)).?;
+    file.close(testing_io);
 }
 
 const testing_io = std.testing.io;

@@ -341,7 +341,9 @@ pub fn rollback(conn: *pg.Conn, cause: ?anyerror) void {
         // A loader returns it after `finish` read its query to the end, which leaves the
         // connection in step unless the read failed. `finish` only logs that, so the state
         // tells: in step, it is rolled back and stays usable; otherwise it is out of step.
-        error.StoredRowInvalid => usable(conn),
+        // `apply` returns either after a statement that completed and changed no row, which
+        // leaves the connection in step too.
+        error.StoredRowInvalid, error.NoRowChanged => usable(conn),
         else => false,
     } else true;
     if (!in_step) {

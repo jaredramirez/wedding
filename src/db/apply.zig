@@ -2,11 +2,13 @@
 //! is the second, and the agreement test runs both on the same actions. The caller holds the
 //! transaction the decision's state was loaded in, and commits it.
 //!
-//! Each statement changes what its action says and nothing else. A statement that must change
-//! exactly one row asserts it did, where the decision's loader locked that row or nothing can
-//! remove it; `one`'s doc comment lists, for each such action, the lock that keeps its
-//! row. Where two requests may race on a row no loader locks, such as two logouts of one
-//! session, the statement is written so the second changes nothing, and no count is asserted.
+//! Each statement changes what its action says and nothing else. A statement that should change
+//! exactly one row, where the decision's loader locked that row or nothing in the code can
+//! remove it, checks that it did: no row changed is `error.StoredRowInvalid` naming the action
+//! and the row, since only something outside the code, such as a hand edit, can cause it.
+//! `one`'s doc comment lists, for each such action, the lock that keeps its row. Where two
+//! requests may race on a row no loader locks, such as two logouts of one session, the
+//! statement is written so the second changes nothing, and no count is checked.
 //! Every value is asserted before it is written, as `load.zig` asserts it after reading it.
 
 const std = @import("std");
@@ -16,6 +18,7 @@ const core = @import("core");
 const check = @import("check.zig");
 
 const Action = core.actions.Action;
+const state = core.state;
 const Timestamp = core.time.Timestamp;
 
 /// One queued email's subject and bodies, which the shell renders from the action's kind and,
@@ -60,6 +63,61 @@ const EmailQueue = struct {
 };
 
 fn apply(conn: *pg.Conn, action: *const Action, queue: *EmailQueue) !u32 {
+    return applyStatement(conn, action, queue) catch |err| {
+        if (err != error.NoRowChanged) return err;
+        // An action that names no row inserts from `values`, which writes one row or fails,
+        // unless something outside the code, such as a `before insert` trigger that returns
+        // null, drops the row. Then there is no row to name, and the error alone rolls it back.
+        const at = rowOf(action) orelse return err;
+        return check.invalid(.{
+            .table = at.table,
+            .id = at.id,
+            .column = @tagName(action.*),
+            .kind = .missing,
+        });
+    };
+}
+
+/// The table and id of the row an action changes, or null for an action that inserts a row
+/// it names by no id.
+fn rowOf(action: *const Action) ?struct { table: []const u8, id: i64 } {
+    return switch (action.*) {
+        inline .set_email,
+        .clear_email,
+        .verify_email,
+        .create_session,
+        .revoke_unverified_sessions,
+        .revoke_sessions,
+        .create_login_code,
+        .end_login_codes,
+        .set_answer,
+        .update_plus_one,
+        .remove_plus_one,
+        .set_guest_name,
+        .set_guest_phone,
+        .set_guest_inviter,
+        .set_invite_token,
+        .mark_invite_sent,
+        .clear_invite_sent,
+        => |payload| .{ .table = "guests", .id = key(payload.guest) },
+        inline .revoke_session,
+        .mark_session_seen,
+        => |payload| .{ .table = "sessions", .id = key(payload.session) },
+        inline .record_code_attempt,
+        .consume_login_code,
+        => |payload| .{ .table = "login_codes", .id = key(payload.code) },
+        inline .set_party_message,
+        .mark_party_answered,
+        .add_plus_one,
+        .set_party_round,
+        .set_party_max_plus_ones,
+        => |payload| .{ .table = "parties", .id = key(payload.party) },
+        .set_round_dates => |payload| .{ .table = "invite_rounds", .id = key(payload.round) },
+        .queue_email, .create_round, .create_party, .create_guest => null,
+    };
+}
+
+fn applyStatement(conn: *pg.Conn, action: *const Action, queue: *EmailQueue) !u32 {
     return switch (action.*) {
         .set_email => |payload| try setEmail(conn, payload),
         .clear_email => |payload| try one(conn, clear_email_sql, .{key(payload.guest)}),
@@ -388,10 +446,15 @@ const clear_sent_sql =
 
 // Statements and the values they bind.
 
-/// Runs a statement that must change exactly one row, which the loader of every decision that
-/// emits its action locked, or which nothing can remove. Listed guests, parties, rounds and
-/// codes are never deleted, `is_plus_one` never changes, and inserts write one row. For each
-/// action applied here, its decisions and the lock their loader holds:
+/// Runs a statement that should change exactly one row: the loader of every decision that
+/// emits its action locked that row, or the statement inserts one. The code alone never
+/// leaves it with no row to change. Listed guests, parties, rounds and codes are never
+/// deleted, `is_plus_one` never changes, and inserts write one row. Something outside the
+/// code can, though: a hand edit of a row no lock holds, such as a guest the import read
+/// without locking and a client deleted before the import applied. So a statement that
+/// changes no row returns `error.NoRowChanged`, which `apply` turns into
+/// `error.StoredRowInvalid` naming the action and its row, and the transaction rolls back.
+/// For each action applied here, its decisions and the lock their loader holds:
 ///
 /// - `set_email`: claim (`claimGuest`, the guest); member email (`party`, the party and its
 ///   guests). Only `verify_email` sets `email_verified_at`, and only `clear_email` clears
@@ -415,16 +478,21 @@ const clear_sent_sql =
 /// - `mark_invite_sent`, `clear_invite_sent`: send-invites and reset-invite (`inviteGuest` or
 ///   `operatorGuest`, the guest).
 fn one(conn: *pg.Conn, sql: []const u8, args: anytype) !u32 {
-    const changed = try conn.exec(sql, args);
-    assert(changed.? == 1);
+    // Postgres sends a row count with every insert, update and delete it completes.
+    const changed = (try conn.exec(sql, args)).?;
+    // An insert from `values` writes one row; every other statement here names its row by
+    // primary key, so it changes one row or none.
+    assert(changed <= 1);
+    if (changed == 0) return error.NoRowChanged;
     return 1;
 }
 
 /// Runs a statement that may change any number of rows, none included.
 fn any(conn: *pg.Conn, sql: []const u8, args: anytype) !u32 {
-    const changed = try conn.exec(sql, args);
-    assert(changed.? >= 0);
-    return @intCast(changed.?);
+    // Postgres sends a row count with every update it completes, never below zero.
+    const changed = (try conn.exec(sql, args)).?;
+    assert(changed >= 0);
+    return @intCast(changed);
 }
 
 /// An id as its `bigint` column binds it.

@@ -121,8 +121,9 @@ fn stopped(output: Output, stop: Stop) bool {
 
 pub fn writeStopped(w: *std.Io.Writer, stop: Stop) !void {
     if (stop.invalid) |found| {
-        try w.print("wedding {s}: stopped: a stored row breaks core's rules: {f}; ", .{
+        try w.print("wedding {s}: stopped: {s}: {f}; ", .{
             stop.command,
+            found.lead(),
             found,
         });
         try w.writeAll(repair(found));
@@ -134,10 +135,11 @@ pub fn writeStopped(w: *std.Io.Writer, stop: Stop) !void {
     } else {
         try w.print("wedding {s}: stopped: {t}", .{ stop.command, stop.err });
     }
-    // Every `--apply` runs in one transaction. A refused statement, or a stored row core
-    // refuses, rolls it back before the commit; a connection that fails during the commit may
-    // or may not have committed it.
-    const rolled_back = stop.err == error.PG or stop.invalid != null;
+    // Every `--apply` runs in one transaction. A refused statement, a stored row core refuses,
+    // or a statement that changed no row rolls it back before the commit; a connection that
+    // fails during the commit may or may not have committed it.
+    const rolled_back = stop.err == error.PG or stop.err == error.NoRowChanged or
+        stop.invalid != null;
     if (stop.applying) try w.writeAll(if (rolled_back)
         "; nothing was changed"
     else
@@ -151,6 +153,8 @@ pub fn writeStopped(w: *std.Io.Writer, stop: Stop) !void {
 fn repair(found: db.check.Invalid) []const u8 {
     switch (found.kind) {
         .rule => return "this is not one value to correct; the owner decides how to repair it",
+        // Its statement changed nothing, and the transaction rolled back.
+        .missing => return "the row changed while the command ran; run it again, dry run first",
         .value => {},
     }
     const is_guests = std.mem.eql(u8, found.table, "guests");

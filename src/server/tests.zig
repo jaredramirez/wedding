@@ -2620,3 +2620,72 @@ test "a stored row core refuses fails only the requests that load it, with a 500
     try std.testing.expectEqual(200, edges.status());
     try std.testing.expect(std.mem.indexOf(u8, edges.body(), "December 31, 2099") != null);
 }
+
+test "a claim on a guest whose email was cleared by hand, its confirmation kept, gets a 500" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    // `update guests set email = null` with a database client, in place of
+    // `wedding unlink-email`, which clears both.
+    _ = try harness.conn.exec("update guests set email = null, " ++
+        "email_verified_at = now() at time zone 'utc' where id = 1", .{});
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    harness.log.clearRetainingCapacity();
+    for (0..2) |_| try expectStatus(harness, 500, .{
+        .route = &routes.claim,
+        .method = .POST,
+        .token = ana_token,
+        .form = claimForm("ana@example.com"),
+    });
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    const line = "error=StoredRowInvalid: a stored row breaks core's rules: " ++
+        "guests row 1, email_verified_at without email\n";
+    try std.testing.expectEqual(2, std.mem.count(u8, harness.log.written(), line));
+    try std.testing.expect(std.mem.indexOf(u8, harness.log.written(), "ana@") == null);
+    // The server goes on answering, Ana's party-mate included.
+    try expectStatus(harness, 200, .{ .route = &routes.healthz });
+    var cookie_buffer: CookieBuffer = undefined;
+    _ = try claimAs(harness, luis_token, claimForm("luis@example.com"), &cookie_buffer);
+}
+
+test "a static file cut off mid-body ends that response and leaves the server answering" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    // An HTML file of a folder the test controls, larger than the test connection's send
+    // buffer, so with nobody reading the other end a chunk fails partway, as a reset does.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var page: [limits.static_chunk_bytes_max]u8 = undefined;
+    @memset(&page, 'x');
+    const file = try tmp.dir.createFile(std.testing.io, "page.html", .{});
+    for (0..64) |_| try file.writeStreamingAll(std.testing.io, &page);
+    file.close(std.testing.io);
+    const static_dir = harness.app.static_dir;
+    harness.app.static_dir = tmp.dir;
+    defer harness.app.static_dir = static_dir;
+
+    var ht = httpz.testing.init(.{});
+    defer ht.deinit();
+    ht.url("/static/page.html");
+    try harness.app.dispatch(&routes.static_files, ht.req, ht.res);
+    try std.testing.expect(ht.res.written);
+    try std.testing.expectEqual(.close, ht.conn.handover);
+    const logged = harness.log.written();
+    try std.testing.expect(std.mem.indexOf(u8, logged, "GET /static/* 200 ") != null);
+
+    // A HEAD sends nothing in the handler, and keeps the file's own caching alone.
+    var head = try harness.send(.{
+        .route = &routes.static_files,
+        .method = .HEAD,
+        .url = "/static/page.html",
+    });
+    defer head.deinit();
+    try std.testing.expectEqual(200, head.status());
+    try std.testing.expectEqualStrings("no-cache", head.header("Cache-Control") orelse "");
+    try std.testing.expectEqual(null, std.mem.find(u8, head.parsed.raw, "no-store"));
+
+    harness.app.static_dir = static_dir;
+    try expectStatus(harness, 200, .{ .route = &routes.healthz });
+}
