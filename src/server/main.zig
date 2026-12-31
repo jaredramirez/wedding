@@ -13,6 +13,8 @@ const static = @import("static.zig");
 const public = @import("routes/public.zig");
 const auth = @import("routes/auth.zig");
 const rsvp = @import("routes/rsvp.zig");
+const mailer = @import("mailer.zig");
+const builtin = @import("builtin");
 
 const App = app_module.App;
 const Route = app_module.Route;
@@ -30,12 +32,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
-    var problem: config_module.Problem = undefined;
-    const config = config_module.parse(init.environ_map, &problem) catch {
-        log.err("configuration: {s} {s}", .{ problem.variable, problem.reason });
-        std.process.exit(1);
-    };
-    log.info("configuration read", .{});
+    const config = readConfig(init.environ_map);
 
     // Files are read per request; opening the directory here stops a server without one.
     const cwd = std.Io.Dir.cwd();
@@ -58,10 +55,27 @@ pub fn main(init: std.process.Init) !void {
     _ = std.fmt.hexToBytes(secret_key, config.secret_key_hex) catch unreachable;
 
     var scratches: ScratchPool = try .init(gpa, .{
-        .slots = limits.handler_threads_count,
+        .slots = limits.scratch_slots_count,
         .bytes = limits.request_scratch_bytes_max,
     });
     defer scratches.deinit(gpa);
+
+    var senders: Senders = undefined;
+    const sender = try senders.init(gpa, io, &config, &scratches);
+    defer senders.deinit(gpa, config.mailer);
+    var worker: mailer.Worker = try .init(gpa, .{
+        .pool = pool,
+        .io = io,
+        .sender = sender,
+        .daily_cap = config.email_daily_cap,
+    });
+    defer worker.deinit(gpa);
+    try worker.start();
+    defer worker.stop();
+    log.info("outbox: worker started, MAILER={t}, EMAIL_DAILY_CAP={d}", .{
+        config.mailer,
+        config.email_daily_cap,
+    });
 
     var app: App = .{
         .config = &config,
@@ -81,6 +95,23 @@ pub fn main(init: std.process.Init) !void {
     // The address forms work at: `BASE_URL`, which the origin check compares with `Origin`.
     log.info("listening on 127.0.0.1:{d} for {s}", .{ config.listen_port, config.base_url });
     try server.listen();
+}
+
+/// The configuration, or an exit saying what is wrong with it.
+fn readConfig(env: *const std.process.Environ.Map) config_module.Config {
+    var problem: config_module.Problem = undefined;
+    const config = config_module.parse(env, &problem) catch {
+        log.err("configuration: {s} {s}", .{ problem.variable, problem.reason });
+        std.process.exit(1);
+    };
+    // `config.zig` refuses it with `COOKIE_SECURE` true; a release build refuses it whatever
+    // the cookies, since its lines hold login codes.
+    if (config.mailer == .log and builtin.mode != .debug) {
+        log.err("configuration: MAILER is log, which prints login codes, in a release build", .{});
+        std.process.exit(1);
+    }
+    log.info("configuration read", .{});
+    return config;
 }
 
 /// Every route, each as `dispatch` takes it. The handler tests take them from here too.
@@ -339,6 +370,53 @@ test "formatLogLine prefixes the level and scope, and cuts a long line to the bu
 
 test {
     _ = static;
+    _ = mailer;
     _ = public;
     _ = rsvp;
 }
+
+/// The sender `MAILER` names, which the worker calls.
+const Senders = union {
+    resend: mailer.Resend,
+    log: mailer.LogMailer,
+
+    /// Exits, saying why, when Resend's client cannot read the system's certificates.
+    fn init(
+        senders: *Senders,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        config: *const config_module.Config,
+        scratches: *ScratchPool,
+    ) !mailer.Sender {
+        switch (config.mailer) {
+            .log => {
+                senders.* = .{ .log = try .init(gpa, io) };
+                return senders.log.sender();
+            },
+            .resend => {
+                const resend = mailer.Resend.init(gpa, io, .{
+                    .api_key = config.resend_api_key.?,
+                    .from = config.email_from.?,
+                    .scratches = scratches,
+                }) catch |err| {
+                    switch (err) {
+                        error.NoCaCertificates => log.err("outbox: no CA certificates found on " ++
+                            "this machine, such as /etc/ssl/certs/ca-certificates.crt, so " ++
+                            "Resend's certificate cannot be verified", .{}),
+                        else => log.err("outbox: cannot set up the Resend client: {t}", .{err}),
+                    }
+                    std.process.exit(1);
+                };
+                senders.* = .{ .resend = resend };
+                return senders.resend.sender();
+            },
+        }
+    }
+
+    fn deinit(senders: *Senders, gpa: std.mem.Allocator, kind: config_module.Config.Mailer) void {
+        switch (kind) {
+            .log => senders.log.deinit(gpa),
+            .resend => senders.resend.deinit(gpa),
+        }
+    }
+};

@@ -138,6 +138,61 @@ pub fn writeAction(w: *std.Io.Writer, action: *const Action, names: *const Names
         .mark_invite_sent,
         .clear_invite_sent,
         => try writeGuestAction(w, action, names),
+        .claim_email,
+        .mark_email_sent,
+        .record_email_failure,
+        .set_aside_email,
+        .record_account_refusal,
+        .retry_email,
+        => try writeOutboxAction(w, action),
+    }
+}
+
+/// `writeAction` for the outbox's actions.
+fn writeOutboxAction(w: *std.Io.Writer, action: *const Action) !void {
+    switch (action.*) {
+        .retry_email => |p| try w.print("queue email {d} again: 0 attempts, its last error " ++
+            "cleared", .{@backingInt(p.email)}),
+        // The outbox worker's, which no command takes.
+        inline .claim_email,
+        .mark_email_sent,
+        .record_email_failure,
+        .set_aside_email,
+        .record_account_refusal,
+        => |p| try w.print("{t} for email {d}", .{ action.*, @backingInt(p.email) }),
+        // `writeAction` and `writeGuestAction` write the rest.
+        .set_email,
+        .clear_email,
+        .verify_email,
+        .create_session,
+        .revoke_unverified_sessions,
+        .revoke_sessions,
+        .revoke_session,
+        .mark_session_seen,
+        .create_login_code,
+        .record_code_attempt,
+        .consume_login_code,
+        .end_login_codes,
+        .queue_email,
+        .set_answer,
+        .set_party_message,
+        .mark_party_answered,
+        .add_plus_one,
+        .update_plus_one,
+        .remove_plus_one,
+        .create_round,
+        .set_round_dates,
+        .create_party,
+        .set_party_round,
+        .set_party_max_plus_ones,
+        .create_guest,
+        .set_guest_name,
+        .set_guest_phone,
+        .set_guest_inviter,
+        .set_invite_token,
+        .mark_invite_sent,
+        .clear_invite_sent,
+        => unreachable,
     }
 }
 
@@ -148,9 +203,8 @@ fn writeGuestAction(w: *std.Io.Writer, action: *const Action, names: *const Name
             names.guest(p.guest),
             p.email.slice(),
         }),
-        .clear_email => |p| try w.print("remove {f}'s email and its confirmation", .{
-            names.guest(p.guest),
-        }),
+        .clear_email => |p| try w.print("remove {f}'s email and its " ++
+            "confirmation", .{names.guest(p.guest)}),
         .verify_email => |p| try w.print("confirm {f}'s email", .{names.guest(p.guest)}),
         .create_session => |p| try w.print("sign {f} in", .{names.guest(p.guest)}),
         .revoke_unverified_sessions => |p| try w.print("sign {f} out where no code was entered", .{
@@ -204,6 +258,12 @@ fn writeGuestAction(w: *std.Io.Writer, action: *const Action, names: *const Name
         .set_guest_phone,
         .set_guest_inviter,
         .set_invite_token,
+        .claim_email,
+        .mark_email_sent,
+        .record_email_failure,
+        .set_aside_email,
+        .record_account_refusal,
+        .retry_email,
         => unreachable,
     }
 }
@@ -990,5 +1050,131 @@ pub fn plusOne(context: env.Context, args: []const []const u8) !bool {
         return false;
     };
     var change: PlusOneChange = .{ .label = label, .verb = verb, .name = name, .dietary = dietary };
+    return runOnSession(context, parsed, &change);
+}
+
+// `wedding retry-email`.
+
+pub const retry_email_spec: env.Spec = .{
+    .command = "retry-email",
+    .usage = "<env> <id>|failed [--apply]",
+    .positional_count = 1,
+    .flags = &.{"--apply"},
+};
+
+/// Queues outbox rows again by `outbox.decideRetry`: one by the id `wedding outbox` prints,
+/// or, with `failed`, the oldest failed rows, those that `wedding outbox` calls `failed`.
+pub const RetryEmailChange = struct {
+    /// Null for every failed row.
+    id: ?state.OutboxId,
+    rows: [limits.outbox_retry_rows_max + 1]core.outbox.Row = undefined,
+    actions: [limits.outbox_retry_rows_max]Action = undefined,
+
+    pub fn plan(
+        change: *RetryEmailChange,
+        conn: *pg.Conn,
+        intent: db.load.Intent,
+        context: *const env.Context,
+    ) !?Planned {
+        // The apply waits for a worker's tick that is sending to record what came of it, as
+        // long as the send's timeout, so it says why it is quiet.
+        if (intent == .change) {
+            try context.out.flush();
+            try context.err.writeAll("wedding retry-email: waiting for the outbox worker to " ++
+                "record any send in progress\n");
+            try context.err.flush();
+        }
+        const id = change.id orelse return change.planFailed(conn, intent, context);
+        const row = try db.load.retryRow(conn, id, intent);
+        const decision = core.outbox.decideRetry(row, context.now);
+        if (decision.outcome != .queued) {
+            try context.out.flush();
+            try context.err.print("wedding retry-email: #{d} ", .{@backingInt(id)});
+            try writeNotQueued(context.err, decision.outcome);
+            try context.err.writeByte('\n');
+            return null;
+        }
+        try writeQueued(context, row.?);
+        change.actions[0] = decision.slice()[0];
+        return .{ .actions = change.actions[0..1], .names = .{} };
+    }
+
+    fn planFailed(
+        change: *RetryEmailChange,
+        conn: *pg.Conn,
+        intent: db.load.Intent,
+        context: *const env.Context,
+    ) !?Planned {
+        const rows = try db.load.failedRows(conn, &change.rows, context.now, intent);
+        const taken = rows[0..@min(rows.len, limits.outbox_retry_rows_max)];
+        var actions_count: usize = 0;
+        for (taken) |row| {
+            const decision = core.outbox.decideRetry(row, context.now);
+            if (decision.outcome != .queued) {
+                try context.out.print("#{d} {t}: not queued: ", .{ @backingInt(row.id), row.kind });
+                try writeNotQueued(context.out, decision.outcome);
+                try context.out.writeByte('\n');
+                continue;
+            }
+            try writeQueued(context, row);
+            change.actions[actions_count] = decision.slice()[0];
+            actions_count += 1;
+        }
+        if (rows.len > taken.len) try context.out.print("More than {d} rows failed: this " ++
+            "queues the oldest {d}. Run it again after --apply for the rest.\n", .{
+            limits.outbox_retry_rows_max,
+            limits.outbox_retry_rows_max,
+        });
+        return .{ .actions = change.actions[0..actions_count], .names = .{} };
+    }
+};
+
+fn writeQueued(context: *const env.Context, row: core.outbox.Row) !void {
+    try context.out.print("#{d} {t}, {t} after {d} attempts: queued again; the worker " ++
+        "sends it within the daily caps.\n", .{
+        @backingInt(row.id),
+        row.kind,
+        core.outbox.status(row, context.now),
+        row.attempts,
+    });
+}
+
+/// Why `decideRetry` did not queue a row, after the row's id.
+fn writeNotQueued(w: *std.Io.Writer, outcome: core.outbox.RetryOutcome) !void {
+    try w.writeAll(switch (outcome) {
+        .queued => unreachable,
+        .not_found => "is no email; wedding outbox lists each unsent one with its id",
+        .sent => "was sent already",
+        .expired => "is a login code past its 10 minutes, which the worker never sends; " ++
+            "the guest asks for a new code",
+        .address_not_held => "goes to an address no guest has now, so the worker would set " ++
+            "it aside again",
+        .still_queued => "has attempts left, and the worker sends it; wedding outbox shows " ++
+            "how it stands",
+    });
+}
+
+/// Whether `text` is one or more ASCII digits and nothing else.
+fn isDigits(text: []const u8) bool {
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return text.len > 0;
+}
+
+/// `wedding retry-email <env> <id>|failed [--apply]`.
+pub fn retryEmail(context: env.Context, args: []const []const u8) !bool {
+    const parsed = try env.parseArgs(retry_email_spec, args, context.err) orelse return false;
+    const word = parsed.positional[0];
+    var change: RetryEmailChange = .{ .id = null };
+    if (!std.mem.eql(u8, word, "failed")) {
+        const digits = if (std.mem.startsWith(u8, word, "#")) word[1..] else word;
+        // Digits alone: `parseInt` also takes a sign and underscores, as in `+3` or `1_2`.
+        const number = if (isDigits(digits)) std.fmt.parseInt(i64, digits, 10) catch 0 else 0;
+        if (number < 1) {
+            try context.err.print("wedding retry-email: {s} is not an email's id, such as 12 " ++
+                "or #12 as wedding outbox prints it, or failed\n", .{word});
+            return false;
+        }
+        change.id = @fromBackingInt(number);
+    }
     return runOnSession(context, parsed, &change);
 }

@@ -6,7 +6,7 @@ const fuzz = @import("fuzz.zig");
 const dev_db = @import("dev_db.zig");
 const smoke = @import("smoke.zig");
 pub const env = @import("env.zig");
-const changes = @import("changes.zig");
+pub const changes = @import("changes.zig");
 const reports = @import("reports.zig");
 const import_list = @import("import.zig");
 pub const send_invites = @import("send_invites.zig");
@@ -40,6 +40,7 @@ const usage =
     \\  reset-invite <env> <party> <name> [--apply]
     \\  set-rsvp <env> <party> <name> <yes|no|pending> [--apply]
     \\  plus-one <env> <party> <add|remove> <name> [--dietary <need>] [--apply]
+    \\  retry-email <env> <id>|failed [--apply]   send a failed email again, or every one
     \\
 ;
 
@@ -200,6 +201,7 @@ const operators = [_]struct { []const u8, Operator }{
     .{ "reset-invite", changes.resetInvite },
     .{ "set-rsvp", changes.setRsvp },
     .{ "plus-one", changes.plusOne },
+    .{ "retry-email", changes.retryEmail },
 };
 
 pub const operator_names = names: {

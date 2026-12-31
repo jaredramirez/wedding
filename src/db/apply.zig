@@ -18,6 +18,8 @@ const core = @import("core");
 const check = @import("check.zig");
 
 const Action = core.actions.Action;
+const limits = core.limits;
+const outbox = core.outbox;
 const state = core.state;
 const Timestamp = core.time.Timestamp;
 
@@ -113,6 +115,13 @@ fn rowOf(action: *const Action) ?struct { table: []const u8, id: i64 } {
         .set_party_max_plus_ones,
         => |payload| .{ .table = "parties", .id = key(payload.party) },
         .set_round_dates => |payload| .{ .table = "invite_rounds", .id = key(payload.round) },
+        inline .claim_email,
+        .mark_email_sent,
+        .record_email_failure,
+        .set_aside_email,
+        .record_account_refusal,
+        .retry_email,
+        => |payload| .{ .table = "email_outbox", .id = key(payload.email) },
         .queue_email, .create_round, .create_party, .create_guest => null,
     };
 }
@@ -136,6 +145,12 @@ fn applyStatement(conn: *pg.Conn, action: *const Action, queue: *EmailQueue) !u3
         .consume_login_code => |payload| try one(conn, consume_sql, idAt(payload.code, payload.at)),
         .end_login_codes => |payload| try any(conn, end_codes_sql, idAt(payload.guest, payload.at)),
         .queue_email => |payload| try queueEmail(conn, payload, queue.take()),
+        .claim_email => |payload| try claimEmail(conn, payload),
+        .mark_email_sent => |payload| try markEmailSent(conn, payload),
+        .record_email_failure => |payload| try recordEmailFailure(conn, payload),
+        .set_aside_email => |payload| try setAsideEmail(conn, payload),
+        .record_account_refusal => |payload| try recordAccountRefusal(conn, payload),
+        .retry_email => |payload| try retryEmail(conn, payload),
         .set_answer => |payload| try one(conn, set_answer_sql, .{
             key(payload.guest),
             payload.rsvp,
@@ -270,7 +285,10 @@ fn queueEmail(
     assert((payload.kind == .login_code) == (payload.code != null));
     check.assertEmail(payload.to.slice());
     check.assertIp(payload.requested_ip);
-    assert(text.subject.len > 0 and text.text.len > 0 and text.html.len > 0);
+    // The worker's loader checks the same of each row it sends.
+    assert(outbox.isSubject(text.subject));
+    assert(outbox.isBody(text.text, limits.email_text_bytes_max));
+    assert(outbox.isBody(text.html, limits.email_html_bytes_max));
     return one(conn, queue_email_sql, .{
         payload.kind,
         payload.to.slice(),
@@ -280,6 +298,85 @@ fn queueEmail(
         payload.requested_ip,
         us(payload.at),
     });
+}
+
+// The outbox worker. The worker holds no lock on the row: it holds the outbox's advisory lock
+// (`load.tryOutboxLock`), so no other worker changes it, and no request changes a queued row.
+// Only a hand edit or a delete leaves one of these with no row to change, which `one` makes an
+// error. Each changes only an unsent row.
+
+const claim_email_sql =
+    \\update email_outbox set attempts = attempts + 1
+    \\where id = $1 and attempts = $2 and sent_at is null
+;
+const mark_email_sent_sql =
+    \\update email_outbox set sent_at = $2, provider_id = $3, last_error = ''
+    \\where id = $1 and sent_at is null
+;
+const record_email_failure_sql =
+    \\update email_outbox set last_error = $2 where id = $1 and sent_at is null
+;
+const set_aside_email_sql =
+    \\update email_outbox set attempts = $2, last_error = $3 where id = $1 and sent_at is null
+;
+const record_account_refusal_sql =
+    \\update email_outbox set attempts = attempts - 1, last_error = $3
+    \\where id = $1 and attempts = $2 and sent_at is null
+;
+const retry_email_sql =
+    \\update email_outbox set attempts = 0, last_error = ''
+    \\where id = $1 and attempts = $2 and sent_at is null
+;
+
+fn claimEmail(conn: *pg.Conn, payload: @FieldType(Action, "claim_email")) !u32 {
+    assert(payload.attempts < limits.outbox_attempts_max);
+    const attempts: i32 = @intCast(payload.attempts);
+    return one(conn, claim_email_sql, .{ key(payload.email), attempts });
+}
+
+fn markEmailSent(conn: *pg.Conn, payload: @FieldType(Action, "mark_email_sent")) !u32 {
+    assert(outbox.isProviderId(payload.provider_id));
+    return one(conn, mark_email_sent_sql, .{
+        key(payload.email),
+        us(payload.at),
+        payload.provider_id,
+    });
+}
+
+fn recordEmailFailure(conn: *pg.Conn, payload: @FieldType(Action, "record_email_failure")) !u32 {
+    assert(payload.last_error.len > 0);
+    assert(outbox.isLastError(payload.last_error));
+    return one(conn, record_email_failure_sql, .{ key(payload.email), payload.last_error });
+}
+
+fn setAsideEmail(conn: *pg.Conn, payload: @FieldType(Action, "set_aside_email")) !u32 {
+    var buffer: [limits.outbox_error_bytes_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    // `outbox.writeSetAside`'s longest text fits, as a comptime block there checks.
+    outbox.writeSetAside(&w, payload.reason) catch unreachable;
+    assert(outbox.isLastError(w.buffered()));
+    const attempts: i32 = limits.outbox_attempts_max;
+    return one(conn, set_aside_email_sql, .{ key(payload.email), attempts, w.buffered() });
+}
+
+fn recordAccountRefusal(
+    conn: *pg.Conn,
+    payload: @FieldType(Action, "record_account_refusal"),
+) !u32 {
+    assert(payload.attempts >= 1 and payload.attempts <= limits.outbox_attempts_max);
+    var buffer: [limits.outbox_error_bytes_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    // `account_refused_text_bytes_max` leaves room for the prefix.
+    outbox.writeAccountRefusal(&w, payload.text) catch unreachable;
+    assert(outbox.isLastError(w.buffered()));
+    const attempts: i32 = @intCast(payload.attempts);
+    return one(conn, record_account_refusal_sql, .{ key(payload.email), attempts, w.buffered() });
+}
+
+fn retryEmail(conn: *pg.Conn, payload: @FieldType(Action, "retry_email")) !u32 {
+    assert(payload.attempts <= limits.outbox_attempts_max);
+    const attempts: i32 = @intCast(payload.attempts);
+    return one(conn, retry_email_sql, .{ key(payload.email), attempts });
 }
 
 // RSVPs.
@@ -477,6 +574,14 @@ const clear_sent_sql =
 ///   for listed guests it loaded; nothing else sets a token.
 /// - `mark_invite_sent`, `clear_invite_sent`: send-invites and reset-invite (`inviteGuest` or
 ///   `operatorGuest`, the guest).
+/// - `claim_email`, `mark_email_sent`, `record_email_failure`, `set_aside_email`: the outbox
+///   worker (`load.tryOutboxLock`, held across its whole tick, so no other worker changes the
+///   row). No request changes a queued row, and only these four set `sent_at` or `attempts`.
+///   `claim_email` finds no row also when its attempts are no longer those it loaded.
+///   `record_account_refusal` the same, the worker too.
+/// - `retry_email`: `wedding retry-email` (`load.lockOutbox`, the outbox's lock as a
+///   transaction lock, so no worker ticks meanwhile, and the row `for update`). It changes
+///   only a row whose attempts are still those loaded.
 fn one(conn: *pg.Conn, sql: []const u8, args: anytype) !u32 {
     // Postgres sends a row count with every insert, update and delete it completes.
     const changed = (try conn.exec(sql, args)).?;

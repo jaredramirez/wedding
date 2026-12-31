@@ -48,6 +48,9 @@ pub const log_line_bytes_max = 1024;
 /// start-up and reset when the request ends. A request that needs more fails with a 500.
 /// `server/app.zig` checks at compile time that it covers the largest state a request loads.
 pub const request_scratch_bytes_max = 32 * 1024;
+/// Scratch buffers of that size the server takes at start-up: one per handler thread, and one
+/// the outbox worker reads Resend's answer into.
+pub const scratch_slots_count = handler_threads_count + 1;
 
 // Email bodies, rendered into the request scratch when a row is queued.
 
@@ -142,6 +145,52 @@ pub const outbox_batch_max = 64;
 pub const outbox_attempts_max = 5;
 /// Sends of `EMAIL_DAILY_CAP` that only login codes may use.
 pub const outbox_login_code_reserve = 20;
+/// Milliseconds the outbox worker sleeps when nothing could be sent: no row was due, a cap was
+/// reached, another worker held the outbox, the send failed, or the tick failed. After a send
+/// or a row set aside, it looks again at once.
+pub const outbox_idle_ms = 3_000;
+/// Ticks the worker runs one after another, each sending or setting aside a row, before it
+/// sleeps once anyway, in case something outside the code keeps putting a row back.
+pub const outbox_ticks_without_rest_max = 2 * outbox_batch_max;
+/// Bytes of an email's subject. The two the views write are far shorter.
+pub const email_subject_bytes_max = 128;
+/// Bytes of `last_error`, which the worker writes and `wedding outbox` prints.
+pub const outbox_error_bytes_max = 160;
+/// Bytes of the id Resend gives a sent email, a UUID; kept in `provider_id`.
+pub const provider_id_bytes_max = 64;
+/// Bytes of `EMAIL_FROM`, such as `Ana & Luis <hello@example.com>`.
+pub const email_from_bytes_max = 320;
+/// Bytes of `RESEND_API_KEY`.
+pub const resend_api_key_bytes_max = 128;
+/// Milliseconds the worker gives the DNS lookup, TCP connect and TLS handshake to Resend.
+pub const resend_connect_timeout_ms_max = 5_000;
+/// Milliseconds one call to Resend may take in all, connect included.
+pub const resend_send_timeout_ms_max = 15_000;
+/// Bytes of Resend's response head, status line and headers. A longer one fails the send.
+pub const resend_head_bytes_max = 8 * 1024;
+/// Bytes of Resend's response body the worker reads. A longer one fails the send unread.
+pub const resend_body_bytes_max = 4 * 1024;
+/// Bytes the HTTP client buffers before it writes to the socket.
+pub const resend_write_buffer_bytes = 4 * 1024;
+/// Bytes of an error name from Resend kept in `last_error`, such as `rate_limit_exceeded`.
+pub const resend_error_name_bytes_max = 64;
+/// Bytes of `Idempotency-Key: outbox-<id>-<created_at>`: two 19-digit numbers, a prefix and a
+/// dash. Resend takes 1 to 256.
+pub const idempotency_key_bytes_max = 64;
+/// Failed rows `wedding retry-email <env> failed` queues again in one run, the oldest.
+pub const outbox_retry_rows_max = 64;
+/// Bytes of the column name `last_error` holds for a row set aside for a stored value.
+pub const outbox_set_aside_column_bytes_max = 64;
+/// Bytes of the JSON body sent to Resend: each string escaped at its worst, six bytes for each
+/// byte as `\u00XX`, inside the object's keys and punctuation.
+pub const resend_request_bytes_max = 128 +
+    6 * (email_from_bytes_max + email_bytes_max + email_subject_bytes_max +
+        email_text_bytes_max + email_html_bytes_max);
+/// Bytes of the block `MAILER=log` prints for one email: its first line, then the text body
+/// with each line behind a prefix of at most 16 bytes, a body all line breaks at worst.
+pub const mailer_log_bytes_max = 512 + email_text_bytes_max * (16 + 1);
+/// Bytes of the outbox worker thread's stack. Its buffers are on the heap, from `init`.
+pub const outbox_worker_stack_bytes = 8 * 1024 * 1024;
 
 // Time.
 
@@ -189,10 +238,30 @@ pub const database_read_buffer_bytes = 16 * 1024;
 /// query with more allocates.
 pub const database_query_columns_max = 32;
 /// Seconds a connection is idle before the first TCP keepalive probe, the seconds between
-/// probes, and the probes left unanswered before the connection counts as dead.
+/// probes, and the probes left unanswered before the connection counts as dead. Both ends use
+/// them: the client's socket, and Postgres's for the session (`tcp_keepalives_idle`,
+/// `tcp_keepalives_interval`, `tcp_keepalives_count`), so Postgres ends a session whose client
+/// vanished without a close and frees its locks.
 pub const database_keepalive_idle_seconds = 30;
 pub const database_keepalive_interval_seconds = 10;
 pub const database_keepalive_probes_max = 3;
+/// How long Postgres keeps a session whose client vanished: the first probe after 30 seconds
+/// idle, one every 10 seconds after it, and the third unanswered 10 seconds later, when the
+/// connection counts as dead: 30 + 3 × 10 = 60 seconds. It is also the session's
+/// `tcp_user_timeout`, which ends it after as long with sent data unacknowledged, when Linux
+/// retransmits instead of probing; on Linux that timeout also ends a keepalive-probed
+/// connection once this long has passed since the client last answered.
+/// A session is bounded alone, not a chain: a vanished session waiting on a lock another
+/// vanished session holds is granted it when that one ends, and its answer's unacknowledged
+/// bytes start a fresh `tcp_user_timeout`, so each session of a chain adds up to this again.
+/// This is Linux's bound; macOS has no `TCP_USER_TIMEOUT`.
+pub const database_vanished_client_ms_max = 1000 * (database_keepalive_idle_seconds +
+    database_keepalive_probes_max * database_keepalive_interval_seconds);
+/// Milliseconds between the checks a running statement makes that its client is still there
+/// (`client_connection_check_interval`). Without them a backend waiting on a lock, or running a
+/// long statement, reads its socket only when it has an answer, so it finds the keepalives'
+/// verdict only then.
+pub const database_connection_check_ms = 5_000;
 /// PBKDF2 iterations SCRAM may ask for. RDS asks for 4096; more would let a server keep a
 /// client busy.
 pub const database_scram_iterations_max = 100_000;
@@ -332,6 +401,12 @@ comptime {
     assert(database_connections_max >= handler_threads_count + 1);
     assert(database_connections_opened_at_start <= database_connections_max);
     assert(database_connections_max <= std.math.maxInt(u16));
+    // The worker's whole call to Resend includes its connect.
+    assert(resend_connect_timeout_ms_max < resend_send_timeout_ms_max);
+    assert(outbox_attempts_max <= std.math.maxInt(u8));
+    // The longest key: `outbox-`, two signed 64-bit numbers and a dash between.
+    assert(idempotency_key_bytes_max >= "outbox-".len + 2 * "-9223372036854775808".len + 1);
+    assert(idempotency_key_bytes_max <= 256);
     assert(database_refusal_bytes_max <= std.math.maxInt(u16));
     assert(database_socket_timeout_ms_max > database_statement_timeout_ms_max);
     assert(database_statement_timeout_ms_max > database_lock_timeout_ms_max);

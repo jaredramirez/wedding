@@ -106,6 +106,10 @@ pub const Email = struct {
     /// The code a login code email holds, which the shell renders into its body.
     code: ?token.LoginCode,
     created_at: Timestamp,
+    attempts: u32,
+    last_error: Text(limits.outbox_error_bytes_max),
+    provider_id: Text(limits.provider_id_bytes_max),
+    sent_at: ?Timestamp,
 };
 
 pub const Model = struct {
@@ -177,6 +181,12 @@ pub const Model = struct {
             .consume_login_code => |payload| model.consumeLoginCode(payload),
             .end_login_codes => |payload| model.endLoginCodes(payload),
             .queue_email => |payload| model.queueEmail(payload),
+            .claim_email => |payload| model.claimEmail(payload),
+            .mark_email_sent => |payload| model.markEmailSent(payload),
+            .record_email_failure => |payload| model.recordEmailFailure(payload),
+            .set_aside_email => |payload| model.setAsideEmail(payload),
+            .record_account_refusal => |payload| model.recordAccountRefusal(payload),
+            .retry_email => |payload| model.retryEmail(payload),
             .set_answer => |payload| model.setAnswer(payload),
             .set_party_message => |payload| model.party(
                 payload.party,
@@ -324,8 +334,73 @@ pub const Model = struct {
             .requested_ip = .from(payload.requested_ip),
             .code = payload.code,
             .created_at = payload.at,
+            .attempts = 0,
+            .last_error = .from(""),
+            .provider_id = .from(""),
+            .sent_at = null,
         };
         model.emails_count += 1;
+    }
+
+    fn outboxRow(model: *Model, id: state.OutboxId) *Email {
+        return &model.emails[slot(id, model.emails_count)];
+    }
+
+    // The worker's actions change only an unsent row, so a row is never marked sent twice.
+
+    fn claimEmail(model: *Model, payload: @FieldType(Action, "claim_email")) void {
+        const found = model.outboxRow(payload.email);
+        assert(found.sent_at == null);
+        assert(found.attempts == payload.attempts);
+        found.attempts += 1;
+    }
+
+    fn markEmailSent(model: *Model, payload: @FieldType(Action, "mark_email_sent")) void {
+        const found = model.outboxRow(payload.email);
+        assert(found.sent_at == null);
+        found.sent_at = payload.at;
+        found.provider_id = .from(payload.provider_id);
+        found.last_error = .from("");
+    }
+
+    fn recordEmailFailure(model: *Model, payload: @FieldType(Action, "record_email_failure")) void {
+        const found = model.outboxRow(payload.email);
+        assert(found.sent_at == null);
+        found.last_error = .from(payload.last_error);
+    }
+
+    fn setAsideEmail(model: *Model, payload: @FieldType(Action, "set_aside_email")) void {
+        const found = model.outboxRow(payload.email);
+        assert(found.sent_at == null);
+        var buffer: [limits.outbox_error_bytes_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        // `outbox.writeSetAside`'s longest text fits, as a comptime block there checks.
+        outbox.writeSetAside(&w, payload.reason) catch unreachable;
+        found.attempts = limits.outbox_attempts_max;
+        found.last_error = .from(w.buffered());
+    }
+
+    fn recordAccountRefusal(
+        model: *Model,
+        payload: @FieldType(Action, "record_account_refusal"),
+    ) void {
+        const found = model.outboxRow(payload.email);
+        assert(found.sent_at == null);
+        assert(found.attempts == payload.attempts);
+        var buffer: [limits.outbox_error_bytes_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        // `account_refused_text_bytes_max` leaves room for the prefix.
+        outbox.writeAccountRefusal(&w, payload.text) catch unreachable;
+        found.attempts -= 1;
+        found.last_error = .from(w.buffered());
+    }
+
+    fn retryEmail(model: *Model, payload: @FieldType(Action, "retry_email")) void {
+        const found = model.outboxRow(payload.email);
+        assert(found.sent_at == null);
+        assert(found.attempts == payload.attempts);
+        found.attempts = 0;
+        found.last_error = .from("");
     }
 
     fn setAnswer(model: *Model, payload: @FieldType(Action, "set_answer")) void {
@@ -530,6 +605,74 @@ pub const Model = struct {
             if (email.kind != .login_code or !email.to.eql(&request.email)) continue;
             result.email_codes_short += @intFromBool(rate_limit.login_codes_short.contains(row));
             result.email_codes_daily += @intFromBool(rate_limit.login_codes_daily.contains(row));
+        }
+        return result;
+    }
+
+    /// The two batches `outbox.Batch` describes, by id. The model holds no value core refuses,
+    /// so none is refused.
+    pub fn outboxBatch(
+        model: *const Model,
+        buffers: *outbox.Buffers,
+        now: Timestamp,
+    ) outbox.Batch {
+        var codes: std.ArrayList(outbox.Row) = .initBuffer(&buffers.login_codes);
+        var confirmations: std.ArrayList(outbox.Row) = .initBuffer(&buffers.confirmations);
+        for (model.emails[0..model.emails_count], 0..) |*each, index| {
+            if (each.sent_at != null or each.attempts >= limits.outbox_attempts_max) continue;
+            const into = switch (each.kind) {
+                .login_code => if (outbox.loginCodesSince(now).before(each.created_at))
+                    &codes
+                else
+                    continue,
+                .claim_confirmation => &confirmations,
+            };
+            // Each query takes the oldest `outbox_batch_max`.
+            if (into.items.len == into.capacity) continue;
+            into.appendAssumeCapacity(.{
+                .id = idAt(state.OutboxId, index),
+                .kind = each.kind,
+                .attempts = each.attempts,
+                .sent = false,
+                .created_at = each.created_at,
+                .address_held = model.emailOwner(each.to) != null,
+                .set_aside = false,
+                .account_refused = outbox.isAccountRefused(each.last_error.slice()),
+            });
+        }
+        return .{
+            .login_codes = codes.items,
+            .confirmations = confirmations.items,
+            .refused = &.{},
+        };
+    }
+
+    /// The row with `id`, as `wedding retry-email` loads it, or null when there is none. The
+    /// model holds no value core refuses.
+    pub fn retryRow(model: *const Model, id: state.OutboxId) ?outbox.Row {
+        const number = @backingInt(id);
+        if (number < 1 or number > model.emails_count) return null;
+        const each = &model.emails[@intCast(number - 1)];
+        return .{
+            .id = id,
+            .kind = each.kind,
+            .attempts = each.attempts,
+            .sent = each.sent_at != null,
+            .created_at = each.created_at,
+            .address_held = model.emailOwner(each.to) != null,
+            .set_aside = outbox.isSetAside(each.last_error.slice()),
+            .account_refused = outbox.isAccountRefused(each.last_error.slice()),
+        };
+    }
+
+    /// Rows sent since the start of the UTC day.
+    pub fn sentToday(model: *const Model, now: Timestamp) outbox.SentToday {
+        var result: outbox.SentToday = .{ .all = 0, .confirmations = 0 };
+        for (model.emails[0..model.emails_count]) |*each| {
+            const sent_at = each.sent_at orelse continue;
+            if (sent_at.before(outbox.dayStart(now))) continue;
+            result.all += 1;
+            result.confirmations += @intFromBool(each.kind == .claim_confirmation);
         }
         return result;
     }
@@ -796,6 +939,8 @@ pub const Step = enum {
     send_invite,
     operator_set_rsvp,
     operator_plus_one,
+    send_email,
+    retry_email,
 };
 
 const Params = struct { a: u64 = 0, b: u64 = 0, c: u64 = 0 };
@@ -997,9 +1142,59 @@ fn runStep(run: *Run, step: Step, params: Params) !void {
         .send_invite => try sendInvite(run, params.a),
         .operator_set_rsvp => operatorSetRsvp(run, params),
         .operator_plus_one => try operatorPlusOne(run, params),
+        .send_email => try sendEmail(run, params),
+        .retry_email => try retryEmail(run, params.a),
     }
     try checkInvariants();
     reachStates(run);
+}
+
+/// The outbox worker's tick, with the send's result chosen. `a % 4 == 0` sets the day's cap to
+/// what was sent today, so nothing more goes. `b % 4` is what came of a send: 0 accepted with
+/// an id, 1 accepted with none, 2 failed, 3 refused for the account. `c % 8 == 7` has the
+/// loader refuse the first row of the batches, as it would one holding a value core refuses.
+fn sendEmail(run: *Run, params: Params) !void {
+    var buffers: outbox.Buffers = undefined;
+    var batch = test_model.outboxBatch(&buffers, run.now);
+    const loaded = if (batch.login_codes.len > 0) batch.login_codes else batch.confirmations;
+    if (params.c % 8 == 7 and loaded.len > 0) {
+        buffers.refused[0] = .{ .id = loaded[0].id, .column = "attempts" };
+        batch.refused = buffers.refused[0..1];
+    }
+    const sent = test_model.sentToday(run.now);
+    const cap: u32 = if (params.a % 4 == 0) sent.all else 100;
+    switch (outbox.next(batch, sent, .{ .daily_cap = cap, .now = run.now })) {
+        // Below the caps, the worker waits only when no row of either batch is left.
+        .wait => if (cap > sent.all) {
+            try std.testing.expectEqual(0, batch.login_codes.len);
+            if (sent.confirmations < outbox.confirmationsCap(cap)) {
+                try std.testing.expectEqual(0, batch.confirmations.len);
+            }
+        },
+        .set_aside => |aside| run.apply(&.{outbox.setAside(aside)}),
+        .send => |row| {
+            const result: outbox.Result = switch (params.b % 4) {
+                0 => .{ .accepted = "4ef9a417-02e9-4d39-ad75-9611e0fcc33c" },
+                1 => .{ .accepted = "" },
+                2 => .{ .rejected = .{ .status = 500, .text = "resend 500 api_error" } },
+                else => .{ .rejected = .{ .status = 401, .text = "resend 401 validation_error" } },
+            };
+            const recorded = outbox.record(row.id, row.attempts + 1, result, run.now);
+            run.apply(&.{ outbox.claim(row, run.now), recorded });
+        },
+    }
+}
+
+/// `wedding retry-email` for the row with id `a % (rows + 2)`: 0 and one past the last are not
+/// found. A row it queues has every attempt back.
+fn retryEmail(run: *Run, a: u64) !void {
+    const id: state.OutboxId = @fromBackingInt(@intCast(a % (test_model.emails_count + 2)));
+    const decision = outbox.decideRetry(test_model.retryRow(id), run.now);
+    run.apply(decision.slice());
+    reach(run, decision.outcome);
+    if (decision.outcome == .queued) {
+        try std.testing.expectEqual(0, test_model.retryRow(id).?.attempts);
+    }
 }
 
 fn remember() void {
@@ -1690,6 +1885,11 @@ fn checkInvariants() !void {
         // Once a code is accepted for a guest, that guest has no unverified session.
         if (guest.email_verified_at != null) try std.testing.expect(session.verified);
     }
+    for (model.emails[0..model.emails_count]) |*email| {
+        // Every send was claimed first, and no row is tried more than its attempts allow.
+        try std.testing.expect(email.attempts <= limits.outbox_attempts_max);
+        if (email.sent_at != null) try std.testing.expect(email.attempts >= 1);
+    }
 }
 
 /// The outcomes of every decision a step calls. The coverage test expects the model corpus to
@@ -1712,6 +1912,7 @@ const outcome_types = [_]type{
     operator.UnlinkOutcome,
     operator.ResetOutcome,
     operator.SendOutcome,
+    outbox.RetryOutcome,
 };
 
 /// The outcomes of decisions a guest reaches only through a session. A session in a round
@@ -1949,6 +2150,31 @@ const corpus_rate_limit = sequence(.{}, &.{
     .{ .request_code, .{ .a = 2 } },
     .{ .request_code, .{ .a = 2 } },
     .{ .claim, .{ .a = 4 * 4, .b = 5 } },
+    // The worker sends a code, fails one, waits at the cap, and sets a refused row aside.
+    .{ .send_email, .{ .a = 1 } },
+    .{ .send_email, .{ .a = 1, .b = 2 } },
+    .{ .send_email, .{ .a = 0 } },
+    .{ .send_email, .{ .a = 1, .c = 7 } },
+    // Rows 1 to 4 are confirmations and 5 to 10 login codes: 5 was sent and 6 set aside. A
+    // retry refuses the sent row, one the worker still has, and an id with no row.
+    .{ .retry_email, .{ .a = 5 } },
+    .{ .retry_email, .{ .a = 7 } },
+    .{ .retry_email, .{ .a = 0 } },
+    // The account is refused for 7, which keeps its attempts, and then 7 fails five times.
+    .{ .send_email, .{ .a = 1, .b = 3 } },
+    .{ .send_email, .{ .a = 1, .b = 2 } },
+    .{ .send_email, .{ .a = 1, .b = 2 } },
+    .{ .send_email, .{ .a = 1, .b = 2 } },
+    .{ .send_email, .{ .a = 1, .b = 2 } },
+    .{ .send_email, .{ .a = 1, .b = 2 } },
+    // 7, failed, and 6, set aside, are queued again, until 6's address is unlinked.
+    .{ .retry_email, .{ .a = 7 } },
+    .{ .retry_email, .{ .a = 6 } },
+    .{ .unlink_email, .{ .a = 1 } },
+    .{ .retry_email, .{ .a = 6 } },
+    // Ten minutes on, code 8 has expired.
+    .{ .advance_time, .{ .a = 3 } },
+    .{ .retry_email, .{ .a = 8 } },
 });
 
 const model_corpus: []const []const u8 = &.{

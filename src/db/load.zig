@@ -764,56 +764,201 @@ fn importGuests(conn: *pg.Conn, scratch: std.mem.Allocator, guests: []import_pla
 // The outbox worker.
 
 // Each batch is the oldest due rows of its kind, so this limit chooses rows rather than
-// guarding against too many.
+// guarding against too many. `exists` reads a guest's row without locking it, so a request that
+// holds the guest waits for nothing the worker does.
 const outbox_login_codes_sql = std.fmt.comptimePrint(
-    \\select id, kind, attempts, sent_at is not null, created_at
-    \\from email_outbox
+    \\select id, kind, attempts, sent_at is not null, created_at,
+    \\  exists (select 1 from guests g where g.email = o.to_email),
+    \\  starts_with(last_error, '{s}')
+    \\from email_outbox o
     \\where kind = 'login_code' and sent_at is null and attempts < {d} and created_at > $1
     \\order by id
     \\limit {d}
-, .{ limits.outbox_attempts_max, limits.outbox_batch_max });
+, .{ outbox.account_refused_prefix, limits.outbox_attempts_max, limits.outbox_batch_max });
 const outbox_confirmations_sql = std.fmt.comptimePrint(
-    \\select id, kind, attempts, sent_at is not null, created_at
-    \\from email_outbox
+    \\select id, kind, attempts, sent_at is not null, created_at,
+    \\  exists (select 1 from guests g where g.email = o.to_email),
+    \\  starts_with(last_error, '{s}')
+    \\from email_outbox o
     \\where kind = 'claim_confirmation' and sent_at is null and attempts < {d}
     \\order by id
     \\limit {d}
-, .{ limits.outbox_attempts_max, limits.outbox_batch_max });
+, .{ outbox.account_refused_prefix, limits.outbox_attempts_max, limits.outbox_batch_max });
 
 /// Memory `outboxBatch` writes into.
-pub const OutboxBuffers = struct {
-    login_codes: [limits.outbox_batch_max]outbox.Row,
-    confirmations: [limits.outbox_batch_max]outbox.Row,
-};
+pub const OutboxBuffers = outbox.Buffers;
 
-/// The two batches `outbox.Batch` describes.
+/// The two batches `outbox.Batch` describes. A row whose stored values core refuses, such as
+/// a negative `attempts`, goes to `refused` with its column, and the rest load: one bad row
+/// must not stop every email. It locks nothing.
 pub fn outboxBatch(conn: *pg.Conn, buffers: *OutboxBuffers, now: Timestamp) !outbox.Batch {
+    var refused: std.ArrayList(outbox.Refused) = .initBuffer(&buffers.refused);
     const since = us(outbox.loginCodesSince(now));
-    const login_codes_sql = outbox_login_codes_sql;
-    const login_codes = try outboxRows(conn, login_codes_sql, .{since}, &buffers.login_codes);
-    const confirmations_sql = outbox_confirmations_sql;
-    const confirmations = try outboxRows(conn, confirmations_sql, .{}, &buffers.confirmations);
-    return .{ .login_codes = login_codes, .confirmations = confirmations };
+    const login_codes = try outboxRows(conn, .{
+        .sql = outbox_login_codes_sql,
+        .args = .{since},
+        .rows = &buffers.login_codes,
+        .refused = &refused,
+    });
+    const confirmations = try outboxRows(conn, .{
+        .sql = outbox_confirmations_sql,
+        .args = .{},
+        .rows = &buffers.confirmations,
+        .refused = &refused,
+    });
+    return .{
+        .login_codes = login_codes,
+        .confirmations = confirmations,
+        .refused = refused.items,
+    };
 }
 
-fn outboxRows(conn: *pg.Conn, sql: []const u8, args: anytype, rows: []outbox.Row) ![]outbox.Row {
-    var result = try conn.query(sql, args);
+fn outboxRows(conn: *pg.Conn, batch: anytype) ![]outbox.Row {
+    var result = try conn.query(batch.sql, batch.args);
     defer finish(result);
     var rows_count: usize = 0;
-    while (try result.next()) |row| : (rows_count += 1) {
-        // The query's limit is the batch's size.
-        assert(rows_count < rows.len);
-        const outbox_id = try id(state.OutboxId, row, 0, "email_outbox");
-        const at: At = .{ .table = "email_outbox", .id = key(outbox_id) };
-        rows[rows_count] = .{
-            .id = outbox_id,
-            .kind = try row.get(state.EmailKind, 1),
-            .attempts = try attempts(row, 2, at),
-            .sent = try row.get(bool, 3),
-            .created_at = try timestamp(row, 4, at, "created_at"),
+    // Each pass reads one row, and the query's limit is the batch's size: each row is loaded
+    // or refused, and `refused` holds both batches.
+    while (try result.next()) |row| {
+        assert(rows_count < batch.rows.len);
+        const loaded = outboxRow(row) catch |err| switch (err) {
+            error.StoredRowInvalid => {
+                // Read on this thread right after the loader set it: see `last_invalid`.
+                const found = check.lastInvalid();
+                batch.refused.appendAssumeCapacity(.{
+                    .id = @fromBackingInt(found.id),
+                    .column = found.column,
+                });
+                continue;
+            },
+            else => return err,
         };
+        batch.rows[rows_count] = loaded;
+        rows_count += 1;
     }
-    return rows[0..rows_count];
+    return batch.rows[0..rows_count];
+}
+
+fn outboxRow(row: pg.Row) !outbox.Row {
+    const outbox_id = try id(state.OutboxId, row, 0, "email_outbox");
+    const at: At = .{ .table = "email_outbox", .id = key(outbox_id) };
+    return .{
+        .id = outbox_id,
+        .kind = try row.get(state.EmailKind, 1),
+        .attempts = try attempts(row, 2, at),
+        .sent = try row.get(bool, 3),
+        .created_at = try timestamp(row, 4, at, "created_at"),
+        .address_held = try row.get(bool, 5),
+        // The queries take rows with attempts left, and setting a row aside spends them.
+        .set_aside = false,
+        .account_refused = try row.get(bool, 6),
+    };
+}
+
+/// Memory `outboxEmail` copies one row's text into.
+pub const EmailBuffers = struct {
+    to: [limits.email_bytes_max]u8,
+    subject: [limits.email_subject_bytes_max]u8,
+    text: [limits.email_text_bytes_max]u8,
+    html: [limits.email_html_bytes_max]u8,
+};
+
+/// One queued email, ready to send, its text in an `EmailBuffers`.
+pub const OutboxEmail = struct {
+    id: state.OutboxId,
+    kind: state.EmailKind,
+    /// Part of the idempotency key, with the id.
+    created_at: Timestamp,
+    to: []const u8,
+    subject: []const u8,
+    text: []const u8,
+    html: []const u8,
+};
+
+const outbox_email_sql =
+    \\select kind, to_email, subject, body_text, body_html, created_at
+    \\from email_outbox where id = $1 and sent_at is null
+;
+
+/// The address, subject and bodies of the unsent row with `outbox_id`, each checked as the
+/// views write them, or null when the row is gone or was sent. It locks nothing.
+pub fn outboxEmail(
+    conn: *pg.Conn,
+    outbox_id: state.OutboxId,
+    buffers: *EmailBuffers,
+) !?OutboxEmail {
+    var found = (try conn.row(outbox_email_sql, .{key(outbox_id)})) orelse return null;
+    errdefer finish(found.result);
+    const at: At = .{ .table = "email_outbox", .id = key(outbox_id) };
+    const to = try found.get([]const u8, 1);
+    if (!check.isEmail(to)) return broken(at, "to_email");
+    const subject = try found.get([]const u8, 2);
+    if (!outbox.isSubject(subject)) return broken(at, "subject");
+    const text = try found.get([]const u8, 3);
+    if (!outbox.isBody(text, limits.email_text_bytes_max)) return broken(at, "body_text");
+    const html = try found.get([]const u8, 4);
+    if (!outbox.isBody(html, limits.email_html_bytes_max)) return broken(at, "body_html");
+    const created_at = try timestamp(found.row, 5, at, "created_at");
+    const email: OutboxEmail = .{
+        .id = outbox_id,
+        .kind = try found.get(state.EmailKind, 0),
+        .created_at = created_at,
+        .to = copy(&buffers.to, to),
+        .subject = copy(&buffers.subject, subject),
+        .text = copy(&buffers.text, text),
+        .html = copy(&buffers.html, html),
+    };
+    try found.deinit();
+    return email;
+}
+
+/// `text`, which its check bounded to `buffer`'s length, copied into it.
+fn copy(buffer: []u8, text: []const u8) []const u8 {
+    assert(text.len <= buffer.len);
+    @memcpy(buffer[0..text.len], text);
+    return buffer[0..text.len];
+}
+
+/// Any number, the same in every binary, unlike `migrate.zig`'s and the import's keys. The
+/// send locks take the two-key form, whose keys never meet a one-key lock's.
+pub const outbox_lock_key: i64 = 0x7765_6464_696e_6733; // "wedding3"
+
+/// Tries to take the session-level advisory lock that lets one outbox worker tick at a time,
+/// across every server process, and returns whether it did. It never waits, and only the
+/// worker takes it, before anything else, so it cannot deadlock. It outlives transactions,
+/// so the worker holds it across a send without holding one: give it back with
+/// `releaseOutboxLock` before the connection goes back to the pool.
+pub fn tryOutboxLock(conn: *pg.Conn) !bool {
+    assert(conn._state == .idle);
+    var found = (try conn.row("select pg_try_advisory_lock($1)", .{outbox_lock_key})).?;
+    errdefer finish(found.result);
+    const taken = try found.get(bool, 0);
+    try found.deinit();
+    return taken;
+}
+
+/// Releases `tryOutboxLock`'s lock. When the connection cannot run the unlock, or the unlock
+/// does not report the lock released, the connection is marked failed, so the pool closes it
+/// instead of keeping it, and the session's end releases the lock. A lock kept on a pooled
+/// connection would keep every worker out while the server looked healthy.
+pub fn releaseOutboxLock(conn: *pg.Conn) void {
+    if (conn._state != .idle) {
+        conn._state = .fail;
+        return;
+    }
+    const released = unlockOutbox(conn) catch |err| released: {
+        std.log.warn("outbox: releasing the worker's lock failed: {t}", .{err});
+        break :released false;
+    };
+    if (!released) conn._state = .fail;
+}
+
+fn unlockOutbox(conn: *pg.Conn) !bool {
+    var found = (try conn.row("select pg_advisory_unlock($1)", .{outbox_lock_key})).?;
+    errdefer finish(found.result);
+    const released = try found.get(bool, 0);
+    try found.deinit();
+    return released;
 }
 
 const sent_today_sql =
@@ -832,6 +977,95 @@ pub fn sentToday(conn: *pg.Conn, now: Timestamp) !outbox.SentToday {
     try found.deinit();
     assert(result.confirmations <= result.all);
     return result;
+}
+
+// `wedding retry-email`.
+
+/// Takes the outbox's lock as a transaction-level lock, waiting for it. A worker holds the
+/// same key as a session-level lock across its whole tick, the send included, so this waits
+/// for a tick that is sending to record what came of it, and no worker ticks until the
+/// transaction ends. It is taken first, before any row, as the worker takes it.
+pub fn lockOutbox(conn: *pg.Conn) !void {
+    assert(holdsLocks(conn));
+    var found = (try conn.row("select pg_advisory_xact_lock($1)", .{outbox_lock_key})).?;
+    try found.deinit();
+}
+
+// The first seven columns are the batches', so `outboxRow` reads them.
+const retry_columns = std.fmt.comptimePrint(
+    \\select id, kind, attempts, sent_at is not null, created_at,
+    \\  exists (select 1 from guests g where g.email = o.to_email),
+    \\  starts_with(last_error, '{s}'), last_error, to_email, subject, body_text, body_html
+    \\from email_outbox o
+, .{outbox.account_refused_prefix});
+const retry_row_sql: Lockable = .init(retry_columns ++ "\nwhere id = $1", "for update of o");
+const failed_rows_sql: Lockable = .init(std.fmt.comptimePrint(retry_columns ++
+    \\
+    \\where sent_at is null and attempts >= {d} and not starts_with(last_error, '{s}')
+    \\  and (kind <> 'login_code' or created_at > $1)
+    \\  and exists (select 1 from guests g where g.email = o.to_email)
+    \\order by id
+    \\limit {d}
+, .{
+    limits.outbox_attempts_max,
+    outbox.set_aside_prefix,
+    limits.outbox_retry_rows_max + 1,
+}), "for update of o");
+
+/// The row with `outbox_id`, sent or not, for `outbox.decideRetry`, or null when there is none.
+/// Every value the worker's loaders check is checked, the text it would send included, so a
+/// row that loads is one the worker can send. With `.change` it takes `lockOutbox` first and
+/// locks the row.
+pub fn retryRow(conn: *pg.Conn, outbox_id: state.OutboxId, intent: Intent) !?outbox.Row {
+    if (intent == .change) try lockOutbox(conn);
+    var found = (try conn.row(retry_row_sql.sql(conn, intent), .{key(outbox_id)})) orelse
+        return null;
+    errdefer finish(found.result);
+    const loaded = try retryRowAt(found.row);
+    try found.deinit();
+    return loaded;
+}
+
+/// The oldest failed rows `outbox.decideRetry` would queue at `now`: unsent, their attempts
+/// spent, not set aside, with an address a guest has, and, for a login code, within its
+/// lifetime. At most `limits.outbox_retry_rows_max` of them and one more, so the caller can
+/// tell there are more. The query leaves out only rows core refuses, so a run is never filled
+/// with rows it cannot queue, and core still decides each row it returns. With `.change` it
+/// takes `lockOutbox` first and locks the rows.
+pub fn failedRows(
+    conn: *pg.Conn,
+    rows: *[limits.outbox_retry_rows_max + 1]outbox.Row,
+    now: Timestamp,
+    intent: Intent,
+) ![]outbox.Row {
+    if (intent == .change) try lockOutbox(conn);
+    const since = us(outbox.loginCodesSince(now));
+    var result = try conn.query(failed_rows_sql.sql(conn, intent), .{since});
+    defer finish(result);
+    var rows_count: usize = 0;
+    // The query's limit is the buffer's length.
+    while (try result.next()) |row| : (rows_count += 1) {
+        assert(rows_count < rows.len);
+        rows[rows_count] = try retryRowAt(row);
+    }
+    return rows[0..rows_count];
+}
+
+fn retryRowAt(row: pg.Row) !outbox.Row {
+    var loaded = try outboxRow(row);
+    const at: At = .{ .table = "email_outbox", .id = key(loaded.id) };
+    // Core never writes more; a retry's action asserts it.
+    if (loaded.attempts > limits.outbox_attempts_max) return broken(at, "attempts");
+    const last_error = try row.get([]const u8, 7);
+    if (!outbox.isLastError(last_error)) return broken(at, "last_error");
+    if (!check.isEmail(try row.get([]const u8, 8))) return broken(at, "to_email");
+    if (!outbox.isSubject(try row.get([]const u8, 9))) return broken(at, "subject");
+    const text = try row.get([]const u8, 10);
+    if (!outbox.isBody(text, limits.email_text_bytes_max)) return broken(at, "body_text");
+    const html = try row.get([]const u8, 11);
+    if (!outbox.isBody(html, limits.email_html_bytes_max)) return broken(at, "body_html");
+    loaded.set_aside = outbox.isSetAside(last_error);
+    return loaded;
 }
 
 // Values, read by column. Each checks what `apply.zig` asserted before writing it, and returns

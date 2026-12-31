@@ -10,8 +10,9 @@
 //! no email, and none of the sessions, codes or outbox rows the run made. It puts the party
 //! back too: its listed guests' answers, its message, when it last answered, and its
 //! plus-ones. A plus-one added and removed still advances the guests' id sequence. The
-//! server's log is left in `.dev/smoke-server.log`, which it checks holds no token, email,
-//! code, cookie, message or name. A run killed part-way, such as by Ctrl-C, puts nothing back,
+//! server's log is left in `.dev/smoke-server.log`, which it checks holds no token, cookie,
+//! message or name, and the email and code only on the lines `MAILER=log` prints, which hold
+//! the code the outbox worker sent. A run killed part-way, such as by Ctrl-C, puts nothing back,
 //! so its email, sessions, answers and plus-ones stay in the database until `wedding dev-db
 //! reset`.
 
@@ -359,6 +360,9 @@ const Smoke = struct {
         smoke.step = "reading the code from email_outbox";
         try smoke.readCode();
 
+        smoke.step = "waiting for the outbox worker to send the code";
+        try smoke.waitForSentCode();
+
         smoke.step = "entering the code";
         var code_form_buffer: [160]u8 = undefined;
         const code_form = try std.fmt.bufPrint(&code_form_buffer, "{s}&code={s}", .{
@@ -521,6 +525,25 @@ const Smoke = struct {
         return error.ServerDidNotStart;
     }
 
+    /// The worker sends a row within its idle interval of its being queued; this waits two.
+    fn waitForSentCode(smoke: *Smoke) !void {
+        const polls = 2 * core.limits.outbox_idle_ms / start_poll_ms;
+        for (0..polls) |_| {
+            var row = (try smoke.conn.row(
+                \\select sent_at is not null from email_outbox
+                \\where kind = 'login_code' and to_email = $1 order by id desc limit 1
+            , .{smoke.guest.email})) orelse return error.NoCodeQueued;
+            const sent = row.get(bool, 0) catch |err| {
+                row.deinit() catch |deinit_err| std.log.err("smoke: row: {t}", .{deinit_err});
+                return err;
+            };
+            try row.deinit();
+            if (sent) return;
+            try smoke.io.sleep(.fromMilliseconds(start_poll_ms), .awake);
+        }
+        return error.CodeNeverSent;
+    }
+
     fn readCode(smoke: *Smoke) !void {
         var row = (try smoke.conn.row(
             \\select body_text from email_outbox
@@ -638,30 +661,51 @@ fn expect(ok: bool) !void {
 }
 
 /// The server's log holds the method, the route, the status, the time and the guest of each
-/// request, and none of the run's secrets.
+/// request, and a line for each send of the outbox worker, and none of the run's secrets. The
+/// exception is `MAILER=log`'s own lines, each starting `mailer: `, which are the emails
+/// themselves, the address and the code included: they are checked to hold the code, so the
+/// worker sent it, and nothing else the run used.
 fn checkLog(context: Context, smoke: *const Smoke) !bool {
     var buffer: [log_bytes_max]u8 = undefined;
     const log = try std.Io.Dir.cwd().readFile(context.io, log_path, &buffer);
     const secrets = [_][]const u8{
         &smoke.guest.token,
-        smoke.guest.email,
-        &smoke.code,
         &smoke.first_cookie,
         &smoke.second_cookie,
         smoke.guest.message,
         smoke.guest.plus_one_name,
+        // Allowed only on the mailer's lines.
+        smoke.guest.email,
+        &smoke.code,
     };
-    for (secrets) |secret| {
-        if (std.mem.indexOf(u8, log, secret) == null) continue;
-        try context.w.print("smoke: {s} holds a secret the run used\n", .{log_path});
+    const mailer_allows = 2;
+    var code_mailed = false;
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    // Each pass reads one line of the log, which `log_bytes_max` bounds.
+    while (lines.next()) |line| {
+        const mailer = std.mem.startsWith(u8, line, "mailer: ");
+        const checked = if (mailer) secrets[0 .. secrets.len - mailer_allows] else &secrets;
+        for (checked) |secret| {
+            if (std.mem.indexOf(u8, line, secret) == null) continue;
+            try context.w.print("smoke: {s} holds a secret the run used\n", .{log_path});
+            return false;
+        }
+        if (mailer and std.mem.indexOf(u8, line, &smoke.code) != null) code_mailed = true;
+    }
+    const expected = [_]struct { text: []const u8, missing: []const u8 }{
+        .{ .text = "POST /login/code 303 ", .missing = "no line for the code's request" },
+        .{ .text = "kind=login_code attempt=1 result=sent", .missing = "no line for the send" },
+    };
+    for (expected) |line| {
+        if (std.mem.indexOf(u8, log, line.text) != null) continue;
+        try context.w.print("smoke: {s} has {s}\n", .{ log_path, line.missing });
         return false;
     }
-    if (std.mem.indexOf(u8, log, "POST /login/code 303 ") == null) {
-        try context.w.print("smoke: {s} has no line for the code's request\n", .{log_path});
+    if (!code_mailed) {
+        try context.w.print("smoke: {s} has no MAILER=log line holding the code\n", .{log_path});
         return false;
     }
-    try context.w.print("smoke: {s} holds no token, email, code, cookie, message or name\n", .{
-        log_path,
-    });
+    try context.w.print("smoke: {s} holds no token, cookie, message or name, and the email " ++
+        "and code only on MAILER=log's lines\n", .{log_path});
     return true;
 }

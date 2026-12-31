@@ -374,21 +374,40 @@ pub fn writeOutbox(session: *env.Session, w: *std.Io.Writer, now: Timestamp) any
     var rows = try reports.unsentRows(conn);
     defer rows.deinit();
     var shown_count: u32 = 0;
+    var failed_count: u32 = 0;
+    var refused_count: u32 = 0;
     while (try rows.next()) |row| : (shown_count += 1) {
-        try w.print("  - #{d} {t} to {s}, queued {f}: {t} after {d} attempts", .{
+        try w.print("  - #{d} {t} to {s}, queued {f}: ", .{
             @backingInt(row.row.id),
             row.row.kind,
             row.to_email,
             EventTime{ .at = row.row.created_at },
-            core.outbox.status(row.row, now),
-            row.row.attempts,
         });
-        if (row.last_error.len > 0) try w.print("; last error: {s}", .{row.last_error});
+        const shown = core.outbox.status(row.row, now);
+        failed_count += @intFromBool(shown == .failed);
+        refused_count += @intFromBool(shown == .account_refused);
+        // A row set aside used no attempts on the provider, so it shows why, not a count.
+        if (shown == .set_aside) {
+            // The worker writes the reason when it reaches the row; until then, it is this.
+            const unwritten = core.outbox.set_aside_prefix ++ "no guest has this address now";
+            try w.writeAll(if (row.row.set_aside) row.last_error else unwritten);
+        } else {
+            try w.print("{t} after {d} attempts", .{ shown, row.row.attempts });
+            if (row.last_error.len > 0) try w.print("; last error: {s}", .{row.last_error});
+        }
         try w.writeByte('\n');
     }
     if (shown_count < unsent_count) {
         try w.print("  and {d} more, newer.\n", .{unsent_count - shown_count});
     }
+    const name = session.environment.name;
+    if (failed_count > 0) try w.print("Failed rows are never tried again on their own. Once " ++
+        "what failed is fixed, wedding retry-email {t} <id> queues one again, and " ++
+        "wedding retry-email {t} failed queues every one.\n", .{ name, name });
+    if (refused_count > 0) try w.print("The provider refuses the account, not the emails: a " ++
+        "wrong or revoked RESEND_API_KEY (401), a sender or domain Resend has not verified " ++
+        "(403), or its rate limit or quota (429). No attempt is used; each is sent once the " ++
+        "account is fixed, with no command.\n", .{});
     return true;
 }
 

@@ -10,6 +10,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const limits = @import("limits.zig");
+const outbox = @import("outbox.zig");
 const state = @import("state.zig");
 const time = @import("time.zig");
 const token = @import("token.zig");
@@ -65,6 +66,29 @@ pub const Action = union(enum) {
         code: ?token.LoginCode,
         at: Timestamp,
     },
+
+    // The outbox worker. Each changes a row that is still unsent.
+
+    /// Counts one attempt, before the send: the row's `attempts` becomes one more than
+    /// `attempts`, the count the worker loaded, and changes only while it is still that.
+    claim_email: struct { email: state.OutboxId, attempts: u32 },
+    /// Sets `sent_at` and `provider_id`, and clears `last_error`.
+    mark_email_sent: struct { email: state.OutboxId, provider_id: []const u8, at: Timestamp },
+    /// Sets `last_error` after a send that failed; the claim counted the attempt.
+    record_email_failure: struct { email: state.OutboxId, last_error: []const u8 },
+    /// Gives the row its last attempt, so the worker never tries it again, and a `last_error`
+    /// saying why, as `outbox.writeSetAside` writes it.
+    set_aside_email: struct { email: state.OutboxId, reason: outbox.Reason },
+    /// Gives back the attempt the claim counted, after a send the provider refused for the
+    /// account, and sets `last_error` as `outbox.writeAccountRefusal` writes it from `text`.
+    /// It changes the row only while its `attempts` is still `attempts`, the claim's count.
+    record_account_refusal: struct { email: state.OutboxId, attempts: u32, text: []const u8 },
+
+    // `wedding retry-email`.
+
+    /// Sets `attempts` back to 0 and clears `last_error`, so the worker sends the row again. It
+    /// changes the row only while its `attempts` is still `attempts`, the count loaded.
+    retry_email: struct { email: state.OutboxId, attempts: u32 },
 
     // RSVPs.
 

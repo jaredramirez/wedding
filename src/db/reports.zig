@@ -389,8 +389,9 @@ pub const OutboxRow = struct {
 };
 
 const unsent_rows_sql = std.fmt.comptimePrint(
-    \\select id, kind, attempts, created_at, to_email, last_error
-    \\from email_outbox
+    \\select id, kind, attempts, created_at, to_email, last_error,
+    \\  exists (select 1 from guests g where g.email = o.to_email)
+    \\from email_outbox o
     \\where sent_at is null
     \\order by id
     \\limit {d}
@@ -408,6 +409,8 @@ pub fn unsentRows(conn: *pg.Conn) !OutboxRows {
 fn readOutboxRow(row: pg.Row) !OutboxRow {
     const outbox_id = try id(state.OutboxId, row, 0, "email_outbox");
     const at: At = .{ .table = "email_outbox", .id = key(outbox_id) };
+    // The command prints it, so a hand edit may not put a terminal's escape in it.
+    const last_error = try text(row, 5, core.outbox.isLastError, at, "last_error");
     return .{
         .row = .{
             .id = outbox_id,
@@ -415,9 +418,12 @@ fn readOutboxRow(row: pg.Row) !OutboxRow {
             .attempts = try load.attempts(row, 2, at),
             .sent = false,
             .created_at = try load.timestamp(row, 3, at, "created_at"),
+            .address_held = try row.get(bool, 6),
+            .set_aside = core.outbox.isSetAside(last_error),
+            .account_refused = core.outbox.isAccountRefused(last_error),
         },
         .to_email = try text(row, 4, check.isEmail, at, "to_email"),
-        .last_error = try row.get([]const u8, 5),
+        .last_error = last_error,
     };
 }
 

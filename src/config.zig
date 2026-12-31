@@ -3,7 +3,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const origin = @import("core").origin;
+const core = @import("core");
+const email_address = core.email_address;
+const limits = core.limits;
+const origin = core.origin;
 
 pub const Config = struct {
     database_url: []const u8,
@@ -66,8 +69,67 @@ pub fn parse(env: *const std.process.Environ.Map, problem: *Problem) error{Inval
         ),
         .cookie_secure = try optionalBool(env, "COOKIE_SECURE", true, problem),
     };
-    if (resend) assert(config.resend_api_key != null and config.email_from != null);
+    // The outbox keeps `outbox_login_code_reserve` sends a day for login codes, so a cap at or
+    // below it would never send a confirmation. 0 is refused with the rest: a cap that sends
+    // nothing leaves a server that looks healthy and lets no guest sign in.
+    if (config.email_daily_cap <= limits.outbox_login_code_reserve) return fail(problem, .{
+        .variable = "EMAIL_DAILY_CAP",
+        .reason = std.fmt.comptimePrint("must be more than {d}, the sends a day kept for " ++
+            "login codes, or no confirmation is ever sent", .{limits.outbox_login_code_reserve}),
+    });
+    if (resend) {
+        try checkApiKey(config.resend_api_key.?, problem);
+        try checkEmailFrom(config.email_from.?, problem);
+    }
+    // `MAILER=log` prints each login code to standard output, so it is for development, which
+    // is where cookies go without `Secure`. The server also refuses it in a release build.
+    if (mailer == .log and config.cookie_secure) return fail(problem, .{
+        .variable = "MAILER",
+        .reason = "is log, which prints login codes, and COOKIE_SECURE is true; " ++
+            "use MAILER=resend, or COOKIE_SECURE=false in development",
+    });
     return config;
+}
+
+/// Sent in the `Authorization` header, so a byte that could end the header is refused.
+fn checkApiKey(key: []const u8, problem: *Problem) error{Invalid}!void {
+    if (!isApiKey(key)) return fail(problem, .{
+        .variable = "RESEND_API_KEY",
+        .reason = "must be at most 128 printable characters with no space",
+    });
+}
+
+/// Printable ASCII, no space, at most `resend_api_key_bytes_max`, as Resend's keys are.
+pub fn isApiKey(key: []const u8) bool {
+    if (key.len == 0 or key.len > limits.resend_api_key_bytes_max) return false;
+    for (key) |c| if (c <= ' ' or c > '~') return false;
+    return true;
+}
+
+fn checkEmailFrom(from: []const u8, problem: *Problem) error{Invalid}!void {
+    if (!isEmailFrom(from)) return fail(problem, .{
+        .variable = "EMAIL_FROM",
+        .reason = "must be an address, or a name and <address>, on one line",
+    });
+}
+
+/// `hello@example.com` or `Ana & Luis <hello@example.com>`, at most `email_from_bytes_max`:
+/// UTF-8 with no control character, so no header Resend builds from it can be split, an
+/// address `email_address` accepts, and a name with no `<`, `>` or `"`.
+pub fn isEmailFrom(from: []const u8) bool {
+    if (from.len == 0 or from.len > limits.email_from_bytes_max) return false;
+    if (!std.unicode.utf8ValidateSlice(from)) return false;
+    for (from) |c| if (c < ' ' or c == 0x7f) return false;
+    const open = std.mem.findScalar(u8, from, '<') orelse return isAddress(from);
+    if (from[from.len - 1] != '>') return false;
+    const name = std.mem.trimEnd(u8, from[0..open], " ");
+    if (name.len == 0 or name.len != open - 1) return false;
+    for (name) |c| if (c == '<' or c == '>' or c == '"') return false;
+    return isAddress(from[open + 1 .. from.len - 1]);
+}
+
+fn isAddress(text: []const u8) bool {
+    return email_address.normalize(text) == .address;
 }
 
 /// Reads only what the operator commands use, `DATABASE_URL` and `DATABASE_CA_FILE`, so `wedding`
@@ -190,11 +252,12 @@ fn testEnv(pairs: []const [2][]const u8) !std.process.Environ.Map {
     return env;
 }
 
-test "parse fills defaults when only the required variables are set" {
+test "parse fills defaults when only the required variables and COOKIE_SECURE=false are set" {
     var env = try testEnv(&.{
         .{ "DATABASE_URL", "postgresql://localhost/wedding?sslmode=disable" },
         .{ "BASE_URL", "https://wedding.example.com" },
         .{ "SECRET_KEY", secret_key_test },
+        .{ "COOKIE_SECURE", "false" },
     });
     defer env.deinit();
     var problem: Problem = undefined;
@@ -202,7 +265,7 @@ test "parse fills defaults when only the required variables are set" {
     try std.testing.expectEqual(8080, config.listen_port);
     try std.testing.expectEqual(Config.Mailer.log, config.mailer);
     try std.testing.expectEqual(100, config.email_daily_cap);
-    try std.testing.expect(config.cookie_secure);
+    try std.testing.expect(!config.cookie_secure);
     try std.testing.expectEqual(null, config.database_ca_file);
     try std.testing.expectEqual(null, config.resend_api_key);
 }
@@ -272,6 +335,7 @@ test "parse refuses a BASE_URL a browser would not send as its Origin" {
         try std.testing.expectEqualStrings("BASE_URL", problem.variable);
     }
     try env.put("BASE_URL", "http://localhost:8080");
+    try env.put("COOKIE_SECURE", "false");
     _ = try parse(&env, &problem);
 }
 
@@ -294,4 +358,90 @@ test "the operator commands need only DATABASE_URL" {
     defer empty.deinit();
     try std.testing.expectError(error.Invalid, parseForCommands(&empty, &problem));
     try std.testing.expectEqualStrings("DATABASE_URL", problem.variable);
+}
+
+test "MAILER=log, the default, is refused while COOKIE_SECURE is true, its default" {
+    var env = try testEnv(&.{
+        .{ "DATABASE_URL", "postgresql://localhost/wedding" },
+        .{ "BASE_URL", "https://wedding.example.com" },
+        .{ "SECRET_KEY", secret_key_test },
+    });
+    defer env.deinit();
+    var problem: Problem = undefined;
+    try std.testing.expectError(error.Invalid, parse(&env, &problem));
+    try std.testing.expectEqualStrings("MAILER", problem.variable);
+    try env.put("MAILER", "log");
+    try env.put("COOKIE_SECURE", "true");
+    try std.testing.expectError(error.Invalid, parse(&env, &problem));
+    try std.testing.expectEqualStrings("MAILER", problem.variable);
+    // Resend with Secure cookies is production, and starts.
+    try env.put("MAILER", "resend");
+    try env.put("RESEND_API_KEY", "re_123abc");
+    try env.put("EMAIL_FROM", "Ana & Luis <hello@example.com>");
+    const config = try parse(&env, &problem);
+    try std.testing.expectEqualStrings("re_123abc", config.resend_api_key.?);
+}
+
+test "RESEND_API_KEY and EMAIL_FROM refuse what could split a header, and lengths past limits" {
+    var env = try testEnv(&.{
+        .{ "DATABASE_URL", "postgresql://localhost/wedding" },
+        .{ "BASE_URL", "https://wedding.example.com" },
+        .{ "SECRET_KEY", secret_key_test },
+        .{ "MAILER", "resend" },
+        .{ "EMAIL_FROM", "hello@example.com" },
+    });
+    defer env.deinit();
+    var problem: Problem = undefined;
+    const bad_keys = [_][]const u8{ "re_1\r\nX-Evil: 1", "re 1", "re_1\x7f" };
+    for (bad_keys) |key| {
+        try env.put("RESEND_API_KEY", key);
+        try std.testing.expectError(error.Invalid, parse(&env, &problem));
+        try std.testing.expectEqualStrings("RESEND_API_KEY", problem.variable);
+    }
+    const longest: [limits.resend_api_key_bytes_max + 1]u8 = @splat('k');
+    try std.testing.expect(isApiKey(longest[0 .. longest.len - 1]));
+    try std.testing.expect(!isApiKey(&longest));
+    try env.put("RESEND_API_KEY", "re_1");
+
+    const bad_froms = [_][]const u8{
+        "hello@example.com\r\nBcc: x@example.com",
+        "Ana <hello@example.com",
+        "<hello@example.com>",
+        "Ana  <hello@example.com>",
+        "A\"na <hello@example.com>",
+        "Ana <a..b@example.com>",
+        "Ana <hello@example.com> x",
+        "hello",
+    };
+    for (bad_froms) |from| {
+        try env.put("EMAIL_FROM", from);
+        try std.testing.expectError(error.Invalid, parse(&env, &problem));
+        try std.testing.expectEqualStrings("EMAIL_FROM", problem.variable);
+    }
+    try std.testing.expect(isEmailFrom("Ana & Luis <hello@example.com>"));
+    try std.testing.expect(isEmailFrom("Ána y Luis <hello@example.com>"));
+    const address = "hello@example.com";
+    const fits: [limits.email_from_bytes_max - address.len - 3]u8 = @splat('n');
+    try std.testing.expect(isEmailFrom(fits ++ " <" ++ address ++ ">"));
+    try std.testing.expect(!isEmailFrom(fits ++ "n <" ++ address ++ ">"));
+}
+
+test "EMAIL_DAILY_CAP at or below the sends kept for login codes is refused, 0 included" {
+    var env = try testEnv(&.{
+        .{ "DATABASE_URL", "postgresql://localhost/wedding" },
+        .{ "BASE_URL", "http://localhost:8080" },
+        .{ "SECRET_KEY", secret_key_test },
+        .{ "COOKIE_SECURE", "false" },
+    });
+    defer env.deinit();
+    var problem: Problem = undefined;
+    var text: [16]u8 = undefined;
+    const reserve = limits.outbox_login_code_reserve;
+    for ([_]u32{ 0, 1, reserve }) |cap| {
+        try env.put("EMAIL_DAILY_CAP", try std.fmt.bufPrint(&text, "{d}", .{cap}));
+        try std.testing.expectError(error.Invalid, parse(&env, &problem));
+        try std.testing.expectEqualStrings("EMAIL_DAILY_CAP", problem.variable);
+    }
+    try env.put("EMAIL_DAILY_CAP", try std.fmt.bufPrint(&text, "{d}", .{reserve + 1}));
+    try std.testing.expectEqual(reserve + 1, (try parse(&env, &problem)).email_daily_cap);
 }

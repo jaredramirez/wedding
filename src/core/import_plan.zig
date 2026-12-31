@@ -1073,6 +1073,12 @@ fn expectNoDeletes(taken: []const Action) !void {
         .set_round_dates,
         .mark_invite_sent,
         .clear_invite_sent,
+        .claim_email,
+        .mark_email_sent,
+        .record_email_failure,
+        .set_aside_email,
+        .record_account_refusal,
+        .retry_email,
         => return error.TestUnexpectedAction,
     };
 }

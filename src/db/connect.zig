@@ -135,7 +135,7 @@ pub fn open(
 ) !pg.Conn {
     refusal.message_len = 0;
     var parameters = try sessionParameters(gpa, connection.program);
-    defer if (parameters) |*found| found.deinit();
+    defer parameters.deinit();
     var conn = pg.Conn.open(io, gpa, connection.connect) catch |err| {
         refusal.err = err;
         return err;
@@ -169,7 +169,7 @@ pub fn openPool(io: std.Io, gpa: std.mem.Allocator, connection: Options) !*pg.Po
     assert(connection.program == .@"wedding-server");
     var parameters = try sessionParameters(gpa, connection.program);
     // `Pool.init` copies the parameters, as it copies every string it keeps.
-    defer if (parameters) |*found| found.deinit();
+    defer parameters.deinit();
     var pool_options = poolOptions(connection);
     pool_options.auth.startup_parameters = parameters;
     return pg.Pool.init(io, gpa, pool_options);
@@ -208,25 +208,56 @@ fn poolOptions(connection: Options) pg.Pool.Opts {
     };
 }
 
-/// Settings Postgres applies to each session, sent when it starts. The server's end a slow
-/// statement, a lock wait or a forgotten transaction with an error, so no handler waits on
-/// one. `wedding-release` and `wedding` set none, so a migration waits for the server's short
-/// transactions rather than failing half a deploy, and the operator commands run attended.
-/// Their socket timeout still ends a statement, or a wait for another migrator's lock, on
-/// which the server sends nothing for `database_command_socket_timeout_ms_max`.
-fn sessionParameters(
-    gpa: std.mem.Allocator,
-    program: Program,
-) !?std.StringHashMap([]const u8) {
-    switch (program) {
-        .@"wedding-release", .wedding => return null,
-        .@"wedding-server" => {},
-    }
+/// Settings Postgres applies to each session, sent when it starts. Every program's session
+/// ends once its client has vanished without a close, as behind a network that drops every
+/// packet, within `database_vanished_client_ms_max`, or that and one
+/// `database_connection_check_ms` while a statement runs, so no lock it held, an advisory
+/// lock included, outlasts it. That bounds each session, not a chain of them: two
+/// `wedding-release migrate` runs from one dead host, the second waiting on the first's lock,
+/// let it go after about two minutes, since the second is granted the lock when the first
+/// ends and its answer starts a fresh `tcp_user_timeout`. The worker only tries its lock, so
+/// it is never such a waiter. Any role may set these at a session's start (their context is
+/// `user`), and a value Postgres refuses fails the login with its message. Over a Unix socket
+/// Postgres ignores them, and on macOS it takes `tcp_user_timeout` without an error and
+/// cannot apply it, so the bound is Linux's, where production's Postgres runs.
+///
+/// The server's sessions also end a slow statement, a lock wait or a forgotten transaction
+/// with an error, so no handler waits on one. `wedding-release` and `wedding` set none of
+/// those, so a migration waits for the server's short transactions rather than failing half a
+/// deploy, and the operator commands run attended. Their socket timeout still ends a
+/// statement, or a wait for another migrator's lock, on which the server sends nothing for
+/// `database_command_socket_timeout_ms_max`.
+fn sessionParameters(gpa: std.mem.Allocator, program: Program) !std.StringHashMap([]const u8) {
     var parameters: std.StringHashMap([]const u8) = .init(gpa);
     errdefer parameters.deinit();
-    try parameters.ensureTotalCapacity(3);
+    try parameters.ensureTotalCapacity(8);
     const ms = "{d}ms";
     const print = std.fmt.comptimePrint;
+    const s = "{d}s";
+    parameters.putAssumeCapacity(
+        "tcp_keepalives_idle",
+        print(s, .{limits.database_keepalive_idle_seconds}),
+    );
+    parameters.putAssumeCapacity(
+        "tcp_keepalives_interval",
+        print(s, .{limits.database_keepalive_interval_seconds}),
+    );
+    parameters.putAssumeCapacity(
+        "tcp_keepalives_count",
+        print("{d}", .{limits.database_keepalive_probes_max}),
+    );
+    parameters.putAssumeCapacity(
+        "tcp_user_timeout",
+        print(ms, .{limits.database_vanished_client_ms_max}),
+    );
+    parameters.putAssumeCapacity(
+        "client_connection_check_interval",
+        print(ms, .{limits.database_connection_check_ms}),
+    );
+    switch (program) {
+        .@"wedding-release", .wedding => return parameters,
+        .@"wedding-server" => {},
+    }
     const statement_ms = limits.database_statement_timeout_ms_max;
     parameters.putAssumeCapacity("statement_timeout", print(ms, .{statement_ms}));
     parameters.putAssumeCapacity("lock_timeout", print(ms, .{limits.database_lock_timeout_ms_max}));

@@ -362,6 +362,16 @@ fn running(gpa: std.mem.Allocator, session: Session) !Running {
     var refusal: db.connect.Refusal = undefined;
     var conn = db.connect.open(context.io, gpa, options, &refusal) catch |err| switch (err) {
         error.ConnectionRefused => return .nothing,
+        // Postgres answered and refused the login, as for a session parameter it will not
+        // take, so whose cluster it is stays unknown; its message is the reason.
+        error.PG => {
+            try context.w.print("dev-db: the server on {s}:{d} refused the login: {s}\n", .{
+                host_name,
+                session.target.port,
+                refusal.message[0..refusal.message_len],
+            });
+            return .another_server;
+        },
         else => {
             try context.w.print("dev-db: something answers on {s}:{d}, and not as the " ++
                 "cluster in {s}: {f}\n", .{

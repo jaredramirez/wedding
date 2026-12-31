@@ -11,6 +11,7 @@
 //! they found it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const pg = @import("pg");
 const core = @import("core");
@@ -547,9 +548,10 @@ fn expectAgreement(
 // After every step every table, and every `agreement_loaders_every` steps every loader on
 // every input the sequence made, must say what the model says.
 
-/// Enough to reach every action. The test takes about a minute, most of `test-db`; comparing
-/// the loaders less often lets a broken window boundary pass it.
-const agreement_sequences_count = 300;
+/// Enough to reach every action from this seed; 300 stopped reaching `update_plus_one` when
+/// the `send_email` step was added. The test takes about a minute and a half, most of
+/// `test-db`; comparing the loaders less often lets a broken window boundary pass it.
+const agreement_sequences_count = 400;
 const agreement_steps_count = 40;
 /// The loaders run after every this many steps, and after the last.
 const agreement_loaders_every = 4;
@@ -834,11 +836,12 @@ fn expectOutboxMatches(conn: *pg.Conn, model: *const core.model.Model) !void {
         const requested_ip = try row.get([]const u8, 6);
         try std.testing.expectEqualStrings(expected.requested_ip.slice(), requested_ip);
         try expectInstant(expected.created_at, try row.get(?i64, 7));
-        // Only the outbox worker, in package 6, changes the rest.
-        try std.testing.expectEqual(0, try row.get(i32, 8));
-        try std.testing.expectEqualStrings("", try row.get([]const u8, 9));
-        try std.testing.expectEqualStrings("", try row.get([]const u8, 10));
-        try std.testing.expectEqual(null, try row.get(?i64, 11));
+        // What the worker's `send_email` steps wrote.
+        try std.testing.expectEqual(@as(i32, @intCast(expected.attempts)), try row.get(i32, 8));
+        try std.testing.expectEqualStrings(expected.last_error.slice(), try row.get([]const u8, 9));
+        const provider_id = try row.get([]const u8, 10);
+        try std.testing.expectEqualStrings(expected.provider_id.slice(), provider_id);
+        try expectInstant(expected.sent_at, try row.get(?i64, 11));
     }
     try std.testing.expectEqual(emails.len, index);
 }
@@ -887,6 +890,11 @@ fn expectLoadersMatch(
     try expectPartyLoadersMatch(conn, model, intent);
     try expectOperatorLoadersMatch(conn, model, intent);
     try expectImportMatches(conn, model, intent);
+    // Every row `wedding retry-email` may load, and an id on either side of them.
+    for (0..model.emails_count + 2) |number| {
+        const id: state.OutboxId = @fromBackingInt(@intCast(number));
+        try std.testing.expectEqualDeep(model.retryRow(id), try load.retryRow(conn, id, intent));
+    }
 }
 
 /// The addresses and IPs a sequence used, each once, and one it did not use.
@@ -1745,6 +1753,49 @@ test "outboxBatch holds outbox_batch_max rows of a kind at most, the oldest" {
     try std.testing.expectEqual(0, batch.login_codes.len);
 }
 
+test "the worker's actions change no row that changed since its worker loaded it" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var conn = try test_db.open();
+    defer conn.deinit();
+    // 1 was claimed once more than its worker saw; 2 was sent, as by a second server whose
+    // worker took the lock while the first's connection was dead.
+    try insertOutboxRow(&conn, .{ .kind = .login_code, .created_at = test_now, .attempts = 1 });
+    var sent: OutboxRow = .{ .kind = .login_code, .created_at = test_now, .sent_at = test_now };
+    sent.attempts = 1;
+    try insertOutboxRow(&conn, sent);
+    const one: state.OutboxId = @fromBackingInt(@intCast(1));
+    const two: state.OutboxId = @fromBackingInt(@intCast(2));
+    const stale = [_]core.actions.Action{
+        .{ .claim_email = .{ .email = one, .attempts = 0 } },
+        .{ .mark_email_sent = .{
+            .email = two,
+            .provider_id = "4ef9a417-02e9-4d39-ad75-9611e0fcc33c",
+            .at = minutesAfter(test_now, 1),
+        } },
+        .{ .record_email_failure = .{ .email = two, .last_error = "resend 500 api_error" } },
+        .{ .set_aside_email = .{ .email = two, .reason = .address_not_held } },
+        // Given back or queued again only at the attempts loaded, and only while unsent.
+        .{ .record_account_refusal = .{ .email = one, .attempts = 2, .text = "resend 401" } },
+        .{ .record_account_refusal = .{ .email = two, .attempts = 1, .text = "resend 401" } },
+        .{ .retry_email = .{ .email = one, .attempts = 0 } },
+        .{ .retry_email = .{ .email = two, .attempts = 1 } },
+    };
+    for (&stale) |action| {
+        const applied = apply.applyAll(&conn, &.{action}, &.{});
+        try std.testing.expectError(error.StoredRowInvalid, applied);
+    }
+    var row = (try conn.row("select (select attempts from email_outbox where id = 1), " ++
+        "provider_id, last_error, sent_at = $1 from email_outbox where id = 2", .{
+        test_now.microseconds(),
+    })).?;
+    defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
+    try std.testing.expectEqual(1, try row.get(i32, 0));
+    try std.testing.expectEqualStrings("", try row.get([]const u8, 1));
+    try std.testing.expectEqualStrings("", try row.get([]const u8, 2));
+    try std.testing.expect(try row.get(bool, 3));
+}
+
 fn expectOutboxIds(expected: []const i64, rows: []const core.outbox.Row) !void {
     try std.testing.expectEqual(expected.len, rows.len);
     for (expected, rows) |id, row| {
@@ -2240,6 +2291,52 @@ test "a server session ends slow statements, lock waits and idle transactions, a
     }
 }
 
+/// What Postgres shows for the settings that end a session whose client vanished.
+fn expectVanishedClientBound(conn: *pg.Conn) !void {
+    const print = std.fmt.comptimePrint;
+    try expectSetting(conn, "tcp_keepalives_idle", print("{d}", .{
+        limits.database_keepalive_idle_seconds,
+    }));
+    try expectSetting(conn, "tcp_keepalives_interval", print("{d}", .{
+        limits.database_keepalive_interval_seconds,
+    }));
+    try expectSetting(conn, "tcp_keepalives_count", print("{d}", .{
+        limits.database_keepalive_probes_max,
+    }));
+    // macOS has no `TCP_USER_TIMEOUT`: Postgres there accepts the setting, logs that the socket
+    // option is not supported, and shows 0, so a Mac's development cluster lacks that part of
+    // the bound. The cluster these tests reach runs on the machine running them.
+    const user_timeout_ms = switch (builtin.os.tag) {
+        .macos => 0,
+        else => limits.database_vanished_client_ms_max,
+    };
+    try expectSetting(conn, "tcp_user_timeout", print("{d}", .{user_timeout_ms}));
+    try expectSetting(conn, "client_connection_check_interval", print("{d}s", .{
+        limits.database_connection_check_ms / std.time.ms_per_s,
+    }));
+}
+
+test "every program's session over TCP ends within a minute once its client has vanished" {
+    comptime assert(limits.database_connection_check_ms % std.time.ms_per_s == 0);
+    const test_db = try TestDb.create(.{ .migrated = false });
+    defer test_db.destroy();
+    for ([_]connect.Program{ .@"wedding-server", .@"wedding-release", .wedding }) |program| {
+        var conn = try openAs(test_db, program);
+        defer conn.deinit();
+        try expectVanishedClientBound(&conn);
+    }
+    // Every connection of the pool, the first one opened at start and those opened later.
+    const pool = try openServerPool(test_db);
+    defer pool.deinit();
+    var pooled: [2]*pg.Conn = undefined;
+    for (&pooled, 0..) |*conn, taken| {
+        errdefer for (pooled[0..taken]) |earlier| pool.release(earlier);
+        conn.* = try connect.acquire(pool);
+    }
+    defer for (pooled) |conn| pool.release(conn);
+    for (pooled) |conn| try expectVanishedClientBound(conn);
+}
+
 test "the server's pool refuses an acquire after the acquire timeout when every connection is out" {
     const test_db = try TestDb.create(.{ .migrated = false });
     defer test_db.destroy();
@@ -2546,6 +2643,8 @@ const StoredLoader = enum {
     invite_guest,
     import,
     outbox_batch,
+    outbox_email,
+    retry_row,
     round_counts,
     guest_rows,
     unclaimed,
@@ -2588,8 +2687,21 @@ fn loadStored(conn: *pg.Conn, loader: StoredLoader) !void {
         .outbox_batch => {
             const buffers = try std.testing.allocator.create(load.OutboxBuffers);
             defer std.testing.allocator.destroy(buffers);
-            _ = try load.outboxBatch(conn, buffers, test_now);
+            const batch = try load.outboxBatch(conn, buffers, test_now);
+            // The batch sets a refused row aside instead of failing; the case checks the row and
+            // column it names as any other loader's.
+            if (batch.refused.len > 0) return db_check.invalid(.{
+                .table = "email_outbox",
+                .id = @backingInt(batch.refused[0].id),
+                .column = batch.refused[0].column,
+            });
         },
+        .outbox_email => {
+            const buffers = try std.testing.allocator.create(load.EmailBuffers);
+            defer std.testing.allocator.destroy(buffers);
+            _ = try load.outboxEmail(conn, @fromBackingInt(1), buffers);
+        },
+        .retry_row => _ = try load.retryRow(conn, @fromBackingInt(1), .change),
         else => try loadStoredReport(conn, loader),
     }
 }
@@ -2826,6 +2938,18 @@ const load_cases = [_]StoredCase{
         .loader = .outbox_batch,
         .invalid = .{ .table = "email_outbox", .id = 1, .column = "created_at" },
     },
+    outboxText("to_email", "update email_outbox set to_email = ' ana@example.com'"),
+    // A line break in a subject would start a header in the email Resend builds.
+    outboxText("subject", "update email_outbox set subject = 's' || chr(10) || 'Bcc: x@y.co'"),
+    outboxText("body_text", "update email_outbox set body_text = 't' || chr(1)"),
+    outboxText("body_html", "update email_outbox set body_html = repeat('h', 8193)"),
+    outboxText("created_at", "update email_outbox set created_at = 'infinity'"),
+    retryText("attempts", "update email_outbox set attempts = 6"),
+    retryText("last_error", "update email_outbox set last_error = 'x' || chr(27) || '[2J'"),
+    retryText("to_email", "update email_outbox set to_email = ' ana@example.com'"),
+    retryText("subject", "update email_outbox set subject = 's' || chr(10) || 'Bcc: x@y.co'"),
+    retryText("body_text", "update email_outbox set body_text = 't' || chr(1)"),
+    retryText("body_html", "update email_outbox set body_html = repeat('h', 8193)"),
 };
 
 /// One case for every check in `reports.zig`, in the order the file makes them.
@@ -2878,6 +3002,12 @@ const reports_cases = [_]StoredCase{
         .sql = "update email_outbox set to_email = 'ana'",
         .loader = .outbox_rows,
         .invalid = .{ .table = "email_outbox", .id = 1, .column = "to_email" },
+    },
+    .{
+        .site = "reports outbox last_error",
+        .sql = "update email_outbox set last_error = 'e' || chr(27) || '[2J'",
+        .loader = .outbox_rows,
+        .invalid = .{ .table = "email_outbox", .id = 1, .column = "last_error" },
     },
     .{
         .site = "reports mates more listed",
@@ -3100,4 +3230,21 @@ test "a stored row met after its query failed to finish leaves the connection ou
     conn._state = .fail;
     connect.rollback(&conn, error.StoredRowInvalid);
     try std.testing.expect(!connect.usable(&conn));
+}
+
+/// A case for the check `load.outboxEmail` makes of one of its columns.
+fn retryText(comptime column: []const u8, sql: []const u8) StoredCase {
+    return stored("load retryRowAt " ++ column, sql, .retry_row, .{
+        .table = "email_outbox",
+        .id = 1,
+        .column = column,
+    });
+}
+
+fn outboxText(comptime column: []const u8, sql: []const u8) StoredCase {
+    return stored("load outboxEmail " ++ column, sql, .outbox_email, .{
+        .table = "email_outbox",
+        .id = 1,
+        .column = column,
+    });
 }

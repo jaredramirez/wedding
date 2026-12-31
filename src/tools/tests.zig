@@ -413,9 +413,15 @@ test "each report prints what a hand-seeded database holds" {
     );
 }
 
-test "outbox counts today's sends and lists each unsent email with its status" {
+test "outbox counts today's sends and lists each unsent email with its status, set aside ones too" {
     const harness = try Harness.create();
     defer harness.destroy();
+    // A row is sent only while a guest has its address; the rest show as set aside.
+    try harness.exec("insert into invite_rounds (name) values ('Round 1')", .{});
+    try harness.exec("insert into parties (label, round_id) values ('Party', 1)", .{});
+    try harness.exec("insert into guests (party_id, name, invited_by, email) values " ++
+        "(1, 'Fay', 'bride', 'failing@example.com'), " ++
+        "(1, 'Wes', 'bride', 'waiting@example.com')", .{});
     const now = harness.now;
     const minute = std.time.us_per_min;
     const rows = [_]struct {
@@ -444,6 +450,21 @@ test "outbox counts today's sends and lists each unsent email with its status" {
             .created_at = now.plus(-180 * minute),
             .attempts = limits.outbox_attempts_max,
         },
+        .{
+            .kind = .claim_confirmation,
+            .to = "failing@example.com",
+            .created_at = now.plus(-240 * minute),
+            .attempts = limits.outbox_attempts_max,
+            .last_error = "set aside: a stored value breaks core's rules: body_text",
+        },
+        .{ .kind = .claim_confirmation, .to = "gone@example.com", .created_at = now.plus(-minute) },
+        .{
+            .kind = .claim_confirmation,
+            .to = "waiting@example.com",
+            .created_at = now.plus(-minute),
+            .attempts = 1,
+            .last_error = "account refused: resend 401 validation_error",
+        },
     };
     for (rows) |row| {
         const sent_at: ?i64 = if (row.sent) now.microseconds() else null;
@@ -464,22 +485,168 @@ test "outbox counts today's sends and lists each unsent email with its status" {
     defer expected.deinit();
     const w = &expected.writer;
     try w.writeAll("Sent since 00:00 UTC, when the daily cap resets: 2, 1 of them " ++
-        "confirmations.\nUnsent: 4.\n");
+        "confirmations.\nUnsent: 7.\n");
     const statuses = [_][]const u8{
         "failing after 2 attempts; last error: Resend answered 500",
         "waiting after 0 attempts",
         "expired after 0 attempts",
         "failed after 5 attempts",
+        "set aside: a stored value breaks core's rules: body_text",
+        "set aside: no guest has this address now",
+        "account_refused after 1 attempts; last error: account refused: resend 401 " ++
+            "validation_error",
     };
     for (rows[2..], statuses, 3..) |row, status, id| {
         try w.print("  - #{d} {t} to {s}, queued ", .{ id, row.kind, row.to });
         try core.time.writeEventTime(w, row.created_at);
         try w.print(": {s}\n", .{status});
     }
+    // What to do about a failed row, and that a refused account needs no command.
+    try w.writeAll("Failed rows are never tried again on their own. Once what failed is " ++
+        "fixed, wedding retry-email dev <id> queues one again, and wedding retry-email dev " ++
+        "failed queues every one.\nThe provider refuses the account, not the emails: a " ++
+        "wrong or revoked RESEND_API_KEY (401), a sender or domain Resend has not verified " ++
+        "(403), or its rate limit or quota (429). No attempt is used; each is sent once the " ++
+        "account is fixed, with no command.\n");
     try std.testing.expectEqualStrings(
         expected.written(),
         try harness.expectRun(reports.outbox, &.{"dev"}),
     );
+}
+
+test "retry-email queues a failed row by id or every one, and names why it queues no other" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try harness.exec("insert into invite_rounds (name) values ('Round 1')", .{});
+    try harness.exec("insert into parties (label, round_id) values ('Party', 1)", .{});
+    try harness.exec("insert into guests (party_id, name, invited_by, email) values " ++
+        "(1, 'Fay', 'bride', 'fay@example.com')", .{});
+    const now = harness.now.microseconds();
+    const minute = std.time.us_per_min;
+    const spent = limits.outbox_attempts_max;
+    const Row = struct {
+        kind: core.state.EmailKind = .claim_confirmation,
+        to: []const u8 = "fay@example.com",
+        minutes_ago: i64 = 60,
+        attempts: i32 = spent,
+        last_error: []const u8 = "resend 503",
+    };
+    const rows = [_]Row{
+        // 1: failed, its address a guest's: queued.
+        .{},
+        // 2: a failed login code past its lifetime.
+        .{ .kind = .login_code, .minutes_ago = 30, .last_error = "resend: timeout" },
+        // 3: failed, to an address no guest has now.
+        .{ .to = "gone@example.com" },
+        // 4: set aside while no guest had its address, which Fay has now: `failed` leaves it.
+        .{ .last_error = "set aside: no guest has this address now" },
+        // 5: refused for the account: the worker still sends it.
+        .{ .attempts = 0, .last_error = "account refused: resend 401 validation_error" },
+    };
+    for (rows) |row| try harness.exec(
+        \\insert into email_outbox (kind, to_email, subject, body_text, body_html,
+        \\  created_at, attempts, last_error)
+        \\values ($1, $2, 's', 't', 'h', $3, $4, $5)
+    , .{ row.kind, row.to, now - row.minutes_ago * minute, row.attempts, row.last_error });
+    const retry = changes.retryEmail;
+    // The dry run waits for no lock: another session holds the outbox, as a worker's tick does,
+    // and every row.
+    {
+        var holder = try harness.test_db.open();
+        defer holder.deinit();
+        _ = try holder.exec("select pg_advisory_lock($1)", .{db.load.outbox_lock_key});
+        try holder.begin();
+        _ = try holder.exec("select 1 from email_outbox for update", .{});
+        const dry = try harness.expectRun(retry, &.{ "dev", "failed" });
+        try expectContains(dry, "Would change:\n  - queue email 1 again");
+        db.connect.rollback(&holder, null);
+    }
+    try std.testing.expectEqualStrings("#1 claim_confirmation, failed after 5 attempts: queued " ++
+        "again; the worker sends it within the daily caps.\n" ++
+        "Changed:\n  - queue email 1 again: 0 attempts, its last error cleared (1 row)\n" ++
+        "1 row changed.\n", try harness.expectRun(retry, &.{ "dev", "failed", "--apply" }));
+    try std.testing.expectEqual(1, try harness.count("select count(*) from email_outbox " ++
+        "where attempts = 0 and last_error = '' and id = 1"));
+    try std.testing.expect(try harness.run(retry, &.{ "dev", "4", "--apply" }));
+    try std.testing.expectEqual(1, try harness.count("select count(*) from email_outbox " ++
+        "where attempts = 0 and last_error = '' and id = 4"));
+    // `failed` leaves out the rows core would refuse, 2 and 3; by id, each is named.
+    const waiting = "wedding retry-email: waiting for the outbox worker to record any send " ++
+        "in progress\n";
+    const refusals = [_]struct { []const u8, []const u8 }{
+        .{ "5", waiting ++ "wedding retry-email: #5 has attempts left, and the worker sends " ++
+            "it; wedding outbox shows how it stands\n" },
+        .{ "#2", waiting ++ "wedding retry-email: #2 is a login code past its 10 minutes, " ++
+            "which the worker never sends; the guest asks for a new code\n" },
+        .{ "#3", waiting ++ "wedding retry-email: #3 goes to an address no guest has now, so " ++
+            "the worker would set it aside again\n" },
+        .{ "99", waiting ++ "wedding retry-email: #99 is no email; wedding outbox lists each " ++
+            "unsent one with its id\n" },
+        .{ "0", "wedding retry-email: 0 is not an email's id, such as 12 or #12 as wedding " ++
+            "outbox prints it, or failed\n" },
+        .{ "+3", "wedding retry-email: +3 is not an email's id, such as 12 or #12 as wedding " ++
+            "outbox prints it, or failed\n" },
+        .{ "1_2", "wedding retry-email: 1_2 is not an email's id, such as 12 or #12 as " ++
+            "wedding outbox prints it, or failed\n" },
+        .{ "#", "wedding retry-email: # is not an email's id, such as 12 or #12 as wedding " ++
+            "outbox prints it, or failed\n" },
+    };
+    const before = try harness.hash();
+    for (refusals) |refusal| {
+        try std.testing.expect(!try harness.run(retry, &.{ "dev", refusal[0], "--apply" }));
+        try std.testing.expectEqualStrings(refusal[1], harness.err.written());
+    }
+    try std.testing.expectEqual(before, try harness.hash());
+}
+test "retry-email failed passes over rows it cannot queue, and queues the rest 64 a run" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try harness.exec("insert into invite_rounds (name) values ('Round 1')", .{});
+    try harness.exec("insert into parties (label, round_id) values ('Party', 1)", .{});
+    try harness.exec("insert into guests (party_id, name, invited_by, email) values " ++
+        "(1, 'Fay', 'bride', 'fay@example.com')", .{});
+    const now = harness.now.microseconds();
+    const minute = std.time.us_per_min;
+    const spent: i32 = limits.outbox_attempts_max;
+    // Oldest first, as after an outage during a round: 70 login codes past their lifetime, 70
+    // confirmations to an address no guest has now, then 70 failed confirmations and one code
+    // that still works, which are what `failed` queues.
+    const batches = [_]struct { []const u8, []const u8 }{
+        .{ "login_code", "fay@example.com" },
+        .{ "claim_confirmation", "gone@example.com" },
+        .{ "claim_confirmation", "fay@example.com" },
+    };
+    for (batches) |batch| try harness.exec(
+        \\insert into email_outbox (kind, to_email, subject, body_text, body_html,
+        \\  created_at, attempts, last_error)
+        \\select $1::text::email_kind, $2, 's', 't', 'h', $3, $4, 'resend 503'
+        \\from generate_series(1, 70)
+    , .{ batch[0], batch[1], now - 60 * minute, spent });
+    try harness.exec(
+        \\insert into email_outbox (kind, to_email, subject, body_text, body_html,
+        \\  created_at, attempts, last_error)
+        \\values ('login_code', 'fay@example.com', 's', 't', 'h', $1, $2, 'resend 503')
+    , .{ now - minute, spent });
+    const queued_sql = "select count(*) from email_outbox where attempts = 0";
+    const first = try harness.expectRun(changes.retryEmail, &.{ "dev", "failed", "--apply" });
+    try std.testing.expectEqual(64, std.mem.count(u8, first, ": queued again;"));
+    try std.testing.expectEqual(0, std.mem.count(u8, first, "not queued"));
+    try expectContains(first, "More than 64 rows failed: this queues the oldest 64. Run it " ++
+        "again after --apply for the rest.\n");
+    try expectContains(first, "64 rows changed.\n");
+    try std.testing.expectEqual(64, try harness.count(queued_sql));
+    const second = try harness.expectRun(changes.retryEmail, &.{ "dev", "failed", "--apply" });
+    try std.testing.expectEqual(7, std.mem.count(u8, second, ": queued again;"));
+    try expectContains(second, "#211 login_code, failed after 5 attempts: queued again");
+    try std.testing.expect(std.mem.indexOf(u8, second, "More than") == null);
+    try std.testing.expectEqual(71, try harness.count(queued_sql));
+    try std.testing.expectEqualStrings("Nothing to change.\n", try harness.expectRun(
+        changes.retryEmail,
+        &.{ "dev", "failed", "--apply" },
+    ));
+    try std.testing.expectEqual(71, try harness.count(queued_sql));
+    try std.testing.expectEqual(0, try harness.count("select count(*) from email_outbox " ++
+        "where attempts = 0 and (id <= 140 or id > 211)"));
 }
 
 test "export writes every guest as a spreadsheet reads them, and never over a file" {
@@ -912,6 +1079,11 @@ const prod_runs = [_]struct { name: []const u8, command: Command, args: []const 
         .name = "plus-one",
         .command = changes.plusOne,
         .args = &.{ "prod", "Rivera household", "add", "Alex Kim", "--apply" },
+    },
+    .{
+        .name = "retry-email",
+        .command = changes.retryEmail,
+        .args = &.{ "prod", "failed", "--apply" },
     },
 };
 
