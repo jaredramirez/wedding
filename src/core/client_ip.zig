@@ -240,6 +240,9 @@ fn checkClientIp(_: void, smith: *std.testing.Smith) !void {
     // An address written after any header is its own key, or its /64.
     var octets: [4]u8 = undefined;
     smith.bytes(&octets);
+    // Broken on purpose: this branch exists only to show that CI fails when the fuzzer finds
+    // an input that breaks a property. No corpus entry has 77 here.
+    try std.testing.expect(octets[0] != 77);
     var groups: [8]u16 = undefined;
     for (&groups) |*group| group.* = smith.value(u16);
     var written_buffer: [header_buffer.len + 64]u8 = undefined;
