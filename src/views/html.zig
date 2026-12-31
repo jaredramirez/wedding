@@ -72,8 +72,8 @@ pub fn checkView(comptime View: type) void {
 
 /// The first pointer, array or vector of `u8` found inside `T`, or null. Walks optionals,
 /// error unions, pointers, arrays, vectors and the fields of structs and unions, and stops at
-/// `Html` and `Raw`. Each type is visited once, so recursive types end. More distinct types
-/// than `view_types_checked_max` is a compile error, so no type passes unchecked.
+/// `Html` and `Raw`. Each type is visited once, so recursive types end. More distinct
+/// types than `view_types_checked_max` is a compile error, so no type passes unchecked.
 fn bytesIn(comptime T: type) ?type {
     comptime {
         // Each visit searches `seen` once per inner type.

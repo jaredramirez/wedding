@@ -4,6 +4,7 @@ const std = @import("std");
 const lint = @import("lint.zig");
 const fuzz = @import("fuzz.zig");
 const dev_db = @import("dev_db.zig");
+const smoke = @import("smoke.zig");
 const limits = @import("core").limits;
 
 const usage =
@@ -12,6 +13,7 @@ const usage =
     \\  lint               check the rules in implementing.md that a program can check
     \\  fuzz --runs <n>    run every fuzz test n times, such as 50K, and keep what fails
     \\  dev-db [stop|reset] run the development database in .dev/postgres/
+    \\  smoke              drive the built server through the guest flow, JavaScript off
     \\
 ;
 
@@ -46,7 +48,9 @@ pub fn main(init: std.process.Init) !void {
         var scratch: std.heap.FixedBufferAllocator = .init(buffers.scratch);
         const context: dev_db.Context = .{ .io = io, .w = stdout, .environ_map = init.environ_map };
         break :blk try dev_db.run(gpa, scratch.allocator(), context, &buffers, args[2..]);
-    } else blk: {
+    } else if (std.mem.eql(u8, command, "smoke"))
+        try smoke.run(gpa, .{ .io = io, .w = stdout, .environ_map = init.environ_map }, args[2..])
+    else blk: {
         try stdout.writeAll(usage);
         break :blk false;
     };
@@ -55,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Every command reads or writes paths from the repository's root, such as `src/` and `.dev/`.
-const commands = [_][]const u8{ "lint", "fuzz", "dev-db" };
+const commands = [_][]const u8{ "lint", "fuzz", "dev-db", "smoke" };
 
 /// Whether `dir` is the repository's root: it holds `build.zig.zon`, and its `.gitignore` ignores
 /// `/.dev/`, where `wedding dev-db` writes the cluster's private keys. Run from `src/`, dev-db
@@ -94,4 +98,5 @@ test {
     _ = lint;
     _ = fuzz;
     _ = dev_db;
+    _ = smoke;
 }

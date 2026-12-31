@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const origin = @import("core").origin;
 
 pub const Config = struct {
     database_url: []const u8,
@@ -125,19 +126,11 @@ fn optionalEnum(
     });
 }
 
+/// `BASE_URL` is compared byte for byte with each POST's `Origin`, so it must be exactly the
+/// origin a browser sends; otherwise every form would be refused with a 403.
 fn checkBaseUrl(base_url: []const u8, problem: *Problem) error{Invalid}!void {
-    const scheme_ok = std.mem.startsWith(u8, base_url, "https://") or
-        std.mem.startsWith(u8, base_url, "http://");
-    if (!scheme_ok) return fail(problem, .{
-        .variable = "BASE_URL",
-        .reason = "must start with https:// or http://",
-    });
-    if (std.mem.endsWith(u8, base_url, "/")) {
-        return fail(problem, .{
-            .variable = "BASE_URL",
-            .reason = "must not end with a slash",
-        });
-    }
+    const found = origin.baseUrlProblem(base_url) orelse return;
+    return fail(problem, .{ .variable = "BASE_URL", .reason = found.message() });
 }
 
 fn checkSecretKey(secret_key_hex: []const u8, problem: *Problem) error{Invalid}!void {
@@ -236,4 +229,26 @@ test "parse rejects a short secret key, a bad port and a bad boolean" {
     try env.put("COOKIE_SECURE", "no");
     try std.testing.expectError(error.Invalid, parse(&env, &problem));
     try std.testing.expectEqualStrings("COOKIE_SECURE", problem.variable);
+}
+
+test "parse refuses a BASE_URL a browser would not send as its Origin" {
+    var env = try testEnv(&.{
+        .{ "DATABASE_URL", "postgresql://localhost/wedding" },
+        .{ "SECRET_KEY", secret_key_test },
+    });
+    defer env.deinit();
+    var problem: Problem = undefined;
+    const refused = [_][]const u8{
+        "https://Wedding.example.com",
+        "https://wedding.example.com:443",
+        "http:///x",
+        "http://localhost:8080/",
+    };
+    for (refused) |base_url| {
+        try env.put("BASE_URL", base_url);
+        try std.testing.expectError(error.Invalid, parse(&env, &problem));
+        try std.testing.expectEqualStrings("BASE_URL", problem.variable);
+    }
+    try env.put("BASE_URL", "http://localhost:8080");
+    _ = try parse(&env, &problem);
 }

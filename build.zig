@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) void {
     // Pure modules. Neither imports http.zig or pg.zig, so an import of either fails to compile.
     const core = addModule(b, t, "src/core/root.zig", &.{});
     const views = addModule(b, t, "src/views/root.zig", &.{.{ .name = "core", .module = core }});
-    const config = addModule(b, t, "src/config.zig", &.{});
+    const config = addModule(b, t, "src/config.zig", &.{.{ .name = "core", .module = core }});
 
     const httpz = b.dependency("httpz", .{ .target = t.target, .optimize = t.optimize });
     const pg = b.dependency("pg", .{
@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "migrations", .module = addMigrations(b) },
     });
 
-    const server = addModule(b, t, "src/server/main.zig", &.{
+    const server_imports: []const std.Build.Module.Import = &.{
         .{ .name = "core", .module = core },
         .{ .name = "views", .module = views },
         .{ .name = "config", .module = config },
@@ -46,7 +46,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "httpz", .module = httpz.module("httpz") },
         .{ .name = "pg", .module = pg.module("pg") },
         .{ .name = "build_options", .module = build_options.createModule() },
-    });
+    };
+    const server = addModule(b, t, "src/server/main.zig", server_imports);
     // The two command-line binaries import the same modules.
     const commands: []const std.Build.Module.Import = &.{
         .{ .name = "core", .module = core },
@@ -70,7 +71,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "server", .module = server },
         .{ .name = "tools", .module = tools },
     });
-    addTestDbStep(b, db);
+    addTestDbStep(b, t, .{ .db = db, .server_imports = server_imports });
     addLintStep(b, tools_exe);
 }
 
@@ -107,18 +108,37 @@ fn addExecutables(
     return tools_exe;
 }
 
-/// The database tests need the cluster `wedding dev-db` starts, so they are their own step.
-/// They make their own databases on it and leave the seeded one alone, so they run every time.
-fn addTestDbStep(b: *std.Build, db: *std.Build.Module) void {
+/// The database tests need the cluster `wedding dev-db` starts, so they are their own step:
+/// the `db` module's, and the server's handler tests, which drive `dispatch` against it. They
+/// make their own databases on it and leave the seeded one alone, so they run every time.
+fn addTestDbStep(
+    b: *std.Build,
+    t: Target,
+    roots: struct { db: *std.Build.Module, server_imports: []const std.Build.Module.Import },
+) void {
+    const modules = [_]std.Build.Module.Import{
+        .{ .name = "db", .module = roots.db },
+        // The handler tests are rooted beside the server's main, with the same imports.
+        .{
+            .name = "server-db",
+            .module = addModule(b, t, "src/server/tests.zig", roots.server_imports),
+        },
+    };
     // `-Dtest-filter=plus-one` runs only the tests whose names hold that text.
     const filters = b.option([]const []const u8, "test-filter", "Run only matching test-db tests");
-    const tests = b.addTest(.{ .name = "db", .root_module = db, .filters = filters orelse &.{} });
-    const run_tests = b.addRunArtifact(tests);
-    run_tests.has_side_effects = true;
-    // `DATABASE_CA_FILE` is relative to the repository in the dev shell.
-    run_tests.setCwd(b.path("."));
     const step = b.step("test-db", "Run the database tests against the wedding dev-db cluster");
-    step.dependOn(&run_tests.step);
+    for (modules) |module| {
+        const tests = b.addTest(.{
+            .name = module.name,
+            .root_module = module.module,
+            .filters = filters orelse &.{},
+        });
+        const run_tests = b.addRunArtifact(tests);
+        run_tests.has_side_effects = true;
+        // `DATABASE_CA_FILE` and `static/` are relative to the repository.
+        run_tests.setCwd(b.path("."));
+        step.dependOn(&run_tests.step);
+    }
 }
 
 /// A module whose `all` holds every file in `db/migrations/`, embedded, in file-name order.

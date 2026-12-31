@@ -1,5 +1,8 @@
-//! The limits on requests that send email. Each is a count of `email_outbox` rows created in
-//! a window that ends now. The loader counts them, and this file says whether one more is
+//! The limits on requests that send email. Each is a count of `email_outbox` rows created
+//! after a window's start, with no end: a row stamped after the request's own `now` counts
+//! too. A request reads its clock before it waits for the guest's row lock, so the request it
+//! waited for may have stamped its row later than this one's `now`; leaving that row out would
+//! let both pass the limit. The loader counts them, and this file says whether one more is
 //! allowed.
 
 const std = @import("std");
@@ -19,11 +22,12 @@ pub const Window = struct {
         now: Timestamp,
     };
 
-    /// Whether a row created at `row.created_at` counts toward the window at `row.now`.
+    /// Whether a row created at `row.created_at` counts toward the window at `row.now`: any
+    /// row after the window's start, including one stamped after `now`.
     pub fn contains(window: Window, row: Row) bool {
         assert(window.duration_us > 0);
         const start = row.now.plus(-window.duration_us);
-        return start.before(row.created_at) and !row.now.before(row.created_at);
+        return start.before(row.created_at);
     }
 
     /// The instant after which rows count, for a query's `created_at > $1`.
@@ -74,7 +78,7 @@ test "each limit allows up to its count and refuses the next" {
     try std.testing.expect(!allowsConfirmation(.{ .ip_emails = 10 }));
 }
 
-test "a window holds rows created after its start, through now" {
+test "a window holds rows created after its start, and rows stamped after now" {
     const now = time.startOfUtcDay(.{ .year = 2027, .month = 4, .day = 1 });
     const start = now.plus(-15 * std.time.us_per_min);
     try std.testing.expect(!login_codes_short.contains(.{ .created_at = start, .now = now }));
@@ -82,7 +86,7 @@ test "a window holds rows created after its start, through now" {
         login_codes_short.contains(.{ .created_at = start.plus(1), .now = now }),
     );
     try std.testing.expect(login_codes_short.contains(.{ .created_at = now, .now = now }));
-    try std.testing.expect(!login_codes_short.contains(.{ .created_at = now.plus(1), .now = now }));
+    try std.testing.expect(login_codes_short.contains(.{ .created_at = now.plus(1), .now = now }));
     try std.testing.expectEqual(start, login_codes_short.since(now));
 }
 

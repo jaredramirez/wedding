@@ -10,7 +10,10 @@ const assert = std.debug.assert;
 pub const request_buffer_bytes_max = 8 * 1024;
 /// Bytes of request body. A larger body is refused with 413.
 pub const request_body_bytes_max = 64 * 1024;
-pub const request_headers_max = 32;
+/// Header lines in a request. A browser's htmx POST through Caddy carries about 26, so this
+/// leaves room; a request that fills the table gets 431, because http.zig drops the rest
+/// silently and one of them may be the `X-Forwarded-For` Caddy appended.
+pub const request_headers_max = 64;
 pub const request_route_params_max = 4;
 pub const request_query_fields_max = 8;
 /// Fields in a form body. http.zig reads no form fields unless this is set.
@@ -40,6 +43,20 @@ pub const requests_per_connection_max = 128;
 
 /// Bytes of one log line. A longer line is cut short.
 pub const log_line_bytes_max = 1024;
+
+/// Bytes of the scratch buffer `dispatch` hands each request, one per handler thread, taken at
+/// start-up and reset when the request ends. A request that needs more fails with a 500.
+/// `server/app.zig` checks at compile time that it covers the largest state a request loads.
+pub const request_scratch_bytes_max = 32 * 1024;
+
+// Email bodies, rendered into the request scratch when a row is queued.
+
+/// Bytes of an email's text body.
+pub const email_text_bytes_max = 4 * 1024;
+/// Bytes of an email's HTML body.
+pub const email_html_bytes_max = 8 * 1024;
+/// Emails one decision queues.
+pub const emails_per_decision_max = 1;
 
 // Static files, streamed from disk on each request.
 

@@ -34,6 +34,8 @@ jobs:
       # The database tests run against the cluster dev-db starts, with TLS on as in production.
       - run: nix develop path:./nix -c wedding dev-db
       - run: nix develop path:./nix -c zig build test-db
+      # The built server, driven through the guest flow over HTTP, on the seeded database.
+      - run: nix develop path:./nix -c wedding smoke
       - if: failure()
         uses: actions/upload-artifact@v7
         with:

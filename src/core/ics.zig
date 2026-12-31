@@ -52,6 +52,54 @@ pub fn isText(text: []const u8) bool {
     return true;
 }
 
+pub const google_calendar_prefix = "https://calendar.google.com/calendar/render?action=TEMPLATE";
+
+/// The "Add to Google Calendar" link: Google's event template, filled in from the same event
+/// as the calendar file. An all-day event's dates are its day and the next, which Google too
+/// takes as excluded; a timed event's are its start and end in UTC, as in the file.
+pub fn writeGoogleCalendarUrl(w: *std.Io.Writer, e: *const Event) std.Io.Writer.Error!void {
+    assert((e.start == null) == (e.end == null));
+    try w.writeAll(google_calendar_prefix ++ "&text=");
+    try writeQueryValue(w, e.title);
+    try w.writeAll("&dates=");
+    if (e.start) |start| {
+        try writeCompactUtc(w, start);
+        try w.writeByte('/');
+        try writeCompactUtc(w, e.end.?);
+    } else {
+        const next_day = time.utcDateTime(time.startOfUtcDay(e.date).plus(std.time.us_per_day));
+        try w.print("{d:0>4}{d:0>2}{d:0>2}/", .{ e.date.year, e.date.month, e.date.day });
+        const next = next_day.date;
+        try w.print("{d:0>4}{d:0>2}{d:0>2}", .{ next.year, next.month, next.day });
+    }
+    try w.writeAll("&details=");
+    try writeQueryValue(w, e.description);
+    try w.writeAll("&location=");
+    try writeQueryValue(w, e.location);
+}
+
+fn writeCompactUtc(w: *std.Io.Writer, at: time.Timestamp) std.Io.Writer.Error!void {
+    const utc = time.utcDateTime(at);
+    try w.print("{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z", .{
+        utc.date.year, utc.date.month, utc.date.day, utc.hour, utc.minute, utc.second,
+    });
+}
+
+/// `value` with every byte but the unreserved ones of RFC 3986 written as `%XX`.
+fn writeQueryValue(w: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
+    for (value) |c| {
+        if (isUnreserved(c)) {
+            try w.writeByte(c);
+        } else {
+            try w.print("%{X:0>2}", .{c});
+        }
+    }
+}
+
+fn isUnreserved(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
+}
+
 /// Writes content lines, folding each before it passes `limits.ics_line_octets_max` octets.
 const Lines = struct {
     w: *std.Io.Writer,
@@ -114,11 +162,8 @@ const Lines = struct {
     }
 
     fn dateTime(lines: *Lines, name: []const u8, at: time.Timestamp) std.Io.Writer.Error!void {
-        const utc = time.utcDateTime(at);
         try lines.start(name);
-        try lines.w.print("{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z", .{
-            utc.date.year, utc.date.month, utc.date.day, utc.hour, utc.minute, utc.second,
-        });
+        try writeCompactUtc(lines.w, at);
         lines.octets += "YYYYMMDDTHHMMSSZ".len;
         try lines.end();
     }
@@ -176,6 +221,32 @@ test "a timed event is written in UTC, and its UID does not change" {
     try std.testing.expect(
         std.mem.find(u8, file, "\r\nUID:" ++ event.wedding.uid ++ "\r\n") != null,
     );
+}
+
+test "the Google Calendar link for the placeholder is an all-day event, every value encoded" {
+    var buffer: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try writeGoogleCalendarUrl(&w, &event.wedding);
+    try std.testing.expectEqualStrings(google_calendar_prefix ++
+        "&text=Wedding%20of%20Partner%20One%20and%20Partner%20Two" ++
+        "&dates=20271014/20271015" ++
+        "&details=Save%20the%20date.%20A%20formal%20invitation%20will%20follow." ++
+        "&location=Venue%20to%20be%20announced", w.buffered());
+}
+
+test "the Google Calendar link for a timed event gives its start and end in UTC" {
+    var e = event.wedding;
+    const day = time.startOfUtcDay(.{ .year = 2027, .month = 10, .day = 14 });
+    e.start = day.plus(23 * std.time.us_per_hour);
+    e.end = day.plus(29 * std.time.us_per_hour);
+    e.title = "A&B=c?";
+    var buffer: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try writeGoogleCalendarUrl(&w, &e);
+    const url = w.buffered();
+    try std.testing.expect(std.mem.find(u8, url, "&dates=20271014T230000Z/20271015T050000Z&") !=
+        null);
+    try std.testing.expect(std.mem.find(u8, url, "&text=A%26B%3Dc%3F&") != null);
 }
 
 fn expectSummary(title: []const u8, expected: []const u8) !void {
@@ -269,6 +340,44 @@ fn checkCalendar(_: void, smith: *std.testing.Smith) !void {
     try expectProperty(unfolded, "SUMMARY:", e.title);
     try expectProperty(unfolded, "LOCATION:", e.location);
     try expectProperty(unfolded, "DESCRIPTION:", e.description);
+    try checkGoogleCalendarUrl(&e);
+}
+
+/// The link holds only unreserved bytes, `%XX` and its own separators, and each value decodes
+/// back to the event's text.
+fn checkGoogleCalendarUrl(e: *const Event) !void {
+    // Each byte of text encodes to at most three.
+    var buffer: [256 + 3 * 3 * fuzz_text_bytes_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try writeGoogleCalendarUrl(&w, e);
+    const url = w.buffered();
+    try std.testing.expect(std.mem.startsWith(u8, url, google_calendar_prefix ++ "&text="));
+    const query = url[google_calendar_prefix.len + 1 ..];
+    for (query) |c| {
+        const separator = std.mem.findScalar(u8, "%&=/", c) != null;
+        try std.testing.expect(isUnreserved(c) or separator);
+    }
+    var parameters = std.mem.splitScalar(u8, query, '&');
+    const expected = [_][]const u8{ e.title, "", e.description, e.location };
+    for (expected, 0..) |text, index| {
+        const parameter = parameters.next().?;
+        if (index == 1) continue; // The dates.
+        const value = parameter[std.mem.findScalar(u8, parameter, '=').? + 1 ..];
+        var decoded: [fuzz_text_bytes_max]u8 = undefined;
+        var len: usize = 0;
+        var at: usize = 0;
+        while (at < value.len) : (len += 1) {
+            if (value[at] == '%') {
+                decoded[len] = try std.fmt.parseInt(u8, value[at + 1 .. at + 3], 16);
+                at += 3;
+            } else {
+                decoded[len] = value[at];
+                at += 1;
+            }
+        }
+        try std.testing.expectEqualStrings(text, decoded[0..len]);
+    }
+    try std.testing.expectEqual(null, parameters.next());
 }
 
 /// `file` with every fold removed.

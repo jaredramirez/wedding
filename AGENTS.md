@@ -22,14 +22,15 @@ Plain `nix develop` fails: this repository uses git's SHA-256 object format, whi
 | `zig build run` | Starts `wedding-server` on `http://localhost:8080`. Static files are served with `no-cache`, because the build id is `dev`. |
 | `zig build test` | Runs the example tests and replays every fuzz corpus. |
 | `wedding dev-db` | Starts the development Postgres in `.dev/postgres/` with TLS on, applies pending migrations, and seeds a new database from `sample/guests.csv`. `wedding dev-db stop` stops it; `wedding dev-db reset` deletes it and starts from nothing. |
-| `zig build test-db` | Runs the database tests against that cluster. Each test makes a database of its own and drops it, so the seeded `wedding` database is left as it was. |
+| `zig build test-db` | Runs the database tests and the handler tests (`src/server/tests.zig`) against that cluster. Each test makes a database of its own and drops it, so the seeded `wedding` database is left as it was. |
+| `wedding smoke` | Starts the built `wedding-server` on a free port against the development database and drives the guest flow over HTTP with JavaScript off, reading the code from `email_outbox`. It puts the guest it used back as it found it, and leaves the server's log in `.dev/smoke-server.log`. Run `zig build` and `wedding dev-db` first. |
 | `wedding-release migrate [--status]` | Applies the pending migrations to `DATABASE_URL`, or lists them and changes nothing. |
 | `zig build lint` | Checks the rules in implementing.md that a program can check. |
 | `wedding fuzz --runs 50K` | Fuzzes every fuzz test in ReleaseSafe and fails on any failing input. Run `zig build` first. |
 
-`wedding lint`, `wedding fuzz` and `wedding dev-db` read and write paths from the repository root, and refuse to run from anywhere else.
+`wedding lint`, `wedding fuzz`, `wedding dev-db` and `wedding smoke` read and write paths from the repository root, and refuse to run from anywhere else.
 
-While editing, keep `zig build test -fincremental --watch` running in the background with its output in a file, and read the file after each edit. Before handing in, stop it and run `zig build test`, `zig build lint` and `wedding fuzz --runs 50K` as plain commands. Run the lint by hand: it reads files the build does not track, so a watched build cannot tell which edits should rerun it.
+While editing, keep `zig build test -fincremental --watch` running in the background with its output in a file, and read the file after each edit. Before handing in, stop it and run `zig build test`, `zig build lint` and `wedding fuzz --runs 50K` as plain commands, and `zig build test-db` and `wedding smoke` when the change touches them. Run the lint by hand: it reads files the build does not track, so a watched build cannot tell which edits should rerun it.
 
 When `wedding fuzz` finds a failure, it copies the input to `src/<module>/fuzz_corpus/<file>-<NNNN>`. Fix the code, add `@embedFile("fuzz_corpus/<file>-<NNNN>")` to that test's corpus, and commit the file with the fix. `zig build test` then replays it on every run.
 

@@ -297,6 +297,23 @@ pub fn transaction(
     return result;
 }
 
+/// `transaction`, begun read only: a page load runs its `.read` loaders in one, so an apply on
+/// it fails with Postgres's `25006` the first time the route runs.
+pub fn readTransaction(
+    conn: *pg.Conn,
+    comptime body: anytype,
+    args: anytype,
+) anyerror!@typeInfo(@typeInfo(@TypeOf(body)).@"fn".return_type.?).error_union.payload {
+    const Payload = @typeInfo(@typeInfo(@TypeOf(body)).@"fn".return_type.?).error_union.payload;
+    const ReadOnly = struct {
+        fn run(read_conn: *pg.Conn, body_args: @TypeOf(args)) anyerror!Payload {
+            _ = try read_conn.exec("set transaction read only", .{});
+            return @call(.auto, body, body_args);
+        }
+    };
+    return transaction(conn, ReadOnly.run, .{ conn, args });
+}
+
 /// Ends what is open on `conn` after `cause`, the error that stopped it, or after nothing when
 /// `cause` is null. Every caller ends a transaction this way, never with `conn.rollback()`,
 /// and every caller that keeps a connection after a statement failed outside a transaction

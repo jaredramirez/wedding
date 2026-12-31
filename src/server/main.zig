@@ -1,15 +1,21 @@
 //! `wedding-server`: reads the configuration, checks that `static/` opens and serves the site.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const httpz = @import("httpz");
 const limits = @import("core").limits;
 const config_module = @import("config");
 const pg = @import("pg");
 const db = @import("db");
 const build_options = @import("build_options");
-const App = @import("app.zig").App;
+const app_module = @import("app.zig");
 const static = @import("static.zig");
 const public = @import("routes/public.zig");
+const auth = @import("routes/auth.zig");
+
+const App = app_module.App;
+const Route = app_module.Route;
+const RequestContext = app_module.RequestContext;
 
 const log = std.log.scoped(.server);
 
@@ -45,25 +51,136 @@ pub fn main(init: std.process.Init) !void {
     const pool = openDatabase(io, gpa, &config);
     defer pool.deinit();
 
+    // `config.zig` checked that it is whole bytes of hex.
+    const secret_key = try gpa.alloc(u8, config.secret_key_hex.len / 2);
+    defer gpa.free(secret_key);
+    _ = std.fmt.hexToBytes(secret_key, config.secret_key_hex) catch unreachable;
+
+    var scratches: ScratchPool = try .init(gpa, .{
+        .slots = limits.handler_threads_count,
+        .bytes = limits.request_scratch_bytes_max,
+    });
+    defer scratches.deinit(gpa);
+
     var app: App = .{
         .config = &config,
         .io = io,
         .static_dir = static_dir,
         .build_id = build_options.build_id,
         .pool = pool,
+        .secret_key = .{ .bytes = secret_key },
+        .scratches = &scratches,
     };
     var server = try httpz.Server(*App).init(io, gpa, serverConfig(config.listen_port), &app);
     defer server.deinit();
     defer server.stop();
 
-    var router = try server.router(.{});
-    router.get("/", public.index, .{});
-    router.get("/healthz", public.healthz, .{});
-    router.get(static.url_prefix ++ "*", static.serve, .{});
+    try routes.register(try server.router(.{}));
 
-    log.info("listening on http://127.0.0.1:{d}", .{config.listen_port});
+    // The address forms work at: `BASE_URL`, which the origin check compares with `Origin`.
+    log.info("listening on 127.0.0.1:{d} for {s}", .{ config.listen_port, config.base_url });
     try server.listen();
 }
+
+/// Every route, each as `dispatch` takes it. The handler tests take them from here too.
+pub const routes = struct {
+    pub const index: Route = .{ .pattern = "/", .needs = .session, .handle = public.index };
+    pub const healthz: Route = .{
+        .pattern = "/healthz",
+        .needs = .nothing,
+        .handle = public.healthz,
+    };
+    pub const calendar: Route = .{
+        .pattern = "/save-the-date.ics",
+        .needs = .nothing,
+        .handle = public.calendar,
+    };
+    pub const invite: Route = .{
+        .pattern = "/i/:token",
+        .needs = .database,
+        .handle = auth.invite,
+    };
+    pub const claim: Route = .{ .pattern = "/i/:token", .needs = .database, .handle = auth.claim };
+    pub const login: Route = .{ .pattern = "/login", .needs = .database, .handle = auth.login };
+    pub const code: Route = .{ .pattern = "/login/code", .needs = .database, .handle = auth.code };
+    pub const logout: Route = .{ .pattern = "/logout", .needs = .session, .handle = auth.logout };
+    pub const static_files: Route = .{
+        .pattern = static.url_prefix ++ "*",
+        .needs = .nothing,
+        .handle = serveStatic,
+    };
+
+    fn register(router: anytype) !void {
+        // http.zig's `get` registers GET alone. A HEAD gets what a GET does, without the body.
+        for ([_]*const Route{ &index, &healthz, &calendar, &invite, &static_files }) |route| {
+            try router.tryGet(route.pattern, route, .{});
+            try router.tryHead(route.pattern, route, .{});
+        }
+        for ([_]*const Route{ &claim, &login, &code, &logout }) |route| {
+            try router.tryPost(route.pattern, route, .{});
+        }
+    }
+
+    fn serveStatic(context: *RequestContext) !void {
+        return static.serve(context.app, context.req, context.res);
+    }
+};
+
+/// One scratch buffer per handler thread, all of them taken here at start-up. `dispatch` takes
+/// one for each request and gives it back reset. http.zig runs at most `handler_threads_count`
+/// handlers at once, each holding one, so a free one is always there to take.
+pub const ScratchPool = struct {
+    memory: []u8,
+    buffers: []std.heap.FixedBufferAllocator,
+    /// Bit `i` is set while a request holds buffer `i`.
+    taken: std.atomic.Value(u32) = .init(0),
+
+    pub const slots_max = 32;
+
+    pub const Lease = struct {
+        index: u8,
+        scratch: std.mem.Allocator,
+    };
+
+    pub fn init(gpa: std.mem.Allocator, options: struct { slots: u8, bytes: usize }) !ScratchPool {
+        assert(options.slots > 0 and options.slots <= slots_max);
+        const memory = try gpa.alloc(u8, @as(usize, options.slots) * options.bytes);
+        errdefer gpa.free(memory);
+        const buffers = try gpa.alloc(std.heap.FixedBufferAllocator, options.slots);
+        for (buffers, 0..) |*buffer, index| {
+            buffer.* = .init(memory[index * options.bytes ..][0..options.bytes]);
+        }
+        return .{ .memory = memory, .buffers = buffers };
+    }
+
+    pub fn deinit(pool: *ScratchPool, gpa: std.mem.Allocator) void {
+        assert(pool.taken.load(.acquire) == 0);
+        gpa.free(pool.buffers);
+        gpa.free(pool.memory);
+    }
+
+    pub fn acquire(pool: *ScratchPool) Lease {
+        // Another thread may take the buffer this pass found free, and give back another one
+        // behind it, so a pass can miss. One pass almost always finds one.
+        const passes_max = 1024;
+        for (0..passes_max) |_| {
+            for (pool.buffers, 0..) |*buffer, index| {
+                const bit = @as(u32, 1) << @intCast(index);
+                if (pool.taken.fetchOr(bit, .acquire) & bit != 0) continue;
+                assert(buffer.end_index == 0);
+                return .{ .index = @intCast(index), .scratch = buffer.allocator() };
+            }
+        }
+        std.debug.panic("no request scratch free after {d} passes", .{passes_max});
+    }
+
+    pub fn release(pool: *ScratchPool, lease: Lease) void {
+        pool.buffers[lease.index].reset();
+        const bit = @as(u32, 1) << @intCast(lease.index);
+        const before = pool.taken.fetchAnd(~bit, .release);
+        assert(before & bit != 0);
+    }
+};
 
 /// Opens the pool and checks the database has every migration this binary was built with, or
 /// exits saying what is wrong. A database ahead of the binary is fine: every migration leaves

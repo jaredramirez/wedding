@@ -71,7 +71,7 @@ Not planned: a gift registry, and email sent in bulk.
 
 Caddy is the only process on the public ports. It holds the certificate and forwards requests to the app over localhost.
 
-`wedding-server` is one process with two jobs that share a connection pool. The HTTP server handles each request: `dispatch` loads the session and guest, checks the origin of anything that is not a GET, and calls the route handler. The outbox worker is one background thread that sends queued email.
+`wedding-server` is one process with two jobs that share a connection pool. The HTTP server handles each request: `dispatch` loads the session and guest, checks the origin of anything that is not a GET or a HEAD, and calls the route handler. The outbox worker is one background thread that sends queued email.
 
 The server keeps no state. Everything worth keeping is in RDS, so restarting the app or replacing the server loses nothing.
 
@@ -215,6 +215,8 @@ That gives three things. Decisions are tested with no database. A dry run of any
 | `token.zig` | Random bytes | Invite tokens, session tokens and login codes, and their hashes |
 | `claim.zig`, `login.zig`, `rsvp.zig`, `plus_ones.zig`, `member_email.zig` | State, input, time | Actions and an outcome |
 | `rate_limit.zig` | Counts in a window, time | Allow or deny |
+| `client_ip.zig` | An `X-Forwarded-For` value | The key the per-IP limit counts under: the last address, an IPv6 one by its /64, or `unknown` |
+| `origin.zig` | `BASE_URL`, an `Origin` header | Whether `BASE_URL` is an origin as a browser writes it, and whether a request that is not a GET or a HEAD may run |
 | `outbox.zig` | The oldest unsent login codes and confirmations, today's sent counts, time | The next row to send, or wait |
 | `ics.zig` | The event | The calendar file |
 | `csv.zig` | File bytes | Guest list rows, or errors by row |
@@ -225,7 +227,7 @@ That gives three things. Decisions are tested with no database. A dry run of any
 | `model.zig` | State, actions | State |
 | `state.zig` | | The ids, enums, rounds and parties the decisions share, a round's state at a time, and the rule that guests edit a party only while its round is open |
 | `operator.zig` | State, input, time | Actions and an outcome, for the operator's changes no guest makes: a round's dates, moving a party, unlinking an email, resetting an invite, and whom `send-invites` texts |
-| `actions.zig`, `event.zig` | | The `Action` union and the `Decision` that carries actions and an outcome; the event's content and zone |
+| `actions.zig`, `event.zig` | | The `Action` union and the `Decision` that carries actions and an outcome; the event's content and zone, and whether a page shows its date as plain text or its start through `<local-time>` |
 
 `views/` is pure in the same way: a view struct in, bytes out. It may import `core`, for its limits and later its types; `core` imports nothing of ours.
 
@@ -257,13 +259,15 @@ src/
     load.zig               reads state into core structs
     apply.zig              performs core actions in a transaction
     reports.zig            read-only queries for the operator commands
-    tests.zig              the database tests, each in a database of its own
+    tests.zig              the database tests, each in a database of its own, and the TestDb
+                           the handler tests share
   server/                  wedding-server
     main.zig, app.zig      start-up, RequestContext, dispatch, error pages
     htmx.zig               request and response header helpers
     static.zig             streams files under static/, one request at a time
     mailer.zig             Resend client and outbox worker
     routes/                public.zig, auth.zig, rsvp.zig
+    tests.zig              the handler tests: requests through dispatch against a test database
   release/                 wedding-release
     main.zig               migrate, sync-env, activate
   tools/                   wedding
@@ -438,12 +442,12 @@ The landing page has a sign-in form for returning guests.
 - A request whose session signs its guest in sets the session's `last_seen_at` to now when it was last seen more than an hour ago, so a guest's visits write at most once an hour.
 - `POST /logout` revokes the session its cookie names and no other, so a guest signed in on two devices stays signed in on the other.
 - Codes are six digits derived from `io.randomSecure` bytes. A code lasts 10 minutes and allows 5 wrong attempts: once 5 are recorded, even by guesses that arrived together, the code is refused. Compare hashes in constant time.
-- `dispatch` rejects any request that is not GET or HEAD unless its `Origin` header equals the origin of `BASE_URL`, including requests with no `Origin`. There are no CSRF tokens. Tests and the smoke test must send `Origin`.
-- Every response carries `Referrer-Policy: same-origin`, so a link that leaves the site never carries an invite link with it. Do not use `no-referrer`: browsers then send `Origin: null` on form posts, which the origin check rejects.
+- `dispatch` rejects any request that is not GET or HEAD unless its `Origin` header equals `BASE_URL`, which is an origin, including requests with no `Origin`. There are no CSRF tokens. Tests and the smoke test must send `Origin`.
+- Every response the app writes carries `Referrer-Policy: same-origin`, so a link that leaves the site never carries an invite link with it. The exception is a request http.zig cannot parse, such as one with a body over `request_body_bytes_max` (413) or a header block over its buffer (431): http.zig answers it from the socket before any route runs, with no way for the app to add a header or a log line. Those responses are a line of plain text with no links, so the policy has nothing to protect in them. Do not use `no-referrer`: browsers then send `Origin: null` on form posts, which the origin check rejects.
 
 ### Rate limits
 
-Every limit guards an email send, so they are all counts over `email_outbox`. Invite tokens are 128 random bits and need no limit. The request limits count rows created in a window that ends now, so "10 per day" is a rolling 24 hours. Only the outbox worker's caps use the UTC day. A claim confirmation is checked against the IP limit only, since a guest claims once. `core/rate_limit.zig` holds the windows.
+Every limit guards an email send, so they are all counts over `email_outbox`. Invite tokens are 128 random bits and need no limit. The request limits count rows created after a window's start, so "10 per day" is a rolling 24 hours. A window has no end: a row stamped after the request's own clock reading counts too, because a request reads the clock before it waits for the guest's row lock, and the request it waited for may have stamped its row later. Only the outbox worker's caps use the UTC day. A claim confirmation is checked against the IP limit only, since a guest claims once. `core/rate_limit.zig` holds the windows.
 
 | Limit | Value | Checked |
 | --- | --- | --- |
@@ -454,7 +458,12 @@ Every limit guards an email send, so they are all counts over `email_outbox`. In
 
 A request over its limit gets status 429 and a message to try again later, and changes nothing. The per-email limits are exact: a code request locks the guest's row, so two requests for one address run one after the other and the second counts the first's row. Nothing makes requests from one IP wait for each other, so requests that arrive together can pass the IP limit by up to `handler_threads_count` less one, 17 in an hour instead of 10. We accept that: the worker's daily caps bound what it costs. The worker counts rows sent since 00:00 UTC, when Resend's quota resets. A confirmation delayed by a cap goes out the next day; the guest is signed in regardless.
 
-The client IP comes from the `X-Forwarded-For` header set by Caddy, which can be trusted because the app listens only on localhost.
+The client IP comes from the `X-Forwarded-For` header set by Caddy, which can be trusted because the app listens only on localhost and Caddy writes the header itself; see [HTTPS](#https). `core/client_ip.zig` turns it into the key the IP limit counts under:
+
+- The last entry of the last `X-Forwarded-For` line is the address. Caddy as configured sends one entry, but a proxy appends, to the last line or as a line of its own, so that entry is the one written nearest the app, and anything a visitor puts before it changes nothing.
+- http.zig keeps at most `request_headers_max` header lines, 64, and drops the rest without a word, so a visitor could push `X-Forwarded-For` out by sending many headers first; Go, and so Caddy, writes proxied headers sorted by name. A request that fills the table therefore gets 431 before its route runs, with the usual log line, and changes nothing. A browser's htmx POST through Caddy carries about 26 headers.
+- An IPv4 address is its own key. An IPv6 address counts by its /64, the block one phone or home is handed, so a visitor cannot pass the limit by cycling the addresses of their own block. An IPv4 address mapped into IPv6 counts as the IPv4 address.
+- A header that is missing, empty, or whose last entry is not one address gives the key `unknown`, which all such requests share. That is every request in local development and the tests. In production it means the proxy is not the Caddy described here, so the server logs one warning, without the header's value, the first time it happens while `COOKIE_SECURE` is true.
 
 ### Accepted risks
 
@@ -534,6 +543,9 @@ Every `/party` route checks that the guest in the path belongs to the session's 
 
 - Write each form as a real form (`method="post"` and `action`) and add `hx-post`, `hx-target` and `hx-swap` on top.
 - A request with the `hx-request` header gets only the fragment that changed. Without it, the same request gets a 303 redirect on success, or the full page with errors on failure. `htmx.zig` holds the helper that decides.
+- One exception: a plain-form `POST /login` that sends a code answers 200 with the whole page holding the code form, not a 303, because no GET route shows the code form. A guest who reloads that page posts again, and the per-email limit counts the request like any other: the fourth in 15 minutes gets the 429 page, never a 500 or a code beyond the limit.
+- Status codes: 422 for a form the server refused (an invalid, unknown or taken email, a wrong, expired or used code), 409 for an invitation already set up, 429 over a rate limit, 404 for a link that works for nobody, 403 for a request from another origin, and 431 for a request whose header lines fill `request_headers_max`, which might have dropped `X-Forwarded-For`. A 404 to an htmx request carries `HX-Refresh: true`, so the browser loads the same 404 page a plain request gets.
+- An invite link's claim, done with htmx, answers with `HX-Replace-Url: /`, so the token leaves the address bar as it does after the plain form's 303.
 - Each fragment has one view function, and full pages call the same functions.
 - A failed validation returns status 422 with the form and its error messages. htmx 4 swaps 4xx responses by default; add no configuration for it.
 - After a code is accepted, respond with `HX-Redirect: /rsvp`.
@@ -546,7 +558,7 @@ Rendering is its own layer. A handler never writes HTML, and a view never decide
 - Templates are `.html` files in `src/views/templates/`, embedded with `@embedFile` and printed with `std.fmt`. There is no template library. The compiler checks each template against its arguments, so a placeholder without a value, or a value without a placeholder, does not build.
 - Each page and each fragment has one view struct and one function, `render(w: *std.Io.Writer, view: View) !void`. Full pages call the fragment functions, so htmx responses and page loads cannot drift apart.
 - Loops and conditions are Zig in the render function, each iteration printing a smaller template. Templates hold markup and placeholders only.
-- Escaping is by type. `Html` wraps text and escapes it when printed. `Raw` wraps markup that another render function produced. A view struct may not hold bare bytes anywhere inside it: `views/html.zig` has a compile-time check that walks each field through optionals, error unions, pointers, arrays and the fields of structs, unions and tuples, stops at `Html` and `Raw`, and rejects any pointer, array or vector of `u8`. A type with more than `limits.view_types_checked_max` distinct types inside it does not compile, so no type passes unchecked. Every view struct goes through it. Guest text therefore cannot reach a page unescaped.
+- Escaping is by type. `Html` wraps text and escapes it when printed. `Raw` wraps markup that another render function produced. A view struct may not hold bare bytes anywhere inside it: `views/html.zig` has a compile-time check that walks each field through optionals, error unions, pointers, arrays and the fields of structs, unions and tuples, stops at `Html` and `Raw`, and rejects any pointer, array or vector of `u8`. An email's plain-text body prints the same `Html` values unescaped, through a type private to `views/email.zig`, so no page can. A type with more than `limits.view_types_checked_max` distinct types inside it does not compile, so no type passes unchecked. Every view struct goes through it. Guest text therefore cannot reach a page unescaped.
 - Templates contain no inline CSS or script. Literal braces would have to be doubled, and neither belongs there.
 - Emails are views too (`views/email.zig`), with a text and an HTML version of each.
 - `views/layout.zig` writes the page shell: title, Open Graph tags so a shared link previews well, the stylesheet, and the two scripts.
@@ -627,6 +639,7 @@ Adding a third needs a reason that CSS and the server cannot cover, written down
 Stored times are UTC and carry no zone. A zone is applied only where someone reads or types a time:
 
 - **Pages.** The server writes `<local-time datetime="2027-04-15T03:59:59Z">April 14, 2027</local-time>`. The text inside is the date in the event's zone, which is what a browser without JavaScript shows. `local-time.js` defines that element and replaces its text with the viewer's own date and time, using `Intl.DateTimeFormat`. Because it is a custom element, it also works on content htmx swaps in, with no event wiring.
+- **All-day dates.** A date with no time, such as the wedding's while the event has no start time, is plain text and never goes through `<local-time>`: shifting it into the viewer's zone would move the day for a viewer far from New York. `event.shown` decides which form the save-the-date gets.
 - **The calendar file.** Times are written in UTC, and each guest's calendar app shows them in its own zone.
 - **Operator commands.** They print and accept dates in the event's zone and convert at the edge.
 
@@ -650,7 +663,7 @@ All configuration is environment variables, read once in `config.zig`. A missing
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | Postgres URL, including `sslmode`. In production it points at the RDS endpoint with `sslmode=verify-full`. |
 | `DATABASE_CA_FILE` | With `sslmode=verify-full` | Path to the certificate bundle that signs the database's certificate. |
-| `BASE_URL` | Yes | Public origin, such as `https://wedding.jaredramirez.omg.lol`, with no trailing slash. Used in links and the origin check. |
+| `BASE_URL` | Yes | Public origin, such as `https://wedding.jaredramirez.omg.lol`, written exactly as a browser sends it in `Origin`: `http` or `https`, a lower-case host, a port only when it is not the scheme's default, and nothing after. Used in links and the origin check, which compares it byte for byte, so the server refuses to start with any other form. |
 | `SECRET_KEY` | Yes | At least 32 random bytes, hex. Keys the login code hashes. |
 | `LISTEN_PORT` | No | Default 8080. The server binds to 127.0.0.1 only. |
 | `MAILER` | No | `resend` or `log`. Default `log`. |
@@ -833,8 +846,10 @@ Fuzz targets, each with the property it checks:
 | `email_address.zig`, `phone.zig` | Normalising twice equals normalising once. An accepted phone number is `+1` and ten digits. |
 | `token.zig` | Decoding an encoded token returns the bytes. Any text decodes or is rejected. |
 | `csv.zig` | Rows written out and parsed again are the same rows. |
-| `ics.zig` | Every line is at most 75 octets and ends in CRLF. Unfolding and unescaping returns the event's text. |
+| `ics.zig` | Every line is at most 75 octets and ends in CRLF. Unfolding and unescaping returns the event's text. The Google Calendar link holds only URL-safe characters and decodes to the same text. |
 | `time.zig` | A timestamp converted to an event-zone date and back lands on the same day. |
+| `client_ip.zig` | Any header gives one key that fits its buffer, and an address written last, after anything, is its own key: an IPv4 address itself, an IPv6 one its /64. |
+| `origin.zig` | For origins built from a scheme, a host and a port, an `Origin` is allowed exactly when its parts equal the base URL's, and a host differing only in case is refused. Every such base URL is accepted, and one with a path or its default port written out is refused. |
 | `views/html.zig` | Escaped text contains none of `<`, `>`, `"`, `'`. |
 | Each view | Rendering any view struct succeeds, and the output is the same on every call. |
 | Each decision, and `operator.zig` | Any state and input returns an outcome. A refusal carries no actions. Each outcome type says which of its values are refusals: every value that changes nothing, except an `unchanged`, which also carries none. A wrong login code is not a refusal, because it records the attempt. |
@@ -859,12 +874,12 @@ Its committed corpus is a few sequences written by hand, and a test replays them
 
 ### Database tests
 
-These run against the local Postgres, over verified TLS as production does, with `MAILER=log`.
+These run against the local Postgres, over verified TLS as production does. They read codes straight from `email_outbox`.
 
 - **Each `db/` function** on its own.
 - **Agreement.** A few hundred action sequences from a fixed seed are applied by `db/apply.zig` to Postgres and by `core/model.zig` in memory. The state loaded back from Postgres must equal the model's. This is what lets the model stand in for the database everywhere else.
 - **Constraints.** The database itself refuses what core should never produce: a plus-one with an email, a second guest with the same email, an invalid phone number.
-- **Handlers**, through `httpz.testing`: sessions, the origin check, status codes, the htmx and plain-form paths.
+- **Handlers**, through `httpz.testing`: sessions, the origin check, status codes, the htmx and plain-form paths. They are `src/server/tests.zig`, a second test binary of `zig build test-db` that calls `App.dispatch` with the routes `main.zig` registers, on a database of its own made by the `db` tests' `TestDb`. `dispatch` reads the real clock, so a test places the rows it writes by hand relative to the database's `now()`.
 - **Operator commands**, with a stub in place of Messages.
 - **Migrations and the outbox worker.**
 
@@ -933,7 +948,7 @@ Each server session ends a statement after 3 seconds, a lock wait after 1 and a 
 - Caddy's whole configuration is the domain name and `reverse_proxy 127.0.0.1:8080`, plus response compression.
 - On first start it asks Let's Encrypt for a certificate and proves control of the domain by answering a challenge on port 80. The A record must point at the Elastic IP before that. It renews the certificate on its own.
 - The certificate lives on the server's disk and deploys do not touch it. A rebuilt server requests a new one. Let's Encrypt issues at most five certificates a week for the same name, so use its staging service while the server set-up is still changing.
-- Caddy sets `X-Forwarded-For`, which the rate limits read.
+- Caddy sets `X-Forwarded-For`, which the rate limits read. Since Caddy 2.5.0 `reverse_proxy` ignores the header a visitor sends and writes the address it accepted the connection from, unless `trusted_proxies` names the visitor's address. The Caddyfile must not set `trusted_proxies`, in `reverse_proxy` or in the global `servers` options: with it, a guest could choose their own rate-limit key. Ubuntu 24.04 ships Caddy 2.6.2.
 - Caddy's access log stays off, which is its default, because an invite link carries its token in the path.
 
 ### Releases and deploys
@@ -964,7 +979,7 @@ Milestone 1, working bones. Pages are plain and unstyled beyond being legible on
 | 0 | **Skeleton.** Move the flake into `nix/`, point `.envrc` at it, and replace Roc in it with `zig`, `postgresql`, `openssl` and `pkg-config`, keeping `aarch64-darwin`, and set the dev variables. `build.zig` with the three executables, the `core` and `views` modules, and both dependencies pinned. `wedding-server` with `config.zig`, `static.zig`, the layout view and `/healthz`. `core/limits.zig`, `wedding lint`, `wedding fuzz` and one real fuzz test. `AGENTS.md`, `ci.yml`, `nightly.yml`, and `data/` and `.dev/` in `.gitignore`. | Nothing | `zig build run` serves a placeholder page. CI runs lint, the example tests and the fuzz step. Lint rejects an allocator in `core/`. A deliberately broken property makes `wedding fuzz` fail on the CI runner and on a Mac, and its saved input then fails `zig build test`. |
 | 1 | **Core.** Every module in `core/`, with its example tests and fuzz targets, and the model test. | 0 | Every row of the fuzz target table exists and passes 5M runs, and the model test holds its invariants. Nothing in `core/` takes an `Io` or an allocator. |
 | 2 | **Database.** `0001_init.sql`, `db/migrate.zig`, `wedding-release migrate`, the server's start-up check, `db/load.zig` and `db/apply.zig`, `wedding dev-db` with TLS on, `sample/guests.csv`. | 1 | `zig build test-db` passes from an empty database over a verified TLS connection, the agreement test passes, migrating twice changes nothing, and the server refuses to start before migrating. |
-| 3 | **Signing in and save the date.** `app.zig` with dispatch, session loading and the origin check; `routes/auth.zig` and `routes/public.zig`; their views; rate limits; outbox inserts with `MAILER=log`; the calendar route; `local-time.js`; `wedding smoke`. | 2 | Locally, a guest opens a link, adds an email, downloads a calendar file that imports into Apple and Google Calendar, and signs in from a second browser with the code from the log. No token is left in the address bar. The smoke test passes, with JavaScript playing no part. |
+| 3 | **Signing in and save the date.** `app.zig` with dispatch, session loading and the origin check; `routes/auth.zig` and `routes/public.zig`; their views; rate limits; outbox inserts, which package 6's worker sends; the calendar route; `local-time.js`; `wedding smoke`. | 2 | Locally, a guest opens a link, adds an email, downloads a calendar file that imports into Apple and Google Calendar, and signs in from a second browser with the code read from `email_outbox`, since the worker and its `MAILER=log` line arrive in package 6. No token is left in the address bar. The smoke test passes, with JavaScript playing no part. |
 | 4 | **RSVP.** `routes/rsvp.zig` and its views: attendance, dietary needs, plus-ones, member emails, and the open and closed states of a round. | 3 | Two members of one party, signed in separately, see each other's edits; a party cannot exceed its plus-one limit; a closed round's page is read-only and its routes return 403. |
 | 5 | **Operator commands.** `src/tools/`: `env.zig` for `dev`, the import, the reports, the changes, `send-invites`, and the operating section of `AGENTS.md`. | 2 | Importing the sample list twice changes nothing the second time and keeps every token, dry runs write nothing, each report matches a seeded database, `query` cannot write, and with a stub sender two runs of `send-invites` text each guest once. On a Mac, a test round holding only the couple receives its texts. |
 | 6 | **Mailer.** Resend client, outbox worker, daily cap, retries. | 2 | With a real API key, a queued row arrives in an inbox once; with the cap set to 1, the second row waits. |

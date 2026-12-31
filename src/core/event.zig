@@ -40,6 +40,29 @@ pub const wedding: Event = .{
     .end = null,
 };
 
+/// How a page shows when the event is.
+pub const Shown = union(enum) {
+    /// An all-day event's date, as plain text. It never goes through `<local-time>`: shifting
+    /// it into the viewer's zone would move the day for a viewer far from New York.
+    day: time.Date,
+    /// A timed event's start, which `<local-time>` shows in the viewer's zone.
+    start: time.Timestamp,
+};
+
+pub fn shown(e: *const Event) Shown {
+    const start = e.start orelse return .{ .day = e.date };
+    assert(std.meta.eql(time.eventDate(start), e.date));
+    return .{ .start = start };
+}
+
+test "an all-day event shows its date, and a timed one its start" {
+    try std.testing.expectEqual(wedding.date, shown(&wedding).day);
+    var timed = wedding;
+    timed.start = time.startOfEventDay(wedding.date).plus(16 * std.time.us_per_hour);
+    timed.end = timed.start.?.plus(std.time.us_per_hour);
+    try std.testing.expectEqual(timed.start.?, shown(&timed).start);
+}
+
 comptime {
     // A timed event has both ends, in order, on its day.
     assert((wedding.start == null) == (wedding.end == null));

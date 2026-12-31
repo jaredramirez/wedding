@@ -152,6 +152,18 @@ const queue_email_sql =
     \\values ($1, $2, $3, $4, $5, $6, $7)
 ;
 
+/// Whether the statement that just failed on `conn` with `error.PG` was a `set_email` whose
+/// address another guest took first. A claim checks that nobody has the address, but locks only
+/// its own guest, so two guests claiming one address at once both pass the check; the second
+/// `set_email` then waits for the first to commit and fails on `guests_email_key`. The caller
+/// answers it as core's `email_taken`. pg.zig keeps `conn.err` through the rollback.
+pub fn emailTaken(conn: *const pg.Conn) bool {
+    const found = conn.err orelse return false;
+    const constraint = found.constraint orelse return false;
+    const unique_violation = std.mem.eql(u8, found.code, "23505");
+    return unique_violation and std.mem.eql(u8, constraint, "guests_email_key");
+}
+
 fn setEmail(conn: *pg.Conn, payload: @FieldType(Action, "set_email")) !void {
     check.assertEmail(payload.email.slice());
     try one(conn, set_email_sql, .{ key(payload.guest), payload.email.slice() });

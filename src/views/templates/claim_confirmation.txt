@@ -1,0 +1,11 @@
+You're on the list.
+
+{[title]f}
+{[date]f}
+{[location]f}
+
+Add it to your calendar: {[calendar_url]f}
+Or to Google Calendar: {[google_calendar_url]f}
+
+RSVP for your party, and come back any time, at {[site_url]f}
+To sign in on another device, enter this email address there and we will send you a code.

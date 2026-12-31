@@ -15,6 +15,8 @@ pub const ics = @import("ics.zig");
 pub const invite_text = @import("invite_text.zig");
 pub const actions = @import("actions.zig");
 pub const rate_limit = @import("rate_limit.zig");
+pub const client_ip = @import("client_ip.zig");
+pub const origin = @import("origin.zig");
 pub const claim = @import("claim.zig");
 pub const login = @import("login.zig");
 pub const rsvp = @import("rsvp.zig");
@@ -40,6 +42,8 @@ test {
     _ = invite_text;
     _ = actions;
     _ = rate_limit;
+    _ = client_ip;
+    _ = origin;
     _ = claim;
     _ = login;
     _ = rsvp;

@@ -40,7 +40,7 @@ var stale_dropped = false;
 const admin_database = "postgres";
 
 /// A database of the test's own, on the cluster `DATABASE_URL` names.
-const TestDb = struct {
+pub const TestDb = struct {
     env: std.process.Environ.Map,
     config: config_module.Config,
     storage: connect.Storage,
@@ -48,7 +48,7 @@ const TestDb = struct {
     name_buffer: NameBuffer,
 
     /// Creates the database, with every migration applied when `migrated` is set.
-    fn create(options: struct { migrated: bool }) !*TestDb {
+    pub fn create(options: struct { migrated: bool }) !*TestDb {
         const gpa = std.testing.allocator;
         const test_db = try gpa.create(TestDb);
         errdefer gpa.destroy(test_db);
@@ -90,7 +90,7 @@ const TestDb = struct {
     }
 
     /// A new connection to the test's database.
-    fn open(test_db: *const TestDb) !pg.Conn {
+    pub fn open(test_db: *const TestDb) !pg.Conn {
         return test_db.openDatabase(test_db.name());
     }
 
@@ -106,7 +106,7 @@ const TestDb = struct {
     }
 
     /// Drops the database, closing any connection a failed test left open.
-    fn destroy(test_db: *TestDb) void {
+    pub fn destroy(test_db: *TestDb) void {
         drop: {
             var admin = test_db.openDatabase(admin_database) catch |err| {
                 std.debug.print("test-db: cannot drop {s}: {t}\n", .{ test_db.name(), err });
@@ -1143,7 +1143,7 @@ test "migrate reads the most applied versions, and one more is too many" {
 
 /// A transaction on its own connection and thread. `Body` has `fn run(*Body, *pg.Conn) !void`,
 /// which begins and commits its own transaction.
-fn Waiter(comptime Body: type) type {
+pub fn Waiter(comptime Body: type) type {
     return struct {
         conn: pg.Conn,
         body: Body,
@@ -1153,7 +1153,7 @@ fn Waiter(comptime Body: type) type {
 
         const Self = @This();
 
-        fn start(waiter: *Self) !void {
+        pub fn start(waiter: *Self) !void {
             waiter.thread = try std.Thread.spawn(.{}, runOnThread, .{waiter});
         }
 
@@ -1163,7 +1163,7 @@ fn Waiter(comptime Body: type) type {
         }
 
         /// Waits for the thread, and returns what its transaction returned.
-        fn join(waiter: *Self) !void {
+        pub fn join(waiter: *Self) !void {
             waiter.thread.join();
             return waiter.result;
         }
@@ -1179,7 +1179,7 @@ const lock_polls_max = 500;
 /// Returns once a session of the test's database waits on a lock, or the waiter has ended.
 /// `observer` runs no transaction of its own, since one would freeze what it sees of
 /// `pg_stat_activity`.
-fn waitUntilBlockedOrDone(observer: *pg.Conn, done: *const std.atomic.Value(bool)) !void {
+pub fn waitUntilBlockedOrDone(observer: *pg.Conn, done: *const std.atomic.Value(bool)) !void {
     for (0..lock_polls_max) |_| {
         if (done.load(.acquire)) return;
         if (try countRows(observer, lock_waits_sql) > 0) return;
@@ -1420,7 +1420,7 @@ test "an unlink while a code is requested for the guest waits, and ends the new 
 
 const test_key: token.SecretKey = .{ .bytes = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" };
 
-fn countRows(conn: *pg.Conn, sql: []const u8) !i64 {
+pub fn countRows(conn: *pg.Conn, sql: []const u8) !i64 {
     var row = (try conn.row(sql, .{})).?;
     defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
     return row.get(i64, 0);
@@ -1507,7 +1507,7 @@ const request_row_sql =
 
 const RequestRow = struct { kind: state.EmailKind, email: []const u8, ip: []const u8, at: i64 };
 
-test "counts takes a row created after each window's start and not after now" {
+test "counts takes a row created after each window's start, and one stamped after now" {
     const test_db = try TestDb.create(.{ .migrated = true });
     defer test_db.destroy();
     var conn = try test_db.open();
@@ -1524,7 +1524,8 @@ test "counts takes a row created after each window's start and not after now" {
     const at = now.microseconds();
     const ana = "ana@example.com";
     const other_ip = "198.51.100.1";
-    // Each window's start, one microsecond inside it, now, and one microsecond after now.
+    // Each window's start, one microsecond inside it, now, and one microsecond after now, which
+    // counts: a request that waited for a lock counts the row of the one that held it.
     const rows = [_]RequestRow{
         .{ .kind = .login_code, .email = ana, .ip = other_ip, .at = short },
         .{ .kind = .login_code, .email = ana, .ip = other_ip, .at = short + 1 },
@@ -1546,9 +1547,9 @@ test "counts takes a row created after each window's start and not after now" {
         try std.testing.expectEqual(1, (try conn.exec(request_row_sql, args)).?);
     }
     const expected: core.rate_limit.Counts = .{
-        .email_codes_short = 2,
-        .email_codes_daily = 4,
-        .ip_emails = 2,
+        .email_codes_short = 3,
+        .email_codes_daily = 5,
+        .ip_emails = 3,
     };
     try std.testing.expectEqual(expected, try load.counts(&conn, request));
 }
@@ -1865,7 +1866,7 @@ fn openAs(test_db: *const TestDb, program: connect.Program) !pg.Conn {
 }
 
 /// The server's pool, on the test's database.
-fn openServerPool(test_db: *const TestDb) !*pg.Pool {
+pub fn openServerPool(test_db: *const TestDb) !*pg.Pool {
     var server_options = test_db.options;
     server_options.program = .@"wedding-server";
     server_options.auth.database = test_db.name();

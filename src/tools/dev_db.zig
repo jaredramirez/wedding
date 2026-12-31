@@ -337,6 +337,19 @@ fn reset(
     return start(gpa, scratch, session, buffers);
 }
 
+/// Whether `DATABASE_URL` reaches this checkout's development cluster, and it is running, which
+/// `wedding smoke` requires before it claims a guest. Says why not to `context.w`, except when
+/// nothing answers.
+pub fn isThisCluster(
+    gpa: std.mem.Allocator,
+    context: Context,
+    config: *const config_module.Config,
+) !bool {
+    var storage: db.connect.Storage = undefined;
+    const target = try checkTarget(context, config, &storage) orelse return false;
+    return try running(gpa, .{ .context = context, .target = target }) == .this_cluster;
+}
+
 const Running = enum { nothing, this_cluster, another_server };
 
 /// Whether this cluster runs on the URL's port, decided by connecting to it and asking for its

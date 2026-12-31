@@ -135,14 +135,16 @@ pub fn emailOwner(conn: *pg.Conn, email: EmailAddress) !?state.GuestId {
     return guest;
 }
 
-// A row counts toward a window when it was created after the window's start and not after now.
+// A row counts toward a window when it was created after the window's start, even after the
+// request's `now`: a request that waited for the guest's row lock must count the row the request
+// before it committed, which may carry a later clock reading. See `core/rate_limit.zig`.
 const counts_sql =
     \\select
     \\  count(*) filter (where requested_ip = $1 and created_at > $3),
     \\  count(*) filter (where kind = 'login_code' and to_email = $2 and created_at > $4),
     \\  count(*) filter (where kind = 'login_code' and to_email = $2 and created_at > $5)
     \\from email_outbox
-    \\where (requested_ip = $1 or to_email = $2) and created_at <= $6
+    \\where requested_ip = $1 or to_email = $2
 ;
 
 /// Outbox rows in each rate limit's window.
@@ -154,7 +156,6 @@ pub fn counts(conn: *pg.Conn, request: Request) !rate_limit.Counts {
         us(rate_limit.ip_emails.since(request.now)),
         us(rate_limit.login_codes_short.since(request.now)),
         us(rate_limit.login_codes_daily.since(request.now)),
-        us(request.now),
     })).?;
     errdefer finish(found.result);
     const result: rate_limit.Counts = .{

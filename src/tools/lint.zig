@@ -221,6 +221,14 @@ fn checkCode(w: *std.Io.Writer, at: Location, code: []const u8, scope: Scope) !u
         try report(w, at, "end a transaction with connect.rollback or connect.transaction");
         findings_count += 1;
     }
+    if (containsName(.{ .code = code, .name = "allocPrint" })) {
+        try report(w, at, "build text with std.Io.Writer.fixed; there is no allocPrint");
+        findings_count += 1;
+    }
+    if (usesHttpArena(code)) {
+        try report(w, at, "req.arena and res.arena are http.zig's; use scratch for our data");
+        findings_count += 1;
+    }
     if (std.mem.indexOf(u8, code, "catch {}") != null) {
         try report(w, at, "an error is dropped with catch {}");
         findings_count += 1;
@@ -245,6 +253,15 @@ fn checkCode(w: *std.Io.Writer, at: Location, code: []const u8, scope: Scope) !u
         }
     }
     return findings_count;
+}
+
+/// http.zig's arenas fall back to the heap when their buffer is full, so our data never goes in
+/// them.
+fn usesHttpArena(code: []const u8) bool {
+    for ([_][]const u8{ "res.arena", "req.arena" }) |name| {
+        if (containsName(.{ .code = code, .name = name })) return true;
+    }
+    return false;
 }
 
 const PureFinding = struct {
@@ -740,6 +757,20 @@ test "an allocator named allocator, and catch {}, are findings" {
         .path = "src/db/a.zig",
         .text = "const a = std.testing.allocator;\n",
         .expected = "",
+    });
+}
+
+test "allocPrint and http.zig's arenas are findings everywhere" {
+    try expectFindings(.{
+        .path = "src/server/a.zig",
+        .text = "const t = try std.fmt.allocPrint(gpa, \"x\", .{});\n" ++
+            "const v = context.res.arena;\nconst q = req.arena;\nconst r = req.arenas;\n",
+        .expected = "src/server/a.zig:1: build text with std.Io.Writer.fixed; there is no " ++
+            "allocPrint\n" ++
+            "src/server/a.zig:2: req.arena and res.arena are http.zig's; use scratch for " ++
+            "our data\n" ++
+            "src/server/a.zig:3: req.arena and res.arena are http.zig's; use scratch for " ++
+            "our data\n",
     });
 }
 

@@ -120,6 +120,8 @@ fn stream(io: std.Io, file: std.Io.File, res: *httpz.Response, cache_control: []
         log.err("stat failed: {t}", .{err});
         return internalError(res);
     };
+    // A HEAD sends no body, so it reads none: its length comes from the file's metadata.
+    if (res.head) return headOnly(res, stat.size, cache_control);
     var chunk: [limits.static_chunk_bytes_max]u8 = undefined;
     var offset: u64 = 0;
     // A file that grows while it is sent is cut at the size it had when opened, plus a chunk.
@@ -139,6 +141,23 @@ fn stream(io: std.Io, file: std.Io.File, res: *httpz.Response, cache_control: []
         offset += read_len;
         if (read_len < chunk.len) return;
     }
+}
+
+/// The text of a HEAD response's Content-Length: the one file-level `var` implementing.md allows
+/// outside tests. `headOnly` writes it before every read. It must outlive the handler, since
+/// `res.header` keeps the slice, and it does: `handleRequest` (httpz.zig:527) runs the handler
+/// and then `res.write()` (httpz.zig:585) on the same thread, and `write` calls `prepareHeader`
+/// (response.zig:213), which copies every header value, before the thread takes another request.
+/// `headerOpts` with `dupe_value` would copy it into `res.arena` instead, which is not for our
+/// data.
+threadlocal var content_length_text: [20]u8 = undefined;
+
+fn headOnly(res: *httpz.Response, size: u64, cache_control: []const u8) void {
+    // A u64 has at most 20 digits.
+    const length = std.fmt.bufPrint(&content_length_text, "{d}", .{size}) catch unreachable;
+    // http.zig writes no Content-Length of its own when the headers hold one.
+    res.header("Content-Length", length);
+    res.header("cache-control", cache_control);
 }
 
 fn abort(res: *httpz.Response) void {
@@ -214,8 +233,10 @@ const TestSite = struct {
             .io = testing_io,
             .static_dir = site.static_dir,
             .build_id = "dev",
-            // Static files never reach the database.
+            // Static files never reach the database, a key or the scratch.
             .pool = undefined,
+            .secret_key = undefined,
+            .scratches = undefined,
         };
     }
 
@@ -363,6 +384,25 @@ test "a file that fails its first read answers 500 with no cache header" {
     stream(testing_io, file, ht.res, cache_control_release);
     try ht.expectStatus(500);
     try ht.expectHeader("cache-control", null);
+}
+
+test "a HEAD gets the file's length and cache header from its metadata, and no body" {
+    var site: TestSite = undefined;
+    try site.init();
+    defer site.deinit();
+    try site.write(.{ .path = "static/site.css", .data = "body{color:red}" });
+    // A file opened only for writing fails every read, so a HEAD that read it would be a 500.
+    const file = try site.static_dir.openFile(testing_io, "site.css", .{ .mode = .write_only });
+    defer file.close(testing_io);
+
+    var ht = httpz.testing.init(.{});
+    defer ht.deinit();
+    ht.res.head = true;
+    stream(testing_io, file, ht.res, cache_control_dev);
+    try ht.expectStatus(200);
+    try ht.expectHeader("Content-Length", "15");
+    try ht.expectHeader("cache-control", cache_control_dev);
+    try ht.expectBody("");
 }
 
 test "a client that stops reading mid-stream gets a cut-off body and a closed connection" {

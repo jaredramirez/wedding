@@ -33,7 +33,7 @@ pub fn renderEnd(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll(layout_end);
 }
 
-test "layout escapes its text and links the stylesheet and htmx with the build id" {
+test "layout escapes its text and links the stylesheet and both scripts with the build id" {
     var buffer: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     try renderStart(&w, .{
@@ -58,6 +58,7 @@ test "layout escapes its text and links the stylesheet and htmx with the build i
         page,
         "/static/vendor/htmx-4.0.2.min.js?v=abc123",
     ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "/static/js/local-time.js?v=abc123") != null);
     try std.testing.expect(std.mem.endsWith(u8, page, "</html>\n"));
 }
 
