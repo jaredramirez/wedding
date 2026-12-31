@@ -2,12 +2,14 @@
 //! saved in one submit by any signed-in member while the round is open. A save answers for
 //! every listed member, though an answer may be `pending`, so one person can answer for
 //! themselves before the rest of the party knows. The operator sets one guest's answer for
-//! someone who phones, whatever the round's state.
+//! someone who phones, whatever the round's state. Emails are the exception to "any member":
+//! a session no code was accepted for sees and sets only its own guest's (`member_email.mayEdit`).
 
 const std = @import("std");
 const assert = std.debug.assert;
 const actions = @import("actions.zig");
 const forms = @import("forms.zig");
+const member_email = @import("member_email.zig");
 const limits = @import("limits.zig");
 const state = @import("state.zig");
 const time = @import("time.zig");
@@ -99,8 +101,11 @@ pub const Page = struct {
     plus_ones_shown: bool,
     /// Whether the form to add a plus-one is shown.
     can_add_plus_one: bool,
-    /// Whether the part where members add and correct each other's emails is shown.
+    /// Whether the part where members add and correct emails is shown.
     emails_shown: bool,
+    /// Whether that part says the viewer can add their party-mates' emails once a code is
+    /// accepted for their own: their session has had none, so it shows only their own row.
+    confirm_shown: bool,
     /// Plus-ones the party may still add.
     plus_ones_left: u8,
     /// Indexes into the party's members: the listed members, whom the RSVP form answers for
@@ -109,9 +114,18 @@ pub const Page = struct {
     listed_count: u8,
     plus_ones: [limits.party_guests_max]u8,
     plus_ones_count: u8,
+    /// Indexes of the listed members whose email row the viewer sees: all of them for a
+    /// session a code was accepted for, and otherwise the viewer's own. Neither the form nor
+    /// the address of a row the viewer may not edit is shown.
+    emails: [limits.party_guests_max]u8,
+    emails_count: u8,
 
     pub fn listedSlice(shown: *const Page) []const u8 {
         return shown.listed[0..shown.listed_count];
+    }
+
+    pub fn emailsSlice(shown: *const Page) []const u8 {
+        return shown.emails[0..shown.emails_count];
     }
 
     pub fn plusOnesSlice(shown: *const Page) []const u8 {
@@ -119,10 +133,10 @@ pub const Page = struct {
     }
 };
 
-/// `GET /rsvp`, and the page or part of it each party route answers with. A guest whose round
-/// has not opened never sees the page, since their session signs nobody in; the page is
-/// read-only for them too.
-pub fn page(party: *const state.Party, now: Timestamp) Page {
+/// `GET /rsvp`, and the page or part of it each party route answers with, for `viewer`. A
+/// guest whose round has not opened never sees the page, since their session signs nobody in;
+/// the page is read-only for them too.
+pub fn page(party: *const state.Party, viewer: member_email.Actor, now: Timestamp) Page {
     party.assertValid();
     const editable = state.roundRefusal(party.round, .guest, now) == null;
     const count = party.plusOnesCount();
@@ -132,20 +146,26 @@ pub fn page(party: *const state.Party, now: Timestamp) Page {
         .plus_ones_shown = party.max_plus_ones > 0 or count > 0,
         .can_add_plus_one = editable and left > 0,
         .emails_shown = editable,
+        .confirm_shown = editable and !viewer.verified,
         .plus_ones_left = left,
         .listed = undefined,
         .listed_count = 0,
         .plus_ones = undefined,
         .plus_ones_count = 0,
+        .emails = undefined,
+        .emails_count = 0,
     };
     for (party.members, 0..) |member, index| {
         if (member.is_plus_one) {
             result.plus_ones[result.plus_ones_count] = @intCast(index);
             result.plus_ones_count += 1;
-        } else {
-            result.listed[result.listed_count] = @intCast(index);
-            result.listed_count += 1;
+            continue;
         }
+        result.listed[result.listed_count] = @intCast(index);
+        result.listed_count += 1;
+        if (!member_email.mayEdit(viewer, member.id)) continue;
+        result.emails[result.emails_count] = @intCast(index);
+        result.emails_count += 1;
     }
     assert(result.plus_ones_count == count);
     if (result.can_add_plus_one) assert(result.plus_ones_shown);
@@ -158,14 +178,15 @@ pub const Target = union(enum) {
     party,
     /// `POST /party/plus-ones/:id`.
     plus_one: state.GuestId,
-    /// `POST /party/members/:id/email`.
-    listed: state.GuestId,
+    /// `POST /party/members/:id/email`, by the session's guest.
+    listed: struct { guest: state.GuestId, by: member_email.Actor },
 };
 
-pub const TargetRefusal = enum { round_not_open, round_closed, not_found };
+pub const TargetRefusal = enum { round_not_open, round_closed, not_found, needs_code };
 
 /// The refusal a party-editing request gets whatever its form holds, in the order its
-/// decision would give it: the round's state first, then an id the party does not have. A
+/// decision would give it: the round's state first, then an id the party does not have, then
+/// another member's email from a session no code was accepted for. A
 /// request whose form did not parse asks this before its field errors are shown, so a closed
 /// round's routes answer 403, and another party's ids 404, however the form is filled in. An id
 /// in the path that is not a number names no guest and never gets here: it is the 404 whatever
@@ -179,7 +200,12 @@ pub fn targetRefusal(party: *const state.Party, target: Target, now: Timestamp) 
     return switch (target) {
         .party => null,
         .plus_one => |id| if (party.plusOne(id) == null) .not_found else null,
-        .listed => |id| if (party.listedMember(id) == null) .not_found else null,
+        .listed => |listed| if (party.listedMember(listed.guest) == null)
+            .not_found
+        else if (!member_email.mayEdit(listed.by, listed.guest))
+            .needs_code
+        else
+            null,
     };
 }
 
@@ -263,6 +289,30 @@ fn testParty(members: []const state.Member) state.Party {
     };
 }
 
+/// Ana, signed in with a code, and from her link alone.
+const test_viewer: member_email.Actor = .{ .guest = @fromBackingInt(1), .verified = true };
+const unverified_ana: member_email.Actor = .{ .guest = @fromBackingInt(1), .verified = false };
+
+fn listedBy(guest: state.GuestId, by: member_email.Actor) Target {
+    return .{ .listed = .{ .guest = guest, .by = by } };
+}
+
+test "a session no code was accepted for sees only its own email row, and how to add others" {
+    const members = testMembers();
+    const party = testParty(&members);
+    const verified = page(&party, test_viewer, test_now);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, verified.emailsSlice());
+    try std.testing.expect(!verified.confirm_shown);
+    const own = page(&party, unverified_ana, test_now);
+    try std.testing.expectEqualSlices(u8, &.{0}, own.emailsSlice());
+    try std.testing.expect(own.emails_shown and own.confirm_shown);
+    // Luis, from his link: his own row, the second member's.
+    const luis: member_email.Actor = .{ .guest = @fromBackingInt(2), .verified = false };
+    try std.testing.expectEqualSlices(u8, &.{1}, page(&party, luis, test_now).emailsSlice());
+    // Closed, the emails part is not shown, so neither is the line.
+    try std.testing.expect(!page(&party, unverified_ana, closes.plus(1)).confirm_shown);
+}
+
 fn testForm(answers: []const forms.Answer) forms.RsvpForm {
     var form: forms.RsvpForm = .{
         .answers = undefined,
@@ -327,7 +377,7 @@ test "saving is refused outside the round's window and for a guest who is not a 
 test "the page holds forms while the round is open, and offers a plus-one only under the limit" {
     const members = testMembers();
     // One plus-one already, and a limit of one.
-    const full = page(&testParty(&members), test_now);
+    const full = page(&testParty(&members), test_viewer, test_now);
     try std.testing.expect(full.editable and full.plus_ones_shown);
     try std.testing.expect(!full.can_add_plus_one);
     try std.testing.expectEqual(0, full.plus_ones_left);
@@ -335,14 +385,14 @@ test "the page holds forms while the round is open, and offers a plus-one only u
     try std.testing.expectEqualSlices(u8, &.{2}, full.plusOnesSlice());
     var roomy = testParty(&members);
     roomy.max_plus_ones = 3;
-    const two_left = page(&roomy, test_now);
+    const two_left = page(&roomy, test_viewer, test_now);
     try std.testing.expect(two_left.can_add_plus_one);
     try std.testing.expectEqual(2, two_left.plus_ones_left);
     try std.testing.expect(two_left.emails_shown);
-    const closed = page(&roomy, closes.plus(1));
+    const closed = page(&roomy, test_viewer, closes.plus(1));
     try std.testing.expect(!closed.editable and !closed.can_add_plus_one);
     try std.testing.expect(closed.plus_ones_shown and !closed.emails_shown);
-    try std.testing.expect(page(&roomy, closes).editable);
+    try std.testing.expect(page(&roomy, test_viewer, closes).editable);
 }
 
 test "the page is read-only before the round opens, as after it closes" {
@@ -350,14 +400,14 @@ test "the page is read-only before the round opens, as after it closes" {
     var roomy = testParty(&members);
     roomy.max_plus_ones = 3;
     for ([_]Timestamp{ opens.plus(-1), test_now }, [_]bool{ false, true }) |at, open| {
-        const shown = page(&roomy, at);
+        const shown = page(&roomy, test_viewer, at);
         try std.testing.expectEqual(open, shown.editable);
         try std.testing.expectEqual(open, shown.can_add_plus_one);
         try std.testing.expectEqual(open, shown.emails_shown);
     }
     var unopened = roomy;
     unopened.round.opens_at = null;
-    try std.testing.expect(!page(&unopened, test_now).editable);
+    try std.testing.expect(!page(&unopened, test_viewer, test_now).editable);
 }
 
 test "a refused RSVP form is out of date when an error has no place on the page" {
@@ -394,12 +444,12 @@ test "a party allowed no plus-ones sees no plus-ones part, unless it has some al
     const members = testMembers();
     var lowered = testParty(&members);
     lowered.max_plus_ones = 0;
-    const kept = page(&lowered, test_now);
+    const kept = page(&lowered, test_viewer, test_now);
     try std.testing.expect(kept.plus_ones_shown and !kept.can_add_plus_one);
     try std.testing.expectEqual(0, kept.plus_ones_left);
     var none = testParty(members[0..2]);
     none.max_plus_ones = 0;
-    try std.testing.expect(!page(&none, test_now).plus_ones_shown);
+    try std.testing.expect(!page(&none, test_viewer, test_now).plus_ones_shown);
 }
 
 test "a request is refused for its round first, then for an id the party does not have" {
@@ -410,18 +460,22 @@ test "a request is refused for its round first, then for an id the party does no
     const stranger: state.GuestId = @fromBackingInt(9);
     try std.testing.expectEqual(null, targetRefusal(&party, .party, test_now));
     try std.testing.expectEqual(null, targetRefusal(&party, .{ .plus_one = jo }, test_now));
-    try std.testing.expectEqual(null, targetRefusal(&party, .{ .listed = ana }, test_now));
+    try std.testing.expectEqual(null, targetRefusal(&party, listedBy(ana, test_viewer), test_now));
     const refused = [_]struct { Target, Timestamp, TargetRefusal }{
         .{ .{ .plus_one = ana }, test_now, .not_found },
         .{ .{ .plus_one = stranger }, test_now, .not_found },
-        .{ .{ .listed = jo }, test_now, .not_found },
-        .{ .{ .listed = stranger }, test_now, .not_found },
-        .{ .{ .listed = stranger }, closes.plus(1), .round_closed },
+        .{ listedBy(jo, test_viewer), test_now, .not_found },
+        .{ listedBy(stranger, test_viewer), test_now, .not_found },
+        .{ listedBy(stranger, unverified_ana), test_now, .not_found },
+        .{ listedBy(@fromBackingInt(2), unverified_ana), test_now, .needs_code },
+        .{ listedBy(@fromBackingInt(2), unverified_ana), closes.plus(1), .round_closed },
+        .{ listedBy(stranger, test_viewer), closes.plus(1), .round_closed },
         .{ .party, closes.plus(1), .round_closed },
         .{ .{ .plus_one = stranger }, opens.plus(-1), .round_not_open },
     };
     for (refused) |case| {
-        try std.testing.expectEqual(case[2], targetRefusal(&party, case[0], case[1]).?);
+        const got = targetRefusal(&party, case[0], case[1]);
+        try std.testing.expectEqual(@as(?TargetRefusal, case[2]), got);
     }
 }
 
@@ -495,12 +549,21 @@ fn checkRsvp(_: void, smith: *std.testing.Smith) !void {
     if (targetRefusal(&party, .party, fuzz_now)) |refusal| {
         try std.testing.expectEqualStrings(@tagName(refusal), @tagName(decision.outcome));
     }
-    const shown = page(&party, fuzz_now);
-    if (shown.can_add_plus_one) try std.testing.expect(shown.editable);
     const input: OperatorInput = .{
         .guest = state.fuzzId(state.GuestId, smith),
         .rsvp = smith.value(state.Rsvp),
     };
     const set = decideOperatorSet(&party, input, fuzz_now);
     if (set.outcome.isRefusal()) try std.testing.expectEqual(0, set.actions_count);
+    const viewer: member_email.Actor = .{
+        .guest = state.fuzzId(state.GuestId, smith),
+        .verified = smith.value(bool),
+    };
+    const shown = page(&party, viewer, fuzz_now);
+    if (shown.can_add_plus_one) try std.testing.expect(shown.editable);
+    // A row the viewer sees is one they may edit, and a verified viewer sees every member's.
+    for (shown.emailsSlice()) |index| {
+        try std.testing.expect(member_email.mayEdit(viewer, party.members[index].id));
+    }
+    if (viewer.verified) try std.testing.expectEqual(shown.listed_count, shown.emails_count);
 }

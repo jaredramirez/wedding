@@ -35,6 +35,14 @@ button,
   margin-top: 0.75rem;
 }
 
+/* htmx puts htmx-request on a form while its request is in flight. hx-sync="drop" drops a
+   second submit; this shows the button as busy. Disabling it, or turning off its pointer
+   events so a second tap lands on the page behind, would move focus to the body. */
+.htmx-request button {
+  opacity: 0.6;
+  cursor: progress;
+}
+
 .error {
   margin: 0.25rem 0;
   color: #a00;

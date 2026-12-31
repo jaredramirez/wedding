@@ -1,5 +1,7 @@
-//! The RSVP routes: the party's page, and the changes any signed-in member makes to it. Each
-//! change is parse, load, decide, apply, render. Every rule is in core; what is left here is
+//! The RSVP routes: the party's page, and the changes a signed-in member makes to it. Any
+//! member changes the answers, the plus-ones and the message; a member's email is set by that
+//! member, or by any member once a code was accepted for their session (`member_email.mayEdit`).
+//! Each change is parse, load, decide, apply, render. Every rule is in core; what is left here is
 //! which section, status and problem each outcome gets.
 //!
 //! A change loads its party with `.change` in a transaction of its own, so two members saving
@@ -71,6 +73,8 @@ const Typed = struct {
 
 const EmailsShown = struct {
     saved: bool = false,
+    /// The session tried another member's email, which it may not set.
+    needs_code: bool = false,
     /// A refused email for one member, as it was typed.
     row: ?struct { id: state.GuestId, email: []const u8, problem: View.EmailProblem } = null,
 };
@@ -84,6 +88,10 @@ const Answer = union(enum) {
     refused: struct { shown: Shown, target: ?rsvp.Target = null },
     round_closed,
     not_found,
+    /// Another member's email, from a session no code was accepted for: 403 with the Emails
+    /// section, which says how to confirm the guest's own, for htmx and in the whole page for a
+    /// plain form.
+    needs_code,
     signed_out,
 };
 
@@ -285,7 +293,7 @@ pub fn memberEmail(context: *RequestContext) !void {
     const form = switch (forms.parseEmail(fields)) {
         .form => |form| form,
         .errors => |errors| return respond(context, reply, party_id, .{ .refused = .{
-            .target = .{ .listed = guest },
+            .target = .{ .listed = .{ .guest = guest, .by = actor(context) } },
             .shown = refusedEmail(guest, typed, emailProblem(&errors)),
         } }),
     };
@@ -301,6 +309,7 @@ pub fn memberEmail(context: *RequestContext) !void {
         .saved, .unchanged => .{ .changed = .{ .section = .emails, .emails = .{ .saved = true } } },
         .email_taken => .{ .refused = .{ .shown = refusedEmail(guest, typed, .email_taken) } },
         .email_verified => .{ .refused = .{ .shown = refusedEmail(guest, typed, .email_fixed) } },
+        .needs_code => .needs_code,
         .not_found => .not_found,
         .round_not_open => .signed_out,
         .round_closed => .round_closed,
@@ -325,6 +334,7 @@ fn emailBody(
 ) !void {
     const party = try loadParty(context, party_id, .change);
     const input: core.member_email.Input = .{
+        .by = actor(context),
         .guest = guest,
         .email = email,
         .email_owner = try db.load.emailOwner(context.conn, email),
@@ -347,6 +357,7 @@ fn respond(
         .signed_out => return signedOut(context, reply),
         .not_found => return auth.notFound(context, reply),
         .round_closed => if (reply == .fragment) return refresh(context, 403),
+        .needs_code => {},
         .changed => if (reply == .page) return htmx.seeOther(context.res, "/rsvp"),
         .refused => {},
     }
@@ -362,6 +373,7 @@ fn respond(
             .{ .section = .answers },
             403,
         },
+        .needs_code => .{ .{ .section = .emails, .emails = .{ .needs_code = true } }, 403 },
         .changed => |shown| .{ shown, 200 },
         .refused => |refused| .{ refused.shown, 422 },
     };
@@ -378,6 +390,7 @@ fn settle(answer: Answer, party: *const state.Party, now: core.time.Timestamp) A
         .round_not_open => .signed_out,
         .round_closed => .round_closed,
         .not_found => .not_found,
+        .needs_code => .needs_code,
     };
 }
 
@@ -401,6 +414,12 @@ fn refresh(context: *RequestContext, status: u16) void {
 fn signedInParty(context: *const RequestContext) ?state.PartyId {
     if (!context.signed_in) return null;
     return context.session.?.party;
+}
+
+/// The signed-in guest, and whether a code was accepted for their session.
+fn actor(context: *const RequestContext) core.member_email.Actor {
+    const session = &context.session.?;
+    return .{ .guest = session.guest, .verified = session.verified };
 }
 
 fn loadParty(
@@ -449,11 +468,11 @@ fn render(context: *RequestContext, response: Response, shown: Shown) !void {
     res.status = response.status;
     res.content_type = .HTML;
     const party = &response.loaded.party;
-    const page_state = rsvp.page(party, context.now);
+    const page_state = rsvp.page(party, actor(context), context.now);
     var buffers: ViewBuffers = undefined;
     const answers = answersView(response.loaded, &page_state, shown.answers, &buffers.members);
     const plus_ones = plusOnesView(party, &page_state, shown.plus_ones, &buffers.plus_ones);
-    const emails = emailsView(party, &page_state, shown.emails, &buffers.emails);
+    const emails = emailsView(party, &page_state, actor(context), shown.emails, &buffers.emails);
     const w = res.writer();
     switch (response.reply) {
         .fragment => switch (shown.section) {
@@ -565,10 +584,11 @@ fn plusOnesView(
 fn emailsView(
     party: *const state.Party,
     page_state: *const rsvp.Page,
+    viewer: core.member_email.Actor,
     shown: EmailsShown,
     buffer: *[limits.party_guests_max]View.MemberEmail,
 ) View.Emails {
-    for (page_state.listedSlice(), buffer[0..page_state.listed_count]) |index, *view| {
+    for (page_state.emailsSlice(), buffer[0..page_state.emails_count]) |index, *view| {
         const member = &party.members[index];
         view.* = .{
             .id = member.id,
@@ -582,7 +602,20 @@ fn emailsView(
         view.email = .{ .text = row.email };
         view.problem = row.problem;
     }
-    return .{ .members = buffer[0..page_state.listed_count], .saved = shown.saved };
+    // The address the viewer's code goes to: their own, which they already see in their row.
+    var confirm: ?View.Confirm = null;
+    if (page_state.confirm_shown) {
+        confirm = .{ .email = null };
+        if (party.member(viewer.guest)) |own| {
+            if (own.email) |*email| confirm.?.email = .{ .text = email.slice() };
+        }
+    }
+    return .{
+        .members = buffer[0..page_state.emails_count],
+        .saved = shown.saved,
+        .confirm = confirm,
+        .needs_code = shown.needs_code,
+    };
 }
 
 // Parse errors, as the page words them.

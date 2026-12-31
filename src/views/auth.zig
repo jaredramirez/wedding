@@ -182,9 +182,12 @@ fn codeMessage(problem: CodeProblem) []const u8 {
     };
 }
 
+/// Renders `panel` and checks every htmx form in it drops a second submit, so each example
+/// test guards the forms it renders.
 fn renderTest(buffer: []u8, panel: Panel) ![]const u8 {
     var w: std.Io.Writer = .fixed(buffer);
     try renderPanel(&w, panel);
+    try html.expectEveryHtmxFormDropsRepeats(w.buffered());
     return w.buffered();
 }
 
@@ -309,8 +312,7 @@ fn checkPanel(_: void, smith: *std.testing.Smith) !void {
     const panel = fuzzPanel(smith, &texts);
     var first: [fuzz_panel_bytes_max]u8 = undefined;
     var second: [fuzz_panel_bytes_max]u8 = undefined;
-    try std.testing.expectEqualStrings(
-        try renderTest(&first, panel),
-        try renderTest(&second, panel),
-    );
+    const rendered = try renderTest(&first, panel);
+    try std.testing.expectEqualStrings(rendered, try renderTest(&second, panel));
+    try html.expectEveryHtmxFormDropsRepeats(rendered);
 }

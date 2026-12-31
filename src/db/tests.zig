@@ -1352,6 +1352,8 @@ const SetMemberEmail = struct {
         const party = (try load.party(conn, body.scratch.scratch(), party_id_1, .change)).?;
         const email = core.email_address.normalize("ana.r@example.com").address;
         const input: core.member_email.Input = .{
+            // Ana, from her link: her own email.
+            .by = .{ .guest = ana_id, .verified = false },
             .guest = ana_id,
             .email = email,
             .email_owner = try load.emailOwner(conn, email),

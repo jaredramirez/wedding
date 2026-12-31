@@ -1370,7 +1370,9 @@ test "GET /rsvp sends a visitor who is not signed in to /, and shows a guest the
     try std.testing.expect(!page.contains("Sol Later"));
     // Party 1 may bring no plus-ones, so the page has no plus-ones part.
     try std.testing.expect(!page.contains("plus-one"));
-    try std.testing.expect(page.contains("action=\"/party/members/2/email\""));
+    // From her link alone, the Emails section offers Ana only her own row.
+    try std.testing.expect(page.contains("action=\"/party/members/1/email\""));
+    try std.testing.expect(!page.contains("action=\"/party/members/2/email\""));
 }
 
 test "two members signed in apart see each other's answers, plain and with htmx" {
@@ -1823,11 +1825,13 @@ test "an email set while its guest confirms it is refused as confirmed, and stay
     defer harness.destroy();
     var rivera: Rivera = .{};
     try rivera.claim(harness);
+    var cookie_buffer: CookieBuffer = undefined;
+    const ana = try signInWithCode(harness, "ana@example.com", &cookie_buffer);
     // Luis's code accepted: his row locked, his email confirmed, not yet committed.
     const raced = try raceAgainst(
         harness,
         &.{"update guests set email_verified_at = now() where id = 2"},
-        withId(postForm(&routes.member_email, rivera.ana, "email=new%40example.com"), "2"),
+        withId(postForm(&routes.member_email, ana, "email=new%40example.com"), "2"),
     );
     defer gpa.free(raced.body);
     try std.testing.expect(raced.waited);
@@ -1872,11 +1876,19 @@ fn claimAna(harness: *Harness, buffer: *CookieBuffer) ![]const u8 {
     return claimAs(harness, ana_token, claimForm("ana@example.com"), buffer);
 }
 
+/// Ana claims her link and then signs in with a code, as a member must before setting another
+/// member's email. Returns the cookie of the session the code made.
+fn verifiedAna(harness: *Harness, buffer: *CookieBuffer) ![]const u8 {
+    var claim_buffer: CookieBuffer = undefined;
+    _ = try claimAna(harness, &claim_buffer);
+    return signInWithCode(harness, "ana@example.com", buffer);
+}
+
 test "a member's email is added and corrected until confirmed, and nothing is sent to it" {
     const harness = try Harness.create(.{});
     defer harness.destroy();
     var cookie_buffer: CookieBuffer = undefined;
-    const ana = try claimAna(harness, &cookie_buffer);
+    const ana = try verifiedAna(harness, &cookie_buffer);
     var none = try harness.send(.{ .route = &routes.rsvp_page, .cookie = ana });
     defer none.deinit();
     try expectPage(&none, 200, "<label for=\"email-2\">Luis Rivera</label>\n<input");
@@ -1910,8 +1922,10 @@ test "a member's email is added and corrected until confirmed, and nothing is se
     );
     try harness.expectRows(outbox_before, "select count(*) from email_outbox");
 
-    // Once Luis signs in with a code, the email is his and stays.
+    // Once Luis signs in with a code, the email is his and stays. Ana's own is set back to
+    // unconfirmed, so her row still has a form for the refusals below.
     _ = try harness.conn.exec("update guests set email_verified_at = now() where id = 2", .{});
+    _ = try harness.conn.exec("update guests set email_verified_at = null where id = 1", .{});
     const before = try snapshot(harness);
     defer gpa.free(before);
     var fixed = try harness.send(.{ .route = &routes.rsvp_page, .cookie = ana });
@@ -1967,6 +1981,140 @@ test "a member's email is added and corrected until confirmed, and nothing is se
     try std.testing.expectEqualStrings(before, after);
 }
 
+test "a session from a link alone sets its own email, and another member's is refused with 403" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    // A form that parses and one that does not get the same refusal, since the session is
+    // judged before the form, as the round and the id are.
+    for ([_][]const u8{ "email=ana.takes.over%40example.com", "email=nope" }) |form| {
+        const plain = withId(postForm(&routes.member_email, rivera.ana, form), "2");
+        var page = try harness.send(plain);
+        defer page.deinit();
+        try expectPage(&page, 403, "Only someone who has signed in with a code can add");
+        try std.testing.expect(page.contains("<html"));
+        var htmx_request = plain;
+        htmx_request.htmx = true;
+        var fragment = try harness.send(htmx_request);
+        defer fragment.deinit();
+        try expectFragment(&fragment, 403, "Only someone who has signed in with a code can add");
+        try std.testing.expect(std.mem.startsWith(u8, fragment.body(), "<h2>Emails</h2>"));
+        try std.testing.expect(fragment.contains("action=\"/login\""));
+    }
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    // Her own email is hers to correct, plain and with htmx.
+    try expectStatus(harness, 303, withId(
+        postForm(&routes.member_email, rivera.ana, "email=ana.r%40example.com"),
+        "1",
+    ));
+    var own = try harness.send(withId(
+        postFormHtmx(&routes.member_email, rivera.ana, "email=ana.s%40example.com"),
+        "1",
+    ));
+    defer own.deinit();
+    try expectFragment(&own, 200, "The email was saved.");
+    try harness.expectRows(1, "select count(*) from guests where id = 1 " ++
+        "and email = 'ana.s@example.com'");
+    // Signed in with a code, she may set Luis's, plain and with htmx.
+    var cookie_buffer: CookieBuffer = undefined;
+    const ana = try signInWithCode(harness, "ana.s@example.com", &cookie_buffer);
+    try expectStatus(harness, 303, withId(
+        postForm(&routes.member_email, ana, "email=luis.r%40example.com"),
+        "2",
+    ));
+    var verified = try harness.send(withId(
+        postFormHtmx(&routes.member_email, ana, "email=luis.s%40example.com"),
+        "2",
+    ));
+    defer verified.deinit();
+    try expectFragment(&verified, 200, "The email was saved.");
+    try harness.expectRows(1, "select count(*) from guests where id = 2 " ++
+        "and email = 'luis.s@example.com' and email_verified_at is null");
+}
+
+test "a page for a session from a link alone holds no other member's address or form" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    var page = try harness.send(.{ .route = &routes.rsvp_page, .cookie = rivera.ana });
+    defer page.deinit();
+    try expectPage(&page, 200, "Your email lets you sign in on your own.");
+    try std.testing.expect(page.contains("value=\"ana@example.com\""));
+    try std.testing.expect(page.contains("action=\"/party/members/1/email\""));
+    try std.testing.expect(!page.contains("luis@example.com"));
+    try std.testing.expect(!page.contains("/party/members/2/email"));
+    try std.testing.expect(!page.contains("<label for=\"email-2\">"));
+    // How to confirm her own, which goes to the sign-in route with her address.
+    try std.testing.expect(page.contains("<form method=\"post\" action=\"/login\">\n" ++
+        "<input type=\"hidden\" name=\"email\" value=\"ana@example.com\">"));
+    // The same session's section, swapped in after a save, holds no more.
+    var fragment = try harness.send(withId(
+        postFormHtmx(&routes.member_email, rivera.ana, "email=ana%40example.com"),
+        "1",
+    ));
+    defer fragment.deinit();
+    try expectFragment(&fragment, 200, "The email was saved.");
+    try std.testing.expect(!fragment.contains("luis@example.com"));
+    try std.testing.expect(!fragment.contains("/party/members/2/email"));
+    // Signed in with a code, Ana sees Luis's row and its address, and no line about codes.
+    var cookie_buffer: CookieBuffer = undefined;
+    const ana = try signInWithCode(harness, "ana@example.com", &cookie_buffer);
+    var verified = try harness.send(.{ .route = &routes.rsvp_page, .cookie = ana });
+    defer verified.deinit();
+    try expectPage(&verified, 200, "value=\"luis@example.com\"");
+    try std.testing.expect(verified.contains("action=\"/party/members/2/email\""));
+    try std.testing.expect(!verified.contains("action=\"/login\">"));
+}
+
+test "a link-alone page for the party's second member confirms their address, not the first's" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    // Ana, member 1, holds an unconfirmed address; Luis, member 2, views from his link alone.
+    try harness.expectRows(1, "select count(*) from guests where id = 1 " ++
+        "and email = 'ana@example.com' and email_verified_at is null");
+    const luis_confirm = "<form method=\"post\" action=\"/login\">\n" ++
+        "<input type=\"hidden\" name=\"email\" value=\"luis@example.com\">";
+    for ([_]bool{ false, true }) |htmx| {
+        var page = try harness.send(.{
+            .route = &routes.rsvp_page,
+            .cookie = rivera.luis,
+            .htmx = htmx,
+        });
+        defer page.deinit();
+        try expectPage(&page, 200, luis_confirm);
+        try std.testing.expect(!page.contains("ana@example.com"));
+        try std.testing.expect(!page.contains("/party/members/1/email"));
+    }
+    // His own section, swapped in after he saves his own address, plain and with htmx.
+    try expectStatus(harness, 303, withId(
+        postForm(&routes.member_email, rivera.luis, "email=luis%40example.com"),
+        "2",
+    ));
+    var fragment = try harness.send(withId(
+        postFormHtmx(&routes.member_email, rivera.luis, "email=luis%40example.com"),
+        "2",
+    ));
+    defer fragment.deinit();
+    try expectFragment(&fragment, 200, luis_confirm);
+    try std.testing.expect(!fragment.contains("ana@example.com"));
+    // Refused on Ana's row, the section he gets back holds his address only.
+    var refused = try harness.send(withId(
+        postFormHtmx(&routes.member_email, rivera.luis, "email=x%40example.com"),
+        "1",
+    ));
+    defer refused.deinit();
+    try expectFragment(&refused, 403, luis_confirm);
+    try std.testing.expect(!refused.contains("ana@example.com"));
+}
+
 /// A member's email set on a thread of its own, which waits on the unique index while another
 /// transaction holds the same address.
 const RacingEmail = struct {
@@ -1995,7 +2143,7 @@ test "two members setting one address on two guests at once: the second sees it 
     const harness = try Harness.create(.{});
     defer harness.destroy();
     var cookie_buffer: CookieBuffer = undefined;
-    const ana = try claimAna(harness, &cookie_buffer);
+    const ana = try verifiedAna(harness, &cookie_buffer);
     // Another party's member setting the same address, as its transaction holds it.
     var holder = try harness.test_db.open();
     defer holder.deinit();
@@ -2261,13 +2409,14 @@ test "the log of a whole RSVP holds no name, email, message, token or cookie" {
         "name=Zed+Q&dietary=none",
     ), zed));
     try expectStatus(harness, 303, withId(postForm(&routes.plus_one_remove, ana, ""), zed));
+    // Ana's own email, which her session from the link may change.
     try expectStatus(harness, 303, withId(
         postForm(&routes.member_email, ana, "email=luis%40example.com"),
-        "2",
+        "1",
     ));
     try expectStatus(harness, 422, withId(
-        postForm(&routes.member_email, ana, "email=ana%40example.com"),
-        "2",
+        postForm(&routes.member_email, ana, "email=nope%40"),
+        "1",
     ));
     const logged = harness.log.written();
     try std.testing.expectEqual(9, std.mem.count(u8, logged, "\n"));

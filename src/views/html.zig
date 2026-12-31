@@ -51,6 +51,16 @@ pub const Invalid = struct {
 /// The longest replacement `escape` writes for one input byte, `&quot;`.
 pub const escape_expansion_max = 6;
 
+/// For the views' example tests and fuzz targets: every form htmx takes over in `page` drops
+/// a submit made while its request is in flight, so a double tap sends one request. Text a
+/// guest typed is escaped, so it holds neither attribute.
+pub fn expectEveryHtmxFormDropsRepeats(page: []const u8) !void {
+    try std.testing.expectEqual(
+        std.mem.count(u8, page, " hx-post=\""),
+        std.mem.count(u8, page, " hx-sync=\"drop\">"),
+    );
+}
+
 /// Writes `text` with `&`, `<`, `>`, `"` and `'` replaced by character references.
 pub fn escape(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     var run_start: usize = 0;

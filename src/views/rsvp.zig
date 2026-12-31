@@ -57,6 +57,10 @@ const plus_one_add_start = @embedFile("templates/plus_one_add_start.html");
 const plus_one_add_fields = @embedFile("templates/plus_one_add_fields.html");
 const plus_one_add_end = @embedFile("templates/plus_one_add_end.html");
 const emails_heading = @embedFile("templates/emails_heading.html");
+const emails_intro = @embedFile("templates/emails_intro.html");
+const emails_intro_own = @embedFile("templates/emails_intro_own.html");
+const email_confirm = @embedFile("templates/email_confirm.html");
+const email_confirm_first = @embedFile("templates/email_confirm_first.html");
 const email_fixed = @embedFile("templates/email_fixed.html");
 const email_fixed_end = @embedFile("templates/email_fixed_end.html");
 const email_form_start = @embedFile("templates/email_form_start.html");
@@ -162,8 +166,18 @@ pub const PlusOneProblem = enum {
 pub const PlusOneNotice = enum { added, saved, removed };
 
 pub const Emails = struct {
+    /// The rows the viewer may edit: every listed member's, or only their own.
     members: []const MemberEmail,
     saved: bool,
+    /// For a session no code was accepted for: how to add the rest of the party's emails.
+    confirm: ?Confirm,
+    /// The session tried another member's email, which it may not set yet.
+    needs_code: bool,
+};
+
+pub const Confirm = struct {
+    /// The viewer's own email, which a code is sent to. Null when they have none yet.
+    email: ?html.Html,
 };
 
 pub const MemberEmail = struct {
@@ -375,7 +389,10 @@ fn renderPlusOnesRead(w: *std.Io.Writer, view: PlusOnes) std.Io.Writer.Error!voi
 pub fn renderEmails(w: *std.Io.Writer, view: Emails) std.Io.Writer.Error!void {
     comptime html.checkView(Emails);
     try w.writeAll(emails_heading);
+    try w.writeAll(if (view.confirm == null) emails_intro else emails_intro_own);
     if (view.saved) try renderNotice(w, "The email was saved.");
+    if (view.needs_code) try renderError(w, "Only someone who has signed in with a code can " ++
+        "add or change another member's email. Confirm your own first, below.");
     try w.print(list_start, .{ .class = html.Html{ .text = "emails" } });
     for (view.members) |member| {
         const id = @backingInt(member.id);
@@ -402,6 +419,11 @@ pub fn renderEmails(w: *std.Io.Writer, view: Emails) std.Io.Writer.Error!void {
         });
     }
     try w.writeAll(list_end);
+    const confirm = view.confirm orelse return;
+    // A plain form: `POST /login` answers with the page holding the code form, whose code
+    // then signs the guest in and brings them back to `/rsvp`.
+    const email = confirm.email orelse return w.writeAll(email_confirm_first);
+    try w.print(email_confirm, .{ .email = email });
 }
 
 fn renderDietaryOptions(w: *std.Io.Writer, dietary: Dietary) std.Io.Writer.Error!void {
@@ -595,13 +617,21 @@ fn testPage(editable: bool) Page {
             .add_problem = null,
             .notice = null,
         },
-        .emails = if (editable) .{ .members = &test_emails, .saved = false } else null,
+        .emails = if (editable) .{
+            .members = &test_emails,
+            .saved = false,
+            .confirm = null,
+            .needs_code = false,
+        } else null,
     };
 }
 
+/// Renders `view` and checks every htmx form in it drops a second submit, so each example
+/// test guards the forms it renders.
 fn renderTest(buffer: []u8, view: Page) ![]const u8 {
     var w: std.Io.Writer = .fixed(buffer);
     try render(&w, view);
+    try html.expectEveryHtmxFormDropsRepeats(w.buffered());
     return w.buffered();
 }
 
@@ -661,6 +691,44 @@ test "an open party's plus-ones and emails have their own forms, swapping their 
     try expectHas(page, "Another guest already uses that email.");
     try expectHas(page, "name=\"email\" type=\"email\" autocomplete=\"off\" required value=\"\">" ++
         "\n<button id=\"email-save-3\" type=\"submit\">Add email");
+}
+
+test "a guest from their link alone sees their own email row and how to confirm it, not others'" {
+    var buffer: [8 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    const own = [_]MemberEmail{.{
+        .id = @fromBackingInt(2),
+        .name = .{ .text = "Luis Rivera" },
+        .status = .unverified,
+        .email = .{ .text = "luis@\"example.com" },
+        .problem = null,
+    }};
+    try renderEmails(&w, .{
+        .members = &own,
+        .saved = false,
+        .confirm = .{ .email = .{ .text = "luis@\"example.com" } },
+        .needs_code = true,
+    });
+    const part = w.buffered();
+    try expectHas(part, "Your email lets you sign in on your own.");
+    try expectLacks(part, "Add an email for someone in your party");
+    try expectHas(part, "<p class=\"error\" role=\"alert\">Only someone who has signed in");
+    try expectHas(part, "action=\"/party/members/2/email\"");
+    // A plain form to the sign-in route, with the guest's own address, after their row.
+    try expectHas(part, "</ul>\n<p>Once you have confirmed your own email");
+    try expectHas(part, "<form method=\"post\" action=\"/login\">\n" ++
+        "<input type=\"hidden\" name=\"email\" value=\"luis@&quot;example.com\">");
+    try std.testing.expectEqual(1, std.mem.count(u8, part, "<li>"));
+    var none: [4 * 1024]u8 = undefined;
+    var v: std.Io.Writer = .fixed(&none);
+    try renderEmails(&v, .{
+        .members = &.{},
+        .saved = false,
+        .confirm = .{ .email = null },
+        .needs_code = false,
+    });
+    try expectHas(v.buffered(), "Once you have added your own email above and confirmed it");
+    try expectLacks(v.buffered(), "action=\"/login\"");
 }
 
 test "a party at its limit gets no add form, and a refused add says why" {
@@ -826,6 +894,11 @@ fn fuzzPage(smith: *std.testing.Smith, storage: *FuzzStorage) Page {
         .emails = if (editable) .{
             .members = storage.emails[0..members_count],
             .saved = smith.value(bool),
+            // Last, so the corpus entries written before them decode as they did.
+            .confirm = if (smith.value(bool)) .{
+                .email = if (smith.value(bool)) texts[0] else null,
+            } else null,
+            .needs_code = smith.value(bool),
         } else null,
     };
 }
@@ -873,6 +946,7 @@ fn checkPage(_: void, smith: *std.testing.Smith) !void {
     const page = try renderTest(&first, view);
     try std.testing.expectEqualStrings(page, try renderTest(&second, view));
     if (!view.header.editable) try std.testing.expectEqual(null, std.mem.find(u8, page, "<form"));
+    try html.expectEveryHtmxFormDropsRepeats(page);
     // The message, escaped, is the whole of a block that sets its own direction.
     var escaped: [fuzz_text_bytes_max * html.escape_expansion_max]u8 = undefined;
     var w: std.Io.Writer = .fixed(&escaped);

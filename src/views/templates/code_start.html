@@ -1,5 +1,5 @@
 <h2>Check your email</h2>
 <p>We sent a six-digit code to {[email]f}. It works for {[minutes]d} minutes.</p>
-<form method="post" action="/login/code" hx-post="/login/code" hx-target="#account" hx-swap="innerHTML">
+<form method="post" action="/login/code" hx-post="/login/code" hx-target="#account" hx-swap="innerHTML" hx-sync="drop">
 <input type="hidden" name="email" value="{[email]f}">
 <label for="code">Code</label>

@@ -1213,9 +1213,9 @@ fn pickSession(run: *Run, choice: u64) ?login.Session {
     return test_model.loadSession(run.sessions[choice % run.sessions_count]).?;
 }
 
-/// A request with the cookie of the session `choice` picks. Returns its guest when it signs
+/// A request with the cookie of the session `choice` picks. Returns the session when it signs
 /// them in.
-fn useSession(run: *Run, choice: u64) !?GuestId {
+fn useSession(run: *Run, choice: u64) !?login.Session {
     const session = pickSession(run, choice);
     const decision = login.decideSession(if (session) |*found| found else null, run.now);
     run.apply(decision.slice());
@@ -1230,7 +1230,7 @@ fn useSession(run: *Run, choice: u64) !?GuestId {
             reachState(run, .session_in_unopened_round);
         }
     }
-    return if (decision.outcome == .signed_in) session.?.guest else null;
+    return if (decision.outcome == .signed_in) session.? else null;
 }
 
 /// `POST /logout` with the cookie of the session `a` picks. It revokes that session and no
@@ -1286,7 +1286,8 @@ const PartyStep = enum {
 };
 
 fn partyStep(run: *Run, step: PartyStep, params: Params) !void {
-    const guest = (try useSession(run, params.a)) orelse return;
+    const session = (try useSession(run, params.a)) orelse return;
+    const guest = session.guest;
     const party_id = test_model.guestAt(guest).party;
     var members: [limits.party_guests_max]state.Member = undefined;
     const party = test_model.partyState(party_id, &members);
@@ -1321,12 +1322,17 @@ fn partyStep(run: *Run, step: PartyStep, params: Params) !void {
         .set_member_email => taken: {
             const email = run.email(params.b);
             const input: member_email.Input = .{
+                .by = .{ .guest = guest, .verified = session.verified },
                 .guest = member,
                 .email = email,
                 .email_owner = test_model.emailOwner(email),
             };
             const decision = member_email.decide(&party, &input, run.now);
             reach(run, decision.outcome);
+            // A session from a link alone changes no other member's email.
+            if (!session.verified and member != guest) {
+                try std.testing.expectEqual(0, decision.actions_count);
+            }
             break :taken decision.slice();
         },
     };
@@ -1828,6 +1834,9 @@ const corpus_party_page = sequence(park_in_round_2, &.{
     .{ .view_link, .{ .a = 0 } },
     .{ .claim, .{ .a = 0, .b = 2 } },
     .{ .claim, .{ .a = 4 * 1, .b = 1 } },
+    // Ana, from her link alone: Bo's email is refused, her own is hers to set.
+    .{ .set_member_email, .{ .a = 0, .b = 5, .c = 1 } },
+    .{ .set_member_email, .{ .a = 0, .b = 1, .c = 0 } },
     .{ .request_code, .{ .a = 1 } },
     .{ .enter_code, .{ .a = 1 | wrong_code } },
     .{ .enter_code, .{ .a = 1 } },

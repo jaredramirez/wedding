@@ -1,7 +1,12 @@
-//! A listed member's email, set by any member of their party so that person can sign in.
-//! Adding one sends nothing. Any member can correct it until a code has been accepted for it;
-//! after that it is fixed. Correcting it ends the guest's outstanding codes, so a code sent
-//! to the old address cannot verify the new one.
+//! A listed member's email, set by a member of their party so that person can sign in. Adding
+//! one sends nothing. It can be corrected until a code has been accepted for it; after that it
+//! is fixed. Correcting it ends the guest's outstanding codes, so a code sent to the old
+//! address cannot verify the new one.
+//!
+//! A session no code was accepted for, which a claimed link makes, sets only its own guest's
+//! email. Setting another member's needs a session a code was accepted for: otherwise whoever
+//! holds one link could put an address of theirs on a party-mate, sign in as that member with
+//! a code sent there, and lock the member out.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -12,7 +17,19 @@ const EmailAddress = @import("email_address.zig").EmailAddress;
 
 const Timestamp = time.Timestamp;
 
+/// Who sets the email: the signed-in guest, and whether a code was accepted for their session.
+pub const Actor = struct {
+    guest: state.GuestId,
+    verified: bool,
+};
+
+/// Whether `actor` may set or correct `member`'s email.
+pub fn mayEdit(actor: Actor, member: state.GuestId) bool {
+    return actor.verified or actor.guest == member;
+}
+
 pub const Input = struct {
+    by: Actor,
     guest: state.GuestId,
     email: EmailAddress,
     /// The guest who has the email, if anyone does.
@@ -25,6 +42,8 @@ pub const Outcome = enum {
     unchanged,
     /// The id is not a listed member of the party.
     not_found,
+    /// Another member's email, from a session no code was accepted for.
+    needs_code,
     /// A code was accepted for the member's email, which is fixed now.
     email_verified,
     /// Another guest has the email.
@@ -63,6 +82,7 @@ pub fn decide(party: *const state.Party, input: *const Input, now: Timestamp) De
         .round_closed => .round_closed,
     });
     const member = party.listedMember(input.guest) orelse return .refuse(.not_found);
+    if (!mayEdit(input.by, member.id)) return .refuse(.needs_code);
     // Before the address is compared: the page hides a fixed email, so every attempt on one
     // gets the same answer, and none confirms a guess.
     if (member.email_verified) return .refuse(.email_verified);
@@ -110,8 +130,16 @@ const test_party: state.Party = .{
     .members = &members,
 };
 
+/// A verified member, who may set anyone's email: Mia, whose own is fixed.
+const verified_mia: Actor = .{ .guest = @fromBackingInt(3), .verified = true };
+
 fn outcomeFor(guest: i64, owner: ?i64, now: Timestamp) Outcome {
+    return outcomeBy(verified_mia, guest, owner, now);
+}
+
+fn outcomeBy(by: Actor, guest: i64, owner: ?i64, now: Timestamp) Outcome {
     const input: Input = .{
+        .by = by,
         .guest = @fromBackingInt(guest),
         .email = email_address.normalize("new@example.com").address,
         .email_owner = if (owner) |id| @fromBackingInt(id) else null,
@@ -119,8 +147,31 @@ fn outcomeFor(guest: i64, owner: ?i64, now: Timestamp) Outcome {
     return decide(&test_party, &input, now).outcome;
 }
 
+test "a session no code was accepted for sets only its own guest's email" {
+    const unverified_ana: Actor = .{ .guest = @fromBackingInt(1), .verified = false };
+    const verified_ana: Actor = .{ .guest = @fromBackingInt(1), .verified = true };
+    try std.testing.expectEqual(.saved, outcomeBy(unverified_ana, 1, null, test_now));
+    try std.testing.expectEqual(.needs_code, outcomeBy(unverified_ana, 2, null, test_now));
+    // Refused before the email is looked at, so a fixed or taken one tells it nothing.
+    try std.testing.expectEqual(.needs_code, outcomeBy(unverified_ana, 3, null, test_now));
+    try std.testing.expectEqual(.needs_code, outcomeBy(unverified_ana, 2, 2, test_now));
+    try std.testing.expectEqual(.saved, outcomeBy(verified_ana, 2, null, test_now));
+    try std.testing.expectEqual(.saved, outcomeBy(verified_ana, 1, null, test_now));
+    // The round and the id are judged first, whatever the session.
+    try std.testing.expectEqual(.not_found, outcomeBy(unverified_ana, 4, null, test_now));
+    try std.testing.expectEqual(.round_closed, outcomeBy(unverified_ana, 2, null, closes.plus(1)));
+    try std.testing.expect(mayEdit(unverified_ana, @fromBackingInt(1)));
+    try std.testing.expect(!mayEdit(unverified_ana, @fromBackingInt(2)));
+    try std.testing.expect(mayEdit(verified_ana, @fromBackingInt(2)));
+    // The party's second member, from his link: his own row, and not the first member's.
+    const unverified_luis: Actor = .{ .guest = @fromBackingInt(2), .verified = false };
+    try std.testing.expectEqual(.saved, outcomeBy(unverified_luis, 2, null, test_now));
+    try std.testing.expectEqual(.needs_code, outcomeBy(unverified_luis, 1, null, test_now));
+}
+
 test "a member's email is set or corrected, ending their codes, and sends nothing" {
     const input: Input = .{
+        .by = verified_mia,
         .guest = @fromBackingInt(2),
         .email = email_address.normalize("luis.r@example.com").address,
         .email_owner = null,
@@ -161,13 +212,20 @@ test "only a listed member of the party gets an email, and only while the round 
 }
 
 const fuzz_corpus: []const []const u8 = &.{
-    // Bo gets an email nobody has.
+    // Ana, signed in with a code, gives Bo an email nobody has.
     state.fuzzInput(fuzz_ana_and_bo ++ &[_]state.FuzzChoice{
         .{ .signed = 2 }, .{ .int = 1 }, .{ .int = 0 }, state.fuzzDay(30),
+        .{ .signed = 1 }, .{ .int = 1 },
     }),
-    // Bo gets the email Ana has.
+    // Ana, signed in with a code, gives Bo the email Ana has.
     state.fuzzInput(fuzz_ana_and_bo ++ &[_]state.FuzzChoice{
         .{ .signed = 2 }, .{ .int = 1 }, .{ .int = 1 }, .{ .signed = 1 }, state.fuzzDay(30),
+        .{ .signed = 1 }, .{ .int = 1 },
+    }),
+    // Ana, from her link alone, tries to give Bo an email.
+    state.fuzzInput(fuzz_ana_and_bo ++ &[_]state.FuzzChoice{
+        .{ .signed = 2 }, .{ .int = 1 }, .{ .int = 0 }, state.fuzzDay(30),
+        .{ .signed = 1 }, .{ .int = 0 },
     }),
 };
 
@@ -180,16 +238,29 @@ test "fuzz: any party and member email returns an outcome, and a refusal carries
 fn checkMemberEmail(_: void, smith: *std.testing.Smith) !void {
     var storage: state.FuzzParty = undefined;
     const fuzz_party = state.fuzzParty(smith, &storage);
-    const input: Input = .{
-        .guest = @fromBackingInt(smith.valueRangeAtMost(i64, 1, limits.party_guests_max + 1)),
-        .email = state.fuzzEmail(smith),
-        .email_owner = if (smith.value(bool)) state.fuzzId(state.GuestId, smith) else null,
-    };
+    const guest_backing = smith.valueRangeAtMost(i64, 1, limits.party_guests_max + 1);
+    const guest: state.GuestId = @fromBackingInt(guest_backing);
+    const email = state.fuzzEmail(smith);
+    const owned = smith.value(bool);
+    const email_owner: ?state.GuestId = if (owned) state.fuzzId(state.GuestId, smith) else null;
     const fuzz_now = state.fuzzTimestamp(smith);
+    // Last, so the corpus entries written before the rule decode as they did.
+    const by: Actor = .{
+        .guest = @fromBackingInt(smith.valueRangeAtMost(i64, 1, limits.party_guests_max + 1)),
+        .verified = smith.value(bool),
+    };
+    const input: Input = .{
+        .by = by,
+        .guest = guest,
+        .email = email,
+        .email_owner = email_owner,
+    };
     const decision = decide(&fuzz_party, &input, fuzz_now);
     if (decision.outcome.isRefusal()) try std.testing.expectEqual(0, decision.actions_count);
+    // An unverified session changes no other member's email.
+    if (decision.actions_count > 0) try std.testing.expect(mayEdit(by, guest));
     // A form that did not parse is refused as the decision refuses one that did.
-    const target: rsvp.Target = .{ .listed = input.guest };
+    const target: rsvp.Target = .{ .listed = .{ .guest = input.guest, .by = by } };
     if (rsvp.targetRefusal(&fuzz_party, target, fuzz_now)) |refusal| {
         try std.testing.expectEqualStrings(@tagName(refusal), @tagName(decision.outcome));
     }

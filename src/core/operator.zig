@@ -146,16 +146,18 @@ pub const PartyMate = struct {
 
 /// Why `wedding unlink-email` lists a party-mate.
 pub const MateStatus = enum {
-    /// Anyone signed in to the party may still change it, the unlinked guest included.
+    /// Any member signed in with a code may still change it, and its own guest from their link.
     unconfirmed,
     /// Confirmed since the unlinked guest's first session, so that session may have set it.
     confirmed_since_session,
 };
 
-/// Whether `wedding unlink-email` lists `mate` for the operator to check, and why. A session
-/// from a claimed link, before any code, may set a party-mate's unconfirmed email, so the
-/// guest being unlinked may have put an address of theirs on a member and confirmed it with a
-/// code sent there. Every unconfirmed email is listed, and every one confirmed at or after
+/// Whether `wedding unlink-email` lists `mate` for the operator to check, and why. A session a
+/// code was accepted for may set a party-mate's unconfirmed email, so a guest being unlinked
+/// who confirmed a mailbox of theirs with a code may have put an address of theirs on a member
+/// and confirmed that with a code sent there too. The list does not narrow itself to guests
+/// who had such a session: it errs toward listing an email the owner then checks.
+/// Every unconfirmed email is listed, and every one confirmed at or after
 /// `first_session_at`, the unlinked guest's first session, or none when they had none. An
 /// email confirmed before that session could not have been set by it.
 pub fn unlinkFollowUp(mate: PartyMate, first_session_at: ?Timestamp) ?MateStatus {
