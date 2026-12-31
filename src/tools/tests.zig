@@ -1590,3 +1590,245 @@ test "unlink-email lists the party's emails set since the guest's first session"
         "select count(*) from sessions where revoked_at is null",
     ));
 }
+
+// Stored rows core refuses.
+
+/// The commands of `prod_runs` that read the name of the Rivera household's Luis, given `dev`,
+/// and so stop on one a database client set. `send-invites` reads only the guests it would
+/// text, and the seed has texted Luis. `export` is run on its own, into a scratch directory.
+const stops_on_rivera = [_][]const u8{
+    "parties",      "unclaimed",    "link",     "import",
+    "unlink-email", "reset-invite", "set-rsvp", "plus-one",
+};
+
+test "a command that meets a stored row core refuses stops before it prints, and changes nothing" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    try harness.exec("update guests set name = ' Luis Rivera' where name = 'Luis Rivera'", .{});
+    const luis_id = try harness.count("select id from guests where name = ' Luis Rivera'");
+    for (prod_runs) |prod_run| {
+        if (std.mem.eql(u8, prod_run.name, "export")) continue;
+        errdefer std.debug.print("command: {s}\n", .{prod_run.name});
+        var args_buffer: [8][]const u8 = undefined;
+        @memcpy(args_buffer[0..prod_run.args.len], prod_run.args);
+        args_buffer[0] = "dev";
+        // A list that spells the name right, which the import still does not take as a fix.
+        if (std.mem.eql(u8, prod_run.name, "import")) args_buffer[1] = sample;
+        const args = args_buffer[0..prod_run.args.len];
+        const stops = for (stops_on_rivera) |name| {
+            if (std.mem.eql(u8, name, prod_run.name)) break true;
+        } else false;
+        const before = try harness.hash();
+        const ran = harness.run(prod_run.command, args);
+        if (!stops) {
+            // It reads no member of the party, so it goes on as it would.
+            _ = try ran;
+            continue;
+        }
+        try std.testing.expectError(error.StoredRowInvalid, ran);
+        try std.testing.expectEqualStrings("", harness.out.written());
+        try std.testing.expectEqualStrings("", harness.err.written());
+        try std.testing.expectEqualStrings(&before, &(try harness.hash()));
+        const found = db.check.lastInvalid();
+        try std.testing.expectEqualStrings("guests", found.table);
+        try std.testing.expectEqual(luis_id, found.id);
+        try std.testing.expectEqualStrings("name", found.column);
+        // The line `wedding` ends on, which never holds the value.
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        const applying = std.mem.eql(u8, args[args.len - 1], "--apply");
+        try main.writeStopped(&line.writer, .{
+            .command = prod_run.name,
+            .err = error.StoredRowInvalid,
+            .invalid = found,
+            .applying = applying,
+        });
+        try std.testing.expectEqual(1, std.mem.count(u8, line.written(), "\n"));
+        try expectContains(line.written(), ": stopped: a stored row breaks core's rules: " ++
+            "guests row ");
+        try expectContains(line.written(), ", name; that column needs a value core accepts");
+        try std.testing.expect(std.mem.find(u8, line.written(), "Luis") == null);
+        if (applying) try expectContains(line.written(), "; nothing was changed\n");
+    }
+
+    // send-invites stops on a guest it would text before it prints or texts anyone. Ana, whose
+    // lower id it reaches first, is untexted too, so a run that printed as it went would print
+    // her text before it met Wei.
+    try harness.exec("update guests set name = ' Wei Chen', invite_sent_at = null " ++
+        "where name = 'Wei Chen'", .{});
+    try harness.exec("update guests set invite_sent_at = null where name = 'Ana Rivera'", .{});
+    try std.testing.expect(try harness.count("select id from guests where name = 'Ana Rivera'") <
+        try harness.count("select id from guests where name = ' Wei Chen'"));
+    for ([_][]const []const u8{
+        &.{ "dev", "Round 1" },
+        &.{ "dev", "Round 1", "--send" },
+    }) |args| {
+        const before = try harness.hash();
+        const sent = harness.run(sendInvitesWithoutSender, args);
+        try std.testing.expectError(error.StoredRowInvalid, sent);
+        try std.testing.expectEqualStrings("", harness.out.written());
+        try std.testing.expectEqualStrings("", harness.err.written());
+        try std.testing.expectEqualStrings(&before, &(try harness.hash()));
+        try std.testing.expectEqualStrings("name", db.check.lastInvalid().column);
+    }
+
+    // An export stops before it makes its file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const export_conn = try harness.test_db.open();
+    var session: env.Session = .{ .environment = env.get(.dev), .conn = export_conn };
+    defer session.close();
+    const at: reports.ExportAt = .{ .io = std.testing.io, .dir = tmp.dir, .file_name = "g.csv" };
+    const context = harness.context();
+    const outputs: reports.Outputs = .{ .out = context.out, .err = context.err };
+    const export_args = .{ &session, at, outputs };
+    const exported = db.connect.readTransaction(&session.conn, reports.writeExport, export_args);
+    try std.testing.expectError(error.StoredRowInvalid, exported);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "g.csv", .{}));
+    // The connection the export stopped on goes on answering.
+    try std.testing.expect(db.connect.usable(&session.conn));
+}
+
+/// A command that prints a stored time, and the statement that stores it, with `{s}` for the
+/// time.
+const TimeRun = struct {
+    command: Command,
+    args: []const []const u8,
+    sql: []const u8,
+    column: []const u8,
+    /// What the command prints of the earliest time the event's zone can show, when it shows it.
+    shown: []const u8 = "",
+};
+
+const time_runs = [_]TimeRun{
+    .{
+        .command = changes.round,
+        .args = &.{ "dev", "Round 1", "--open", "2027-01-10", "--apply" },
+        .sql = "update invite_rounds set opens_at = {s} where name = 'Round 1'",
+        .column = "opens_at",
+    },
+    .{
+        .command = reports.outbox,
+        .args = &.{"dev"},
+        .sql = "update email_outbox set created_at = {s}",
+        .column = "created_at",
+        .shown = "2000-01-01 00:00:00 -04:00",
+    },
+    .{
+        .command = changes.unlinkEmail,
+        .args = &.{ "dev", "ana@example.com" },
+        .sql = "update guests set email_verified_at = {s} where name = 'Luis Rivera'",
+        .column = "email_verified_at",
+    },
+    .{
+        .command = reports.parties,
+        .args = &.{"dev"},
+        .sql = "update guests set invite_sent_at = {s} where name = 'Priya Patel'",
+        .column = "invite_sent_at",
+    },
+};
+
+test "a stored time the event's zone cannot show stops each command that prints times" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    try harness.exec("insert into email_outbox (kind, to_email, subject, body_text, " ++
+        "body_html, created_at) values ('login_code', 'ana@example.com', 's', 't', 'h', " ++
+        "'2027-01-01')", .{});
+    inline for (time_runs) |time_run| {
+        errdefer std.debug.print("command: {s}\n", .{time_run.sql});
+        var sql_buffer: [160]u8 = undefined;
+        // In range in UTC, and before `time.timestamp_min` in the event's zone.
+        const early = "'2000-01-01 03:59:59.999999'";
+        try harness.exec(try std.fmt.bufPrint(&sql_buffer, time_run.sql, .{early}), .{});
+        const before = try harness.hash();
+        const ran = harness.run(time_run.command, time_run.args);
+        try std.testing.expectError(error.StoredRowInvalid, ran);
+        try std.testing.expectEqualStrings("", harness.out.written());
+        try std.testing.expectEqualStrings(time_run.column, db.check.lastInvalid().column);
+        try std.testing.expectEqualStrings(&before, &(try harness.hash()));
+        // The first instant it can show is a time like any other.
+        const first = "'2000-01-01 04:00'";
+        try harness.exec(try std.fmt.bufPrint(&sql_buffer, time_run.sql, .{first}), .{});
+        const printed = try harness.expectRun(time_run.command, time_run.args);
+        try expectContains(printed, time_run.shown);
+    }
+}
+
+test "a party past its listed limit stops unlink-email with the line the party loader gives" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    try harness.exec("insert into guests (party_id, name, invited_by) select party_id, " ++
+        "'Guest ' || n, 'bride' from guests, generate_series(1, 14) n " ++
+        "where name = 'Ana Rivera'", .{});
+    const ran = harness.run(changes.unlinkEmail, &.{ "dev", "ana@example.com" });
+    try std.testing.expectError(error.StoredRowInvalid, ran);
+    const found = db.check.lastInvalid();
+    try std.testing.expectEqualStrings("parties", found.table);
+    try std.testing.expectEqualStrings("more listed guests than a party holds", found.column);
+    try std.testing.expectEqual(.rule, found.kind);
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    try main.writeStopped(&line.writer, .{
+        .command = "unlink-email",
+        .err = error.StoredRowInvalid,
+        .invalid = found,
+    });
+    try expectContains(line.written(), "; the owner decides how to repair it\n");
+    try std.testing.expect(std.mem.find(u8, line.written(), "database client") == null);
+}
+
+test "reset-invite repairs a stored invite_sent_at core refuses, as its stop line says" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    try harness.exec("update guests set invite_sent_at = 'infinity' where name = 'Wei Chen'", .{});
+    try std.testing.expectError(error.StoredRowInvalid, harness.run(reports.parties, &.{"dev"}));
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    try main.writeStopped(&line.writer, .{
+        .command = "parties",
+        .err = error.StoredRowInvalid,
+        .invalid = db.check.lastInvalid(),
+    });
+    try expectContains(line.written(), ", invite_sent_at; wedding reset-invite --apply clears");
+    const reset_args = [_][]const u8{ "dev", "Patel and Chen", "Wei Chen", "--apply" };
+    _ = try harness.expectRun(changes.resetInvite, &reset_args);
+    _ = try harness.expectRun(reports.parties, &.{"dev"});
+}
+
+test "a label that matches nothing stops on a stored label core refuses before it prints" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    // A refusal that printed as it read the labels would have printed the start of its line
+    // before it met this one.
+    try harness.exec("update parties set label = 'Patel and Chen ' " ++
+        "where label = 'Patel and Chen'", .{});
+    const ran = harness.run(reports.link, &.{ "dev", "rivera household", "Ana Rivera" });
+    try std.testing.expectError(error.StoredRowInvalid, ran);
+    try std.testing.expectEqualStrings("", harness.err.written());
+    try std.testing.expectEqualStrings("label", db.check.lastInvalid().column);
+}
+
+test "a stored id below 1 names the id, and tells no one to change the column" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    try harness.exec("insert into guests (id, party_id, name, invited_by) " ++
+        "overriding system value select 0, party_id, 'Zero', 'bride' from guests " ++
+        "where name = 'Ana Rivera'", .{});
+    const ran = harness.run(reports.link, &.{ "dev", "Rivera household", "Ana Rivera" });
+    try std.testing.expectError(error.StoredRowInvalid, ran);
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    try main.writeStopped(&line.writer, .{
+        .command = "link",
+        .err = error.StoredRowInvalid,
+        .invalid = db.check.lastInvalid(),
+    });
+    try expectContains(line.written(), "guests row 0, id; this is not one value to correct; " ++
+        "the owner decides how to repair it\n");
+}

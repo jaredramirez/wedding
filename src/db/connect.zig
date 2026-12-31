@@ -330,13 +330,20 @@ pub fn readTransaction(
 /// does not always mark the connection failed itself: a read that fails in `peekForError`,
 /// partway into the first message of a result, leaves it idle or in its transaction. An error
 /// of our own, such as `error.TooManyRows`, closes a connection that was still in step, which
-/// costs a reconnect.
+/// costs a reconnect. `error.StoredRowInvalid` is the exception: see below.
 ///
 /// A server error of severity FATAL or PANIC, such as an administrator ending the session,
 /// comes with the server closing the connection, so after one it too sends nothing and marks
 /// the connection failed.
 pub fn rollback(conn: *pg.Conn, cause: ?anyerror) void {
-    const in_step = if (cause) |found| found == error.PG and !sessionEnded(conn) else true;
+    const in_step = if (cause) |found| switch (found) {
+        error.PG => !sessionEnded(conn),
+        // A loader returns it after `finish` read its query to the end, which leaves the
+        // connection in step unless the read failed. `finish` only logs that, so the state
+        // tells: in step, it is rolled back and stays usable; otherwise it is out of step.
+        error.StoredRowInvalid => usable(conn),
+        else => false,
+    } else true;
     if (!in_step) {
         conn._state = .fail;
         return;

@@ -112,6 +112,25 @@ pub const App = struct {
         failure: ?anyerror,
     };
 
+    /// What the request line adds after an error's name, in the same line, so no other line
+    /// can come between them. For a stored row core refuses, which row and by which rule, never
+    /// its value: the row fails only the requests that load it, each with a 500.
+    const Reason = struct {
+        err: anyerror,
+
+        pub fn format(reason: Reason, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            switch (reason.err) {
+                error.OutOfMemory => try w.writeAll(": the request scratch is full"),
+                // Read on the thread that caught the error, right after: see `last_invalid`.
+                error.StoredRowInvalid => try w.print(
+                    ": a stored row breaks core's rules: {f}",
+                    .{db.check.lastInvalid()},
+                ),
+                else => {},
+            }
+        }
+    };
+
     fn logRequest(app: *App, line: LogLine) void {
         var guest_buffer: [24]u8 = undefined;
         const guest = if (line.guest) |id|
@@ -122,11 +141,10 @@ pub const App = struct {
         const format = "{s} {s} {d} {d}us guest={s}";
         const args = .{ line.method, line.pattern, line.status, line.duration_us, guest };
         if (line.failure) |err| {
-            const scratch_full = err == error.OutOfMemory;
-            const reason = if (scratch_full) ": the request scratch is full" else "";
+            const reason: Reason = .{ .err = err };
             if (app.log_sink) |sink| {
-                sink.print(format ++ " error={t}{s}\n", args ++ .{ err, reason }) catch return;
-            } else log.err(format ++ " error={t}{s}", args ++ .{ err, reason });
+                sink.print(format ++ " error={t}{f}\n", args ++ .{ err, reason }) catch return;
+            } else log.err(format ++ " error={t}{f}", args ++ .{ err, reason });
             return;
         }
         if (app.log_sink) |sink| {
@@ -204,8 +222,8 @@ pub const RequestContext = struct {
 fn run(context: *RequestContext) ?anyerror {
     const app = context.app;
     app.io.randomSecure(&context.random) catch |err| return err;
-    context.now = .fromMicroseconds(std.Io.Timestamp.now(app.io, .real).toMicroseconds());
-    if (!core.time.isInRange(context.now)) return error.ClockOutOfRange;
+    const read = std.Io.Timestamp.now(app.io, .real).toMicroseconds();
+    context.now = core.time.clock(.fromMicroseconds(read)) catch |err| return err;
     // http.zig drops headers past the table's size without a word, so a request that filled it
     // may have lost the `X-Forwarded-For` Caddy appended, and would count under `unknown`.
     if (headersFull(context.req)) return tooManyHeaders(context.req, context.res);

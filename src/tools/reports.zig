@@ -16,8 +16,25 @@ const state = core.state;
 const reports = db.reports;
 const Timestamp = core.time.Timestamp;
 
-/// Opens the environment, and runs `body(session, rest...)` in a read-only transaction.
+/// Opens the environment, and runs `body(session, out, rest...)` twice in one read-only
+/// transaction at repeatable read, so both see the same rows: first with what it prints
+/// discarded, then with it on `context.out`. So a stored row core refuses stops the command
+/// before it prints a line, and a refusal, on standard error, is printed by the first.
 fn read(
+    context: env.Context,
+    name: env.Name,
+    comptime body: anytype,
+    rest: anytype,
+) !bool {
+    var session: env.Session = undefined;
+    if (!try env.open(changes.openContext(context), name, &session)) return false;
+    defer session.close();
+    const Run = Twice(body, @TypeOf(rest));
+    return db.connect.readTransaction(&session.conn, Run.run, .{ &session, context.out, rest });
+}
+
+/// Opens the environment, and runs `body(session, rest...)` once in a read-only transaction.
+fn readOnce(
     context: env.Context,
     name: env.Name,
     comptime body: anytype,
@@ -29,6 +46,22 @@ fn read(
     return db.connect.readTransaction(&session.conn, body, .{&session} ++ rest);
 }
 
+fn Twice(comptime body: anytype, comptime Rest: type) type {
+    return struct {
+        fn run(session: *env.Session, out: *std.Io.Writer, rest: Rest) anyerror!bool {
+            try repeatableRead(&session.conn);
+            var discarding: std.Io.Writer.Discarding = .init(&.{});
+            if (!try @call(.auto, body, .{ session, &discarding.writer } ++ rest)) return false;
+            return @call(.auto, body, .{ session, out } ++ rest);
+        }
+    };
+}
+
+/// Makes every statement of the transaction read one snapshot. Run first in it.
+fn repeatableRead(conn: *pg.Conn) !void {
+    _ = try conn.exec("set transaction isolation level repeatable read", .{});
+}
+
 // `wedding report`.
 
 pub const report_spec: env.Spec = .{ .command = "report", .usage = "<env>", .positional_count = 0 };
@@ -36,7 +69,7 @@ pub const report_spec: env.Spec = .{ .command = "report", .usage = "<env>", .pos
 /// `wedding report <env>`.
 pub fn report(context: env.Context, args: []const []const u8) !bool {
     const parsed = try env.parseArgs(report_spec, args, context.err) orelse return false;
-    return read(context, parsed.environment, writeReport, .{ context.out, context.now });
+    return read(context, parsed.environment, writeReport, .{context.now});
 }
 
 /// For each round, and for all of them together: its parties and listed guests, how many set
@@ -121,8 +154,7 @@ pub fn parties(context: env.Context, args: []const []const u8) !bool {
         }, context.err) orelse
             return false;
     }
-    const outputs: Outputs = .{ .out = context.out, .err = context.err };
-    return read(context, parsed.environment, writeParties, .{ outputs, round_name });
+    return read(context, parsed.environment, writeParties, .{ context.err, round_name });
 }
 
 pub const Outputs = struct { out: *std.Io.Writer, err: *std.Io.Writer };
@@ -131,19 +163,19 @@ pub const Outputs = struct { out: *std.Io.Writer, err: *std.Io.Writer };
 /// message.
 pub fn writeParties(
     session: *env.Session,
-    outputs: Outputs,
+    w: *std.Io.Writer,
+    err: *std.Io.Writer,
     round_name: ?[]const u8,
 ) anyerror!bool {
     const conn = &session.conn;
     if (round_name) |name| if (!try reports.roundExists(conn, name)) {
-        try changes.refuseUnknown(conn, outputs.err, .{
+        try changes.refuseUnknown(conn, err, .{
             .command = "parties",
             .kind = .round,
             .typed = name,
         });
         return false;
     };
-    const w = outputs.out;
     var rows = try reports.guestRows(conn, round_name);
     defer rows.deinit();
     var party: ?state.PartyId = null;
@@ -219,7 +251,6 @@ pub fn unclaimed(context: env.Context, args: []const []const u8) !bool {
     }, context.err) orelse
         return false;
     return read(context, parsed.environment, writeUnclaimed, .{
-        context.out,
         invited_by.filter,
         context.now,
     });
@@ -280,6 +311,7 @@ pub fn link(context: env.Context, args: []const []const u8) !bool {
 /// The link of the listed guest `name` in the party labelled `label`.
 pub fn writeLink(
     session: *env.Session,
+    out: *std.Io.Writer,
     context: *const env.Context,
     label: []const u8,
     name: []const u8,
@@ -315,8 +347,8 @@ pub fn writeLink(
             "them no phone number\n", .{found.name});
         return false;
     };
-    try core.invite_text.writeLink(context.out, session.environment.base_url, invite_token);
-    try context.out.writeByte('\n');
+    try core.invite_text.writeLink(out, session.environment.base_url, invite_token);
+    try out.writeByte('\n');
     return true;
 }
 
@@ -327,7 +359,7 @@ pub const outbox_spec: env.Spec = .{ .command = "outbox", .usage = "<env>", .pos
 /// `wedding outbox <env>`.
 pub fn outbox(context: env.Context, args: []const []const u8) !bool {
     const parsed = try env.parseArgs(outbox_spec, args, context.err) orelse return false;
-    return read(context, parsed.environment, writeOutbox, .{ context.out, context.now });
+    return read(context, parsed.environment, writeOutbox, .{context.now});
 }
 
 /// How many emails were sent today, and every unsent one, oldest first, with its status by
@@ -454,7 +486,7 @@ pub fn exportGuests(context: env.Context, args: []const []const u8) !bool {
     const file_name = try exportName(&name_buffer, parsed.environment, context.now);
     const outputs: Outputs = .{ .out = context.out, .err = context.err };
     const at: ExportAt = .{ .io = context.io, .dir = dir, .file_name = file_name };
-    if (!try read(context, parsed.environment, writeExport, .{ at, outputs })) return false;
+    if (!try readOnce(context, parsed.environment, writeExport, .{ at, outputs })) return false;
     try context.out.print("Wrote {s}/{s}\n", .{ exports_path, file_name });
     return true;
 }
@@ -487,6 +519,14 @@ pub const export_header = "round,party,name,plus_one,invited_by,phone,email," ++
 /// Writes one CSV row per guest, plus-ones included, to a new file. A file of that name already
 /// there is refused, and left as it is.
 pub fn writeExport(session: *env.Session, at: ExportAt, outputs: Outputs) anyerror!bool {
+    // Every row is read once before the file is made, in the snapshot the rows are then
+    // written from, so a stored row core refuses leaves no file behind.
+    try repeatableRead(&session.conn);
+    {
+        var checked = try reports.guestRows(&session.conn, null);
+        defer checked.deinit();
+        while (try checked.next()) |_| {}
+    }
     const file = at.dir.createFile(at.io, at.file_name, .{ .exclusive = true }) catch |err| {
         if (err != error.PathAlreadyExists) return err;
         try outputs.err.print("wedding export: {s} exists already; nothing written\n", .{

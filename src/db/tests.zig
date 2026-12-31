@@ -19,6 +19,8 @@ const connect = @import("connect.zig");
 const migrate = @import("migrate.zig");
 const load = @import("load.zig");
 const apply = @import("apply.zig");
+const db_check = @import("check.zig");
+const reports_module = @import("reports.zig");
 
 const limits = core.limits;
 const state = core.state;
@@ -1759,7 +1761,7 @@ test "sentToday counts rows sent since the start of the UTC day, and confirmatio
     try std.testing.expectEqual(core.outbox.SentToday{ .all = 2, .confirmations = 1 }, sent);
 }
 
-test "party loads party_guests_max guests, and one more is too many" {
+test "party loads the most listed guests and plus-ones a party holds, and one more is refused" {
     const test_db = try TestDb.create(.{ .migrated = true });
     defer test_db.destroy();
     defer shared_scratch.reset();
@@ -1767,20 +1769,46 @@ test "party loads party_guests_max guests, and one more is too many" {
     defer conn.deinit();
     _ = try conn.exec(open_round_sql, .{test_now.microseconds()});
     _ = try conn.exec("insert into parties (label, round_id) values ('Rivera', 1)", .{});
-    const many_guests_sql =
+    const listed_sql =
         \\insert into guests (party_id, name, invited_by)
         \\select 1, 'Guest ' || n, 'bride' from generate_series($1::integer, $2::integer) n
     ;
-    _ = try conn.exec(many_guests_sql, .{ 1, limits.party_guests_max });
+    const plus_ones_sql =
+        \\insert into guests (party_id, name, is_plus_one, rsvp)
+        \\select 1, 'Plus ' || n, true, 'yes' from generate_series($1::integer, $2::integer) n
+    ;
+    _ = try conn.exec(listed_sql, .{ 1, limits.party_members_max });
+    _ = try conn.exec(plus_ones_sql, .{ 1, limits.plus_ones_max });
     const party_id: state.PartyId = @fromBackingInt(1);
     const full = (try load.party(&conn, shared_scratch.scratch(), party_id, .read)).?;
     try std.testing.expectEqual(limits.party_guests_max, full.members.len);
     try std.testing.expectEqualStrings("Guest 1", full.members[0].name);
 
-    const one_more = limits.party_guests_max + 1;
-    _ = try conn.exec(many_guests_sql, .{ one_more, one_more });
-    const scratch = shared_scratch.scratch();
-    try std.testing.expectError(error.TooManyRows, load.party(&conn, scratch, party_id, .read));
+    const Case = struct { listed: i32, plus_ones: i32, column: []const u8 };
+    const cases = [_]Case{
+        .{ .listed = 17, .plus_ones = 0, .column = "more listed guests than a party holds" },
+        .{ .listed = 1, .plus_ones = 9, .column = "more plus-ones than a party holds" },
+        .{ .listed = 17, .plus_ones = 8, .column = "more guests than a party holds" },
+    };
+    comptime assert(limits.party_members_max == 16 and limits.plus_ones_max == 8);
+    for (cases) |case| {
+        _ = try conn.exec("delete from guests", .{});
+        _ = try conn.exec(listed_sql, .{ 1, case.listed });
+        _ = try conn.exec(plus_ones_sql, .{ 1, case.plus_ones });
+        const scratch = shared_scratch.scratch();
+        const loaded = load.party(&conn, scratch, party_id, .read);
+        try std.testing.expectError(error.StoredRowInvalid, loaded);
+        try expectInvalid(.{ .table = "parties", .id = 1, .column = case.column, .kind = .rule });
+    }
+    try expectAnswers(&conn);
+}
+
+fn expectInvalid(expected: db_check.Invalid) !void {
+    const found = db_check.lastInvalid();
+    try std.testing.expectEqualStrings(expected.table, found.table);
+    try std.testing.expectEqual(expected.id, found.id);
+    try std.testing.expectEqualStrings(expected.column, found.column);
+    try std.testing.expectEqual(expected.kind, found.kind);
 }
 
 // Allocation failures. A loader that runs out of scratch fails with `error.OutOfMemory`, as a
@@ -2340,8 +2368,8 @@ const FailingCase = struct {
     err: anyerror,
     /// Whether another connection holds party 1's row while the body runs.
     held: bool = false,
-    /// Whether the pool keeps the connection: it does after a server error, which leaves the
-    /// connection in step, and closes it after any other.
+    /// Whether the pool keeps the connection: it does after a server error or a stored row core
+    /// refuses, which leave the connection in step, and closes it after any other.
     kept: bool,
 };
 
@@ -2350,7 +2378,7 @@ const failing_cases = [_]FailingCase{
     .{ .name = "server error", .body = failServer, .err = error.PG, .kept = true },
     .{ .name = "refused commit", .body = failCommit, .err = error.PG, .kept = true },
     .{ .name = "lock timeout", .body = failLockWait, .err = error.PG, .held = true, .kept = true },
-    .{ .name = "loader stopped", .body = failPartway, .err = error.TooManyRows, .kept = false },
+    .{ .name = "stored row", .body = failPartway, .err = error.StoredRowInvalid, .kept = true },
 };
 
 /// Locks every party and guest, waiting up to two seconds: the backend of a connection the
@@ -2415,5 +2443,586 @@ test "a session the server ends mid-transaction is marked failed, and rollback s
     try std.testing.expectEqualStrings("FATAL", conn.err.?.severity2.?);
     // A rollback written to the closed socket would fail, and log a line that fails the test.
     connect.rollback(&conn, error.PG);
+    try std.testing.expect(!connect.usable(&conn));
+}
+
+// Stored rows core refuses. A database client can store what the constraints allow and core
+// does not; the loader that meets it returns `error.StoredRowInvalid`, records the row, and
+// leaves the connection usable.
+
+const stored_rows_sql =
+    \\insert into parties (label, round_id, message) values ('Okafor', 1, 'See you');
+    \\insert into guests (party_id, name, invited_by, invite_sent_at)
+    \\  values (2, 'Sam Okafor', 'groom', '2027-01-01');
+    \\insert into login_codes (guest_id, code_hash, created_at, expires_at)
+    \\  values (1, decode(repeat('ab', 32), 'hex'), '2027-01-01', '2027-01-01 00:10');
+    \\insert into email_outbox (kind, to_email, subject, body_text, body_html, created_at)
+    \\  values ('login_code', 'ana@example.com', 's', 't', 'h', '2027-01-01');
+    \\update guests set invite_token = 'AAAAAAAAAAAAAAAAAAAAAA' where id = 1;
+;
+const stored_session_sql =
+    \\insert into sessions (guest_id, token_hash, verified, created_at, last_seen_at, expires_at)
+    \\values (1, $1, true, '2027-01-01', '2027-01-01', '2027-02-01')
+;
+const stored_session_random: [token.session_token_random_bytes]u8 = @splat(7);
+const stored_session_token = token.sessionToken(&stored_session_random);
+
+/// A loader of each kind the cases reach: every loader that checks a value.
+const StoredLoader = enum {
+    claim_guest,
+    request_state,
+    code,
+    session,
+    party,
+    party_message,
+    round_state,
+    moving_party,
+    invite_guest,
+    import,
+    outbox_batch,
+    round_counts,
+    guest_rows,
+    unclaimed,
+    recipient,
+    outbox_rows,
+    mates,
+    party_labels,
+    round_names,
+    first_session,
+};
+
+const stored_invite_token = "AAAAAAAAAAAAAAAAAAAAAA";
+const sam_id: state.GuestId = @fromBackingInt(3);
+
+fn loadStored(conn: *pg.Conn, loader: StoredLoader) !void {
+    const scratch = shared_scratch.scratch();
+    const ana_email = core.email_address.normalize("ana@example.com").address;
+    switch (loader) {
+        .claim_guest => {
+            const invite_token = token.parseInviteToken(stored_invite_token).?;
+            _ = try load.claimGuest(conn, scratch, invite_token, .change);
+        },
+        .request_state => {
+            const ip = "203.0.113.1";
+            const request: load.Request = .{ .email = ana_email, .ip = ip, .now = test_now };
+            _ = try load.requestState(conn, request, .change);
+        },
+        .code => _ = try load.codeState(conn, ana_email, .change),
+        .session => _ = try load.session(conn, stored_session_token),
+        .party => _ = try load.party(conn, scratch, party_id_1, .change),
+        .party_message => _ = try load.partyMessage(conn, scratch, @fromBackingInt(2)),
+        .round_state => _ = try load.roundState(conn, "Round 1", .change),
+        .moving_party => _ = try load.movingParty(conn, scratch, "Okafor", .change),
+        .invite_guest => _ = try load.inviteGuest(conn, sam_id, .change),
+        .import => {
+            const buffers = try std.testing.allocator.create(load.ImportBuffers);
+            defer std.testing.allocator.destroy(buffers);
+            _ = try load.importCurrent(conn, scratch, buffers, .change);
+        },
+        .outbox_batch => {
+            const buffers = try std.testing.allocator.create(load.OutboxBuffers);
+            defer std.testing.allocator.destroy(buffers);
+            _ = try load.outboxBatch(conn, buffers, test_now);
+        },
+        else => try loadStoredReport(conn, loader),
+    }
+}
+
+fn loadStoredReport(conn: *pg.Conn, loader: StoredLoader) !void {
+    switch (loader) {
+        .round_counts => try readAll(try reports_module.roundCounts(conn)),
+        .guest_rows => try readAll(try reports_module.guestRows(conn, null)),
+        .unclaimed => try readAll(try reports_module.unclaimedRows(conn)),
+        .recipient => {
+            var name_buffer: [limits.name_bytes_max]u8 = undefined;
+            _ = try reports_module.recipient(conn, sam_id, &name_buffer);
+        },
+        .outbox_rows => try readAll(try reports_module.unsentRows(conn)),
+        .mates => try readAll(try reports_module.mateRows(conn, ana_id)),
+        .party_labels => try readAll(try reports_module.labels(conn, .party)),
+        .round_names => try readAll(try reports_module.labels(conn, .round)),
+        .first_session => _ = try reports_module.firstSession(conn, ana_id),
+        else => unreachable, // `loadStored` handles every other loader.
+    }
+}
+
+/// Reads every row of `rows`, and ends its query.
+fn readAll(rows: anytype) !void {
+    var all = rows;
+    defer all.deinit();
+    while (try all.next()) |_| {}
+}
+
+const StoredCase = struct {
+    /// The check the case reaches: its file, its loader, and the column or rule. Cases that
+    /// reach one check through two loaders share it.
+    site: []const u8,
+    /// What a database client set, which the case's transaction rolls back.
+    sql: []const u8,
+    loader: StoredLoader,
+    invalid: db_check.Invalid,
+};
+
+fn stored(
+    site: []const u8,
+    sql: []const u8,
+    loader: StoredLoader,
+    invalid: db_check.Invalid,
+) StoredCase {
+    return .{ .site = site, .sql = sql, .loader = loader, .invalid = invalid };
+}
+
+fn guestRow(id: i64, column: []const u8) db_check.Invalid {
+    return .{ .table = "guests", .id = id, .column = column };
+}
+
+fn partyRow(id: i64, column: []const u8) db_check.Invalid {
+    return .{ .table = "parties", .id = id, .column = column };
+}
+
+fn round1(column: []const u8) db_check.Invalid {
+    return .{ .table = "invite_rounds", .id = 1, .column = column };
+}
+
+fn rule(table: []const u8, id: i64, column: []const u8) db_check.Invalid {
+    return .{ .table = table, .id = id, .column = column, .kind = .rule };
+}
+
+const bad_name = "update guests set name = ' Ana Rivera' where id = 1";
+const bad_sam = "update guests set name = ' Sam Okafor' where id = 3";
+const bad_luis = "update guests set name = ' Luis Rivera' where id = 2";
+const bad_email = "update guests set email = 'ana@example.com ' where id = 1";
+const bad_opens = "update invite_rounds set opens_at = 'infinity'";
+const bad_round_name = "update invite_rounds set name = 'Round 1 '";
+const bad_label = "update parties set label = 'Rivera ' where id = 1";
+const bad_okafor = "update parties set label = 'Okafor ' where id = 2";
+const bad_message = "update parties set message = 'Hi' || chr(7) where id = 2";
+const luis_verified = "update guests set email_verified_at = '2027-01-01' where id = 2";
+const listed_17 = "insert into guests (party_id, name, invited_by) " ++
+    "select 1, 'Guest ' || n, 'bride' from generate_series(1, 15) n";
+const guests_25 = "insert into guests (party_id, name, invited_by) " ++
+    "select 1, 'Guest ' || n, 'bride' from generate_series(1, 23) n";
+const plus_ones_9 = "insert into guests (party_id, name, is_plus_one, rsvp) " ++
+    "select 1, 'Plus ' || n, true, 'yes' from generate_series(1, 9) n";
+const names_match = "update guests set name = 'ana rivera' where id = 2";
+const matching_names = rule("guests", 2, "name matches a party-mate's");
+const before_opening = "update invite_rounds set rsvp_closes_at = '2026-12-01'";
+// The first instant whose time in the event's zone is before `time.timestamp_min`.
+const before_event_range = "'2000-01-01 03:59:59.999999'";
+
+/// One case for every check in `load.zig`, in the order the file makes them.
+const load_cases = [_]StoredCase{
+    stored("load claimGuest name", bad_name, .claim_guest, guestRow(1, "name")),
+    stored("load claimGuest round", bad_opens, .claim_guest, round1("opens_at")),
+    .{
+        .site = "load requestState round",
+        .sql = "update invite_rounds set rsvp_closes_at = 'infinity'",
+        .loader = .request_state,
+        .invalid = round1("rsvp_closes_at"),
+    },
+    .{
+        .site = "load codeState round",
+        .sql = "update invite_rounds set opens_at = '-infinity'",
+        .loader = .code,
+        .invalid = round1("opens_at"),
+    },
+    .{
+        .site = "load codeState code_hash",
+        .sql = "update login_codes set code_hash = '\\x01'",
+        .loader = .code,
+        .invalid = .{ .table = "login_codes", .id = 1, .column = "code_hash" },
+    },
+    .{
+        .site = "load codeState attempts",
+        .sql = "update login_codes set attempts = -1",
+        .loader = .code,
+        .invalid = .{ .table = "login_codes", .id = 1, .column = "attempts" },
+    },
+    .{
+        .site = "load codeState expires_at",
+        .sql = "update login_codes set expires_at = '-infinity'",
+        .loader = .code,
+        .invalid = .{ .table = "login_codes", .id = 1, .column = "expires_at" },
+    },
+    .{
+        .site = "load session expires_at",
+        .sql = "update sessions set expires_at = 'infinity'",
+        .loader = .session,
+        .invalid = .{ .table = "sessions", .id = 1, .column = "expires_at" },
+    },
+    .{
+        .site = "load session last_seen_at",
+        .sql = "update sessions set last_seen_at = " ++ before_event_range,
+        .loader = .session,
+        .invalid = .{ .table = "sessions", .id = 1, .column = "last_seen_at" },
+    },
+    .{
+        .site = "load session round",
+        .sql = before_opening,
+        .loader = .session,
+        .invalid = rule("invite_rounds", 1, "rsvp_closes_at before opens_at"),
+    },
+    stored("load party round", bad_opens, .party, round1("opens_at")),
+    .{
+        .site = "load party more guests",
+        .sql = guests_25,
+        .loader = .party,
+        .invalid = rule("parties", 1, "more guests than a party holds"),
+    },
+    .{
+        .site = "load checkMembers more guests",
+        .sql = guests_25,
+        .loader = .import,
+        .invalid = rule("parties", 1, "more guests than a party holds"),
+    },
+    .{
+        .site = "load checkMembers more plus-ones",
+        .sql = plus_ones_9,
+        .loader = .party,
+        .invalid = rule("parties", 1, "more plus-ones than a party holds"),
+    },
+    .{
+        .site = "load checkMembers more listed",
+        .sql = listed_17,
+        .loader = .party,
+        .invalid = rule("parties", 1, "more listed guests than a party holds"),
+    },
+    .{
+        .site = "load checkMembers names",
+        .sql = names_match,
+        .loader = .party,
+        .invalid = rule("guests", 2, "name matches a party-mate's"),
+    },
+    .{
+        .site = "load partyMessage message",
+        .sql = "update parties set message = repeat('a', 5000) where id = 2",
+        .loader = .party_message,
+        .invalid = partyRow(2, "message"),
+    },
+    stored("load member name", bad_name, .party, guestRow(1, "name")),
+    stored("load member email", bad_email, .party, guestRow(1, "email")),
+    .{
+        .site = "load member verified without email",
+        .sql = luis_verified,
+        .loader = .party,
+        .invalid = rule("guests", 2, "email_verified_at without email"),
+    },
+    stored("load roundState round", bad_opens, .round_state, round1("opens_at")),
+    .{
+        .site = "load movingParty round name",
+        .sql = "update invite_rounds set name = repeat('r', 300)",
+        .loader = .moving_party,
+        .invalid = round1("name"),
+    },
+    stored("load inviteGuest round", bad_opens, .invite_guest, round1("opens_at")),
+    stored("load importRounds name", bad_round_name, .import, round1("name")),
+    stored("load importRounds round", bad_opens, .import, round1("opens_at")),
+    stored("load importParties label", bad_label, .import, partyRow(1, "label")),
+    stored("load importParties message", bad_message, .import, partyRow(2, "message")),
+    stored("load importGuests name", bad_name, .import, guestRow(1, "name")),
+    .{
+        .site = "load importGuests invite_sent_at",
+        .sql = "update guests set invite_sent_at = 'infinity' where id = 3",
+        .loader = .import,
+        .invalid = guestRow(3, "invite_sent_at"),
+    },
+    stored("load importGuests email", bad_email, .import, guestRow(1, "email")),
+    .{
+        .site = "load importGuests email_verified_at",
+        .sql = "update guests set email_verified_at = " ++ before_event_range ++ " where id = 1",
+        .loader = .import,
+        .invalid = guestRow(1, "email_verified_at"),
+    },
+    .{
+        .site = "load importGuests verified without email",
+        .sql = luis_verified,
+        .loader = .import,
+        .invalid = rule("guests", 2, "email_verified_at without email"),
+    },
+    .{
+        .site = "load outboxRows attempts",
+        .sql = "update email_outbox set attempts = -1",
+        .loader = .outbox_batch,
+        .invalid = .{ .table = "email_outbox", .id = 1, .column = "attempts" },
+    },
+    .{
+        .site = "load outboxRows created_at",
+        .sql = "update email_outbox set created_at = 'infinity'",
+        .loader = .outbox_batch,
+        .invalid = .{ .table = "email_outbox", .id = 1, .column = "created_at" },
+    },
+};
+
+/// One case for every check in `reports.zig`, in the order the file makes them.
+const reports_cases = [_]StoredCase{
+    stored("reports roundCounts name", bad_round_name, .round_counts, round1("name")),
+    stored("reports roundCounts round", bad_opens, .round_counts, round1("opens_at")),
+    stored("reports guestRows round name", bad_round_name, .guest_rows, round1("name")),
+    stored("reports guestRows label", bad_label, .guest_rows, partyRow(1, "label")),
+    stored("reports guestRows message", bad_message, .guest_rows, partyRow(2, "message")),
+    stored("reports guestRows name", bad_name, .guest_rows, guestRow(1, "name")),
+    stored("reports guestRows email", bad_email, .guest_rows, guestRow(1, "email")),
+    .{
+        .site = "reports guestRows email_verified_at",
+        .sql = "update guests set email_verified_at = '-infinity' where id = 1",
+        .loader = .guest_rows,
+        .invalid = guestRow(1, "email_verified_at"),
+    },
+    .{
+        .site = "reports guestRows invite_sent_at",
+        .sql = "update guests set invite_sent_at = 'infinity' where id = 3",
+        .loader = .guest_rows,
+        .invalid = guestRow(3, "invite_sent_at"),
+    },
+    .{
+        .site = "reports guestRows verified without email",
+        .sql = luis_verified,
+        .loader = .guest_rows,
+        .invalid = rule("guests", 2, "email_verified_at without email"),
+    },
+    stored("reports unclaimed round name", bad_round_name, .unclaimed, round1("name")),
+    stored("reports unclaimed label", bad_okafor, .unclaimed, partyRow(2, "label")),
+    stored("reports unclaimed name", bad_sam, .unclaimed, guestRow(3, "name")),
+    stored("reports unclaimed round", bad_opens, .unclaimed, round1("opens_at")),
+    stored("reports labels label", bad_okafor, .party_labels, partyRow(2, "label")),
+    stored("reports recipient name", bad_sam, .recipient, guestRow(3, "name")),
+    .{
+        .site = "reports outbox attempts",
+        .sql = "update email_outbox set attempts = -1",
+        .loader = .outbox_rows,
+        .invalid = .{ .table = "email_outbox", .id = 1, .column = "attempts" },
+    },
+    .{
+        .site = "reports outbox created_at",
+        .sql = "update email_outbox set created_at = " ++ before_event_range,
+        .loader = .outbox_rows,
+        .invalid = .{ .table = "email_outbox", .id = 1, .column = "created_at" },
+    },
+    .{
+        .site = "reports outbox to_email",
+        .sql = "update email_outbox set to_email = 'ana'",
+        .loader = .outbox_rows,
+        .invalid = .{ .table = "email_outbox", .id = 1, .column = "to_email" },
+    },
+    .{
+        .site = "reports mates more listed",
+        .sql = listed_17,
+        .loader = .mates,
+        .invalid = rule("parties", 1, "more listed guests than a party holds"),
+    },
+    .{
+        .site = "reports mates email",
+        .sql = "update guests set email = 'luis@example.com ' where id = 2",
+        .loader = .mates,
+        .invalid = guestRow(2, "email"),
+    },
+    .{
+        .site = "reports mates email_verified_at",
+        .sql = "update guests set email_verified_at = 'infinity' where id = 2",
+        .loader = .mates,
+        .invalid = guestRow(2, "email_verified_at"),
+    },
+    .{
+        .site = "reports mates verified without email",
+        .sql = luis_verified,
+        .loader = .mates,
+        .invalid = rule("guests", 2, "email_verified_at without email"),
+    },
+    stored("reports mates name", bad_luis, .mates, guestRow(2, "name")),
+    .{
+        .site = "reports firstSession created_at",
+        .sql = "update sessions set created_at = 'infinity'",
+        .loader = .first_session,
+        .invalid = .{ .table = "sessions", .id = 1, .column = "created_at" },
+    },
+};
+
+/// More values for checks a case above reaches, and checks every loader shares.
+const more_cases = [_]StoredCase{
+    .{
+        .site = "load member name",
+        .sql = "update guests set name = 'Ana' || chr(1) where id = 1",
+        .loader = .party,
+        .invalid = guestRow(1, "name"),
+    },
+    .{
+        .site = "load member name",
+        .sql = "update guests set name = repeat('a', 300) where id = 1",
+        .loader = .party,
+        .invalid = guestRow(1, "name"),
+    },
+    .{
+        .site = "load member email",
+        .sql = "update guests set email = 'not-an-address' where id = 1",
+        .loader = .party,
+        .invalid = guestRow(1, "email"),
+    },
+    .{
+        .site = "load partyMessage message",
+        .sql = bad_message,
+        .loader = .party_message,
+        .invalid = partyRow(2, "message"),
+    },
+    // The import refuses party-mates whose names match as `party` does, before it plans.
+    stored("load checkMembers names", names_match, .import, matching_names),
+    .{
+        .site = "load checkMembers more listed",
+        .sql = listed_17,
+        .loader = .import,
+        .invalid = rule("parties", 1, "more listed guests than a party holds"),
+    },
+    .{
+        .site = "load checkMembers more plus-ones",
+        .sql = plus_ones_9,
+        .loader = .import,
+        .invalid = rule("parties", 1, "more plus-ones than a party holds"),
+    },
+    stored("load claimGuest name", bad_name, .claim_guest, guestRow(1, "name")),
+    stored("reports labels label", bad_round_name, .round_names, round1("name")),
+    // The ids every loader reads, through one helper.
+    .{
+        .site = "load id",
+        .sql = "insert into guests (id, party_id, name, invited_by) overriding system value " ++
+            "values (0, 1, 'Zero', 'bride')",
+        .loader = .party,
+        .invalid = rule("guests", 0, "id"),
+    },
+};
+
+const stored_cases = load_cases ++ reports_cases ++ more_cases;
+
+/// Stored values at each end of the range every loader takes, which load as any other.
+const stored_edges = [_][]const u8{
+    "update invite_rounds set opens_at = '2000-01-01 04:00', " ++
+        "rsvp_closes_at = '2099-12-31 23:59:59.999999'",
+    "update sessions set last_seen_at = '2000-01-01 04:00'",
+    "update email_outbox set created_at = '2000-01-01 04:00'",
+    "update guests set email_verified_at = '2000-01-01 04:00' where id = 1",
+    "update guests set invite_sent_at = '2099-12-31 23:59:59.999999' where id = 3",
+};
+
+const after_range = "update invite_rounds set rsvp_closes_at = '2100-01-01'";
+const before_range = "update invite_rounds set opens_at = " ++ before_event_range;
+
+/// Stored values just past each end of that range.
+const stored_beyond = [_]StoredCase{
+    stored("load party round", after_range, .party, round1("rsvp_closes_at")),
+    stored("load party round", before_range, .party, round1("opens_at")),
+};
+
+/// How many checks a source file makes before its value helpers, the ones every case above
+/// reaches through a loader. Ids are read through one helper, `load.id`, at every loader, and
+/// are left out: one case covers it. The list names every helper that checks a value, and a
+/// direct `check.invalid(` too. A new checking helper must be added to it, or its calls are
+/// not counted and need no case.
+fn countChecks(source: []const u8, helpers_marker: []const u8) usize {
+    const end = std.mem.find(u8, source, helpers_marker).?;
+    const checks = [_][]const u8{
+        "try name(",              "try labelText(",      "try text(",     "try optionalEmail(",
+        "try timestamp(",         "try load.timestamp(", "try attempts(", "try load.attempts(",
+        "try optionalTimestamp(", "try hash(",           "try round(",    "return broken(",
+        "return brokenRule(",     "check.invalid(",
+    };
+    var count: usize = 0;
+    for (checks) |needle| count += std.mem.count(u8, source[0..end], needle);
+    return count;
+}
+
+fn distinctSites(cases: []const StoredCase, prefix: []const u8) usize {
+    var count: usize = 0;
+    for (cases, 0..) |case, index| {
+        if (!std.mem.startsWith(u8, case.site, prefix)) continue;
+        const seen = for (cases[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier.site, case.site)) break true;
+        } else false;
+        count += @intFromBool(!seen);
+    }
+    return count;
+}
+
+test "every check a loader makes has a stored case" {
+    const marker = "// Values, read by column";
+    const load_checks = countChecks(@embedFile("load.zig"), marker);
+    try std.testing.expectEqual(load_checks, distinctSites(&load_cases, "load "));
+    try std.testing.expectEqual(load_cases.len, load_checks);
+    const reports_checks = countChecks(@embedFile("reports.zig"), marker);
+    try std.testing.expectEqual(reports_checks, reports_cases.len);
+    try std.testing.expectEqual(reports_checks, distinctSites(&reports_cases, "reports "));
+    // Outside `check.zig`, only `broken` and `brokenRule` call `check.invalid`, below the
+    // marker; a call anywhere else is a check the count above has to see.
+    try std.testing.expectEqual(2, std.mem.count(u8, @embedFile("load.zig"), "check.invalid("));
+    try std.testing.expectEqual(0, std.mem.count(u8, @embedFile("reports.zig"), "check.invalid("));
+}
+
+fn storedDb(test_db: *TestDb) !pg.Conn {
+    var conn = try test_db.open();
+    errdefer conn.deinit();
+    _ = try conn.exec(open_round_sql, .{test_now.microseconds()});
+    _ = try conn.exec(one_place_left_sql, .{});
+    _ = try conn.exec(stored_rows_sql, .{});
+    const session_hash = token.sessionTokenHash(stored_session_token);
+    _ = try conn.exec(stored_session_sql, .{&session_hash.bytes});
+    return conn;
+}
+
+test "a loader that meets a stored value core refuses returns an error naming its row" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    defer shared_scratch.reset();
+    var conn = try storedDb(test_db);
+    defer conn.deinit();
+    // Each loader reads the rows as stored without a complaint, and at each end of the range.
+    for (std.enums.values(StoredLoader)) |loader| {
+        shared_scratch.reset();
+        try connect.transaction(&conn, loadStored, .{ &conn, loader });
+    }
+    for (stored_edges) |sql| {
+        errdefer std.debug.print("edge: {s}\n", .{sql});
+        try conn.begin();
+        _ = try conn.exec(sql, .{});
+        for (std.enums.values(StoredLoader)) |loader| {
+            shared_scratch.reset();
+            try loadStored(&conn, loader);
+        }
+        connect.rollback(&conn, null);
+    }
+    // Every case runs, and each one whose loader accepts the row is named, so a run shows
+    // every check that is missing, not only the first.
+    var missed: u32 = 0;
+    for (stored_cases ++ stored_beyond) |case| {
+        errdefer std.debug.print("case: {s}: {s}\n", .{ case.site, case.sql });
+        shared_scratch.reset();
+        try conn.begin();
+        _ = try conn.exec(case.sql, .{});
+        if (loadStored(&conn, case.loader)) |_| {
+            std.debug.print("missed: {s}: {s}\n", .{ case.site, case.sql });
+            missed += 1;
+            connect.rollback(&conn, null);
+            continue;
+        } else |err| try std.testing.expectEqual(error.StoredRowInvalid, err);
+        try expectInvalid(case.invalid);
+        // The connection is in step: the transaction runs another statement, and ends as
+        // `connect.transaction` ends it, leaving the connection usable.
+        try expectAnswers(&conn);
+        connect.rollback(&conn, error.StoredRowInvalid);
+        try std.testing.expect(connect.usable(&conn));
+        try expectAnswers(&conn);
+    }
+    try std.testing.expectEqual(0, missed);
+}
+
+test "a stored row met after its query failed to finish leaves the connection out of step" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var conn = try test_db.open();
+    defer conn.deinit();
+    // When `finish` could not read the rest of the query, pg.zig marks the connection failed
+    // (`Conn.read`), and `finish` only logs it. The same error then leaves it out of step: it
+    // sends no rollback, which would read whatever late answer comes as its own, and the
+    // connection stays failed for the pool to close. A rollback sent on this healthy socket
+    // would succeed and leave it usable.
+    try conn.begin();
+    conn._state = .fail;
+    connect.rollback(&conn, error.StoredRowInvalid);
     try std.testing.expect(!connect.usable(&conn));
 }

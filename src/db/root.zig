@@ -6,6 +6,7 @@ pub const connect = @import("connect.zig");
 pub const migrate = @import("migrate.zig");
 pub const load = @import("load.zig");
 pub const apply = @import("apply.zig");
+pub const check = @import("check.zig");
 pub const reports = @import("reports.zig");
 /// The database tests' helpers, for the server's handler tests. Only a test build reaches them.
 pub const testing = @import("tests.zig");

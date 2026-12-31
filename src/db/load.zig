@@ -23,8 +23,10 @@
 //!
 //! Text is copied into the caller's `scratch`, so it outlives the query. A query that returns
 //! a set of rows carries a limit one above the most it may hold, and more rows than that are
-//! `error.TooManyRows`, never a shorter list. Every value is asserted as `apply.zig` asserted
-//! it before writing it.
+//! `error.TooManyRows`, never a shorter list. Every value is checked by the rule `apply.zig`
+//! asserted before writing it, and one that breaks it, such as a name a database client set
+//! with a leading space, is `error.StoredRowInvalid` with its row recorded by `check.invalid`.
+//! Only a rule a constraint holds is asserted.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -114,7 +116,7 @@ const LockedJoin = struct {
 const claim_guest_sql: LockedJoin = .{
     .lock = "select 1 from guests where invite_token = $1 for no key update",
     .read =
-    \\select g.id, g.name, g.email is not null, r.opens_at, r.rsvp_closes_at
+    \\select g.id, g.name, g.email is not null, r.opens_at, r.rsvp_closes_at, r.id
     \\from guests g
     \\join parties p on p.id = g.party_id
     \\join invite_rounds r on r.id = p.round_id
@@ -134,11 +136,12 @@ pub fn claimGuest(
     if (!try claim_guest_sql.lockRow(conn, intent, args)) return null;
     var found = (try conn.row(claim_guest_sql.read, args)) orelse return null;
     errdefer finish(found.result);
+    const guest_id = try id(state.GuestId, found.row, 0, "guests");
     const guest: claim.Guest = .{
-        .id = try id(state.GuestId, found.row, 0),
-        .name = try name(scratch, found.row, 1),
+        .id = guest_id,
+        .name = try name(scratch, found.row, 1, .{ .table = "guests", .id = key(guest_id) }),
         .has_email = try found.get(bool, 2),
-        .round = try round(found.row, 3),
+        .round = try round(found.row, 3, 5),
     };
     try found.deinit();
     return guest;
@@ -165,7 +168,7 @@ const email_owner_sql = "select id from guests where email = $1";
 pub fn emailOwner(conn: *pg.Conn, email: EmailAddress) !?state.GuestId {
     var found = (try conn.row(email_owner_sql, .{email.slice()})) orelse return null;
     errdefer finish(found.result);
-    const guest = try id(state.GuestId, found.row, 0);
+    const guest = try id(state.GuestId, found.row, 0, "guests");
     try found.deinit();
     return guest;
 }
@@ -207,7 +210,7 @@ const guest_by_email_lock_sql = "select 1 from guests where email = $1 for no ke
 const request_guest_sql: LockedJoin = .{
     .lock = guest_by_email_lock_sql,
     .read =
-    \\select g.id, r.opens_at, r.rsvp_closes_at
+    \\select g.id, r.opens_at, r.rsvp_closes_at, r.id
     \\from guests g
     \\join parties p on p.id = g.party_id
     \\join invite_rounds r on r.id = p.round_id
@@ -224,8 +227,8 @@ pub fn requestState(conn: *pg.Conn, request: Request, intent: Intent) !login.Req
         var found = (try conn.row(request_guest_sql.read, args)) orelse break :guest null;
         errdefer finish(found.result);
         const guest: login.Guest = .{
-            .id = try id(state.GuestId, found.row, 0),
-            .round = try round(found.row, 1),
+            .id = try id(state.GuestId, found.row, 0, "guests"),
+            .round = try round(found.row, 1, 3),
         };
         try found.deinit();
         break :guest guest;
@@ -236,7 +239,7 @@ pub fn requestState(conn: *pg.Conn, request: Request, intent: Intent) !login.Req
 const code_guest_sql: LockedJoin = .{
     .lock = guest_by_email_lock_sql,
     .read =
-    \\select g.id, g.email_verified_at is not null, r.opens_at, r.rsvp_closes_at
+    \\select g.id, g.email_verified_at is not null, r.opens_at, r.rsvp_closes_at, r.id
     \\from guests g
     \\join parties p on p.id = g.party_id
     \\join invite_rounds r on r.id = p.round_id
@@ -264,9 +267,9 @@ pub fn codeState(conn: *pg.Conn, email: EmailAddress, intent: Intent) !login.Cod
         var found = (try conn.row(code_guest_sql.read, args)) orelse return none;
         errdefer finish(found.result);
         const guest: login.CodeGuest = .{
-            .id = try id(state.GuestId, found.row, 0),
+            .id = try id(state.GuestId, found.row, 0, "guests"),
             .email_verified = try found.get(bool, 1),
-            .round = try round(found.row, 2),
+            .round = try round(found.row, 2, 4),
         };
         try found.deinit();
         break :guest guest;
@@ -275,11 +278,13 @@ pub fn codeState(conn: *pg.Conn, email: EmailAddress, intent: Intent) !login.Cod
     var found = (try conn.row(sql, .{key(guest.id)})) orelse
         return .{ .guest = guest, .newest_code = null };
     errdefer finish(found.result);
+    const code_id = try id(state.LoginCodeId, found.row, 0, "login_codes");
+    const at: At = .{ .table = "login_codes", .id = key(code_id) };
     const code: login.Code = .{
-        .id = try id(state.LoginCodeId, found.row, 0),
-        .hash = try hash(found.row, 1),
-        .attempts = try nonNegative(u32, try found.get(i32, 2)),
-        .expires_at = try timestamp(found.row, 3),
+        .id = code_id,
+        .hash = try hash(found.row, 1, at),
+        .attempts = try attempts(found.row, 2, at),
+        .expires_at = try timestamp(found.row, 3, at, "expires_at"),
         .consumed = try found.get(bool, 4),
     };
     try found.deinit();
@@ -288,7 +293,7 @@ pub fn codeState(conn: *pg.Conn, email: EmailAddress, intent: Intent) !login.Cod
 
 const session_sql =
     \\select s.id, s.guest_id, s.verified, s.expires_at, s.revoked_at is not null,
-    \\  s.last_seen_at, g.party_id, r.opens_at, r.rsvp_closes_at
+    \\  s.last_seen_at, g.party_id, r.opens_at, r.rsvp_closes_at, r.id
     \\from sessions s
     \\join guests g on g.id = s.guest_id
     \\join parties p on p.id = g.party_id
@@ -301,15 +306,17 @@ pub fn session(conn: *pg.Conn, session_token: token.SessionToken) !?login.Sessio
     const token_hash = token.sessionTokenHash(session_token);
     var found = (try conn.row(session_sql, .{&token_hash.bytes})) orelse return null;
     errdefer finish(found.result);
+    const session_id = try id(state.SessionId, found.row, 0, "sessions");
+    const at: At = .{ .table = "sessions", .id = key(session_id) };
     const result: login.Session = .{
-        .id = try id(state.SessionId, found.row, 0),
-        .guest = try id(state.GuestId, found.row, 1),
+        .id = session_id,
+        .guest = try id(state.GuestId, found.row, 1, "guests"),
         .verified = try found.get(bool, 2),
-        .expires_at = try timestamp(found.row, 3),
+        .expires_at = try timestamp(found.row, 3, at, "expires_at"),
         .revoked = try found.get(bool, 4),
-        .last_seen_at = try timestamp(found.row, 5),
-        .party = try id(state.PartyId, found.row, 6),
-        .round = try round(found.row, 7),
+        .last_seen_at = try timestamp(found.row, 5, at, "last_seen_at"),
+        .party = try id(state.PartyId, found.row, 6, "parties"),
+        .round = try round(found.row, 7, 9),
     };
     try found.deinit();
     return result;
@@ -320,7 +327,7 @@ pub fn session(conn: *pg.Conn, session_token: token.SessionToken) !?login.Sessio
 const party_sql: LockedJoin = .{
     .lock = "select 1 from parties where id = $1 for no key update",
     .read =
-    \\select p.max_plus_ones, r.opens_at, r.rsvp_closes_at
+    \\select p.max_plus_ones, r.opens_at, r.rsvp_closes_at, r.id
     \\from parties p
     \\join invite_rounds r on r.id = p.round_id
     \\where p.id = $1
@@ -335,8 +342,7 @@ const party_guests_sql: Lockable = .init(std.fmt.comptimePrint(
 , .{limits.party_guests_max + 1}), "for no key update");
 
 /// A party and its guests, for the decisions about it, its row and theirs locked for `.change`.
-/// Members and
-/// their names are copied into `scratch`. Null when no party has the id.
+/// Members and their names are copied into `scratch`. Null when no party has the id.
 pub fn party(
     conn: *pg.Conn,
     scratch: std.mem.Allocator,
@@ -350,18 +356,20 @@ pub fn party(
         var found = (try conn.row(party_sql.read, args)) orelse return null;
         errdefer finish(found.result);
         const max_plus_ones = try found.get(i32, 0);
+        // `parties_max_plus_ones_check` holds it between 0 and `limits.plus_ones_max`.
         check.assertMaxPlusOnes(max_plus_ones);
-        const party_round = try round(found.row, 1);
+        const party_round = try round(found.row, 1, 3);
         try found.deinit();
         break :row .{ @intCast(max_plus_ones), party_round };
     };
 
+    const at: At = .{ .table = "parties", .id = key(party_id) };
     const members = try scratch.alloc(state.Member, limits.party_guests_max);
     var result = try conn.query(party_guests_sql.sql(conn, intent), .{key(party_id)});
     defer finish(result);
     var members_count: usize = 0;
     while (try result.next()) |row| : (members_count += 1) {
-        if (members_count == members.len) return error.TooManyRows;
+        if (members_count == members.len) return brokenRule(at, too_many_guests);
         members[members_count] = try member(scratch, row);
     }
     const loaded: state.Party = .{
@@ -370,8 +378,34 @@ pub fn party(
         .max_plus_ones = max_plus_ones,
         .members = members[0..members_count],
     };
+    try checkMembers(state.Member, loaded.members, at);
     loaded.assertValid();
     return loaded;
+}
+
+/// What core takes of a party's guests that no constraint holds: at most
+/// `limits.party_guests_max` in all, `limits.party_members_max` listed and
+/// `limits.plus_ones_max` plus-ones, and no two listed names that match by `state.namesMatch`,
+/// which an operator command names a guest by. `Guest` has an `id`, a `name` and
+/// `is_plus_one`, as `state.Member` and `import_plan.Guest` do.
+fn checkMembers(comptime Guest: type, members: []const Guest, at: At) !void {
+    if (members.len > limits.party_guests_max) return brokenRule(at, too_many_guests);
+    var plus_ones: u32 = 0;
+    for (members) |*each| plus_ones += @intFromBool(each.is_plus_one);
+    if (plus_ones > limits.plus_ones_max) {
+        return brokenRule(at, "more plus-ones than a party holds");
+    }
+    if (members.len - plus_ones > limits.party_members_max) {
+        return brokenRule(at, "more listed guests than a party holds");
+    }
+    for (members, 0..) |*each, index| {
+        if (each.is_plus_one) continue;
+        for (members[index + 1 ..]) |*other| {
+            if (other.is_plus_one or !state.namesMatch(each.name, other.name)) continue;
+            const mate: At = .{ .table = "guests", .id = key(other.id) };
+            return brokenRule(mate, "name matches a party-mate's");
+        }
+    }
 }
 
 const party_message_sql = "select message from parties where id = $1";
@@ -385,23 +419,30 @@ pub fn partyMessage(
 ) !?[]const u8 {
     var found = (try conn.row(party_message_sql, .{key(party_id)})) orelse return null;
     errdefer finish(found.result);
-    const message = try scratch.dupe(u8, try found.get([]const u8, 0));
-    check.assertMessage(message);
+    const text = try found.get([]const u8, 0);
+    const at: At = .{ .table = "parties", .id = key(party_id) };
+    if (!check.isMessage(text)) return broken(at, "message");
+    const message = try scratch.dupe(u8, text);
     try found.deinit();
     return message;
 }
 
 fn member(scratch: std.mem.Allocator, row: pg.Row) !state.Member {
-    const is_plus_one = try row.get(bool, 2);
+    const guest_id = try id(state.GuestId, row, 0, "guests");
+    const at: At = .{ .table = "guests", .id = key(guest_id) };
     const loaded: state.Member = .{
-        .id = try id(state.GuestId, row, 0),
-        .name = try name(scratch, row, 1),
-        .is_plus_one = is_plus_one,
+        .id = guest_id,
+        .name = try name(scratch, row, 1, at),
+        .is_plus_one = try row.get(bool, 2),
         .rsvp = try row.get(state.Rsvp, 3),
         .dietary = try row.get(state.Dietary, 4),
-        .email = try optionalEmail(row, 5),
+        .email = try optionalEmail(row, 5, at),
         .email_verified = try row.get(bool, 6),
     };
+    if (loaded.email_verified and loaded.email == null) {
+        return brokenRule(at, verified_without_email);
+    }
+    // The check on `is_plus_one` and `rsvp` keeps a plus-one a yes without an email.
     loaded.assertValid();
     return loaded;
 }
@@ -420,8 +461,8 @@ pub fn roundState(conn: *pg.Conn, round_name: []const u8, intent: Intent) !?oper
     var found = (try conn.row(sql, .{round_name})) orelse return null;
     errdefer finish(found.result);
     const result: operator.RoundState = .{
-        .id = try id(state.RoundId, found.row, 0),
-        .round = try round(found.row, 1),
+        .id = try id(state.RoundId, found.row, 0, "invite_rounds"),
+        .round = try round(found.row, 1, 0),
     };
     try found.deinit();
     return result;
@@ -430,7 +471,7 @@ pub fn roundState(conn: *pg.Conn, round_name: []const u8, intent: Intent) !?oper
 const moving_party_sql: LockedJoin = .{
     .lock = "select 1 from parties where label = $1 for no key update",
     .read =
-    \\select p.id, r.name
+    \\select p.id, r.name, r.id
     \\from parties p
     \\join invite_rounds r on r.id = p.round_id
     \\where p.label = $1
@@ -450,9 +491,13 @@ pub fn movingParty(
     if (!try moving_party_sql.lockRow(conn, intent, .{label})) return null;
     var found = (try conn.row(moving_party_sql.read, .{label})) orelse return null;
     errdefer finish(found.result);
+    const round_id = try id(state.RoundId, found.row, 2, "invite_rounds");
     const result: operator.MovingParty = .{
-        .id = try id(state.PartyId, found.row, 0),
-        .round_name = try labelText(scratch, found.row, 1),
+        .id = try id(state.PartyId, found.row, 0, "parties"),
+        .round_name = try labelText(scratch, found.row, 1, .{
+            .table = "invite_rounds",
+            .id = key(round_id),
+        }, "name"),
     };
     try found.deinit();
     return result;
@@ -494,7 +539,7 @@ pub fn emailGuest(conn: *pg.Conn, email: EmailAddress, intent: Intent) !?operato
     var found = (try conn.row(sql, .{email.slice()})) orelse return null;
     errdefer finish(found.result);
     const result: operator.GuestState = .{
-        .id = try id(state.GuestId, found.row, 0),
+        .id = try id(state.GuestId, found.row, 0, "guests"),
         .has_email = true,
         .invite_sent = try found.get(bool, 1),
     };
@@ -527,10 +572,12 @@ pub fn inviteGuest(conn: *pg.Conn, guest_id: state.GuestId, intent: Intent) !?op
         .phone = try optionalPhone(found.row, 1),
         .invite_sent = try found.get(bool, 2),
         .invited_by = try found.get(?state.Inviter, 3),
-        .round_id = try id(state.RoundId, found.row, 4),
-        .round = try round(found.row, 5),
+        .round_id = try id(state.RoundId, found.row, 4, "invite_rounds"),
+        .round = try round(found.row, 5, 4),
     };
     try found.deinit();
+    // The checks on `is_plus_one` keep a plus-one without an inviter or a phone, and a listed
+    // guest with an inviter.
     if (result.is_plus_one) assert(result.phone == null and result.invited_by == null);
     if (!result.is_plus_one) assert(result.invited_by != null);
     return result;
@@ -570,18 +617,18 @@ pub const import_scratch_bytes_max = limits.rounds_max * limits.label_bytes_max 
 pub const import_lock_key: i64 = 0x7765_6464_696e_6732; // "wedding2"
 
 const import_rounds_sql = std.fmt.comptimePrint(
-    "select id, name from invite_rounds order by id limit {d}",
+    "select id, name, opens_at, rsvp_closes_at from invite_rounds order by id limit {d}",
     .{limits.rounds_max + 1},
 );
 // Locked in id order, as every path locks parties, so a party decision waits for the import
 // instead of taking guests it is about to write.
 const import_parties_sql: Lockable = .init(std.fmt.comptimePrint(
-    "select id, label, round_id, max_plus_ones from parties order by id limit {d}",
+    "select id, label, round_id, max_plus_ones, message from parties order by id limit {d}",
     .{limits.parties_max + 1},
 ), "for no key update");
 const import_guests_sql = std.fmt.comptimePrint(
     \\select id, party_id, name, is_plus_one, phone, invited_by,
-    \\  invite_token is not null, invite_sent_at is not null
+    \\  invite_token is not null, invite_sent_at, email, email_verified_at
     \\from guests order by id limit {d}
 , .{limits.guests_max + 1});
 
@@ -604,11 +651,30 @@ pub fn importCurrent(
     const rounds_count = try importRounds(conn, scratch, &buffers.rounds);
     const parties_count = try importParties(conn, scratch, &buffers.parties, intent);
     const guests_count = try importGuests(conn, scratch, &buffers.guests);
-    return .{
+    const result: import_plan.Current = .{
         .rounds = buffers.rounds[0..rounds_count],
         .parties = buffers.parties[0..parties_count],
         .guests = buffers.guests[0..guests_count],
     };
+    for (result.parties) |*each| try checkImportParty(each.id, result.guests);
+    return result;
+}
+
+/// Refuses a party whose guests `party` would refuse, as `checkMembers` does, so the import
+/// never plans from guests that two names, or a count past a limit, make ambiguous.
+fn checkImportParty(party_id: state.PartyId, guests: []const import_plan.Guest) !void {
+    var members: [limits.party_guests_max + 1]import_plan.Guest = undefined;
+    var members_count: usize = 0;
+    for (guests) |*guest| {
+        if (guest.party != party_id) continue;
+        members[members_count] = guest.*;
+        members_count += 1;
+        if (members_count == members.len) break;
+    }
+    try checkMembers(import_plan.Guest, members[0..members_count], .{
+        .table = "parties",
+        .id = key(party_id),
+    });
 }
 
 fn importRounds(conn: *pg.Conn, scratch: std.mem.Allocator, rounds: []import_plan.Round) !usize {
@@ -617,10 +683,14 @@ fn importRounds(conn: *pg.Conn, scratch: std.mem.Allocator, rounds: []import_pla
     var rounds_count: usize = 0;
     while (try result.next()) |row| : (rounds_count += 1) {
         if (rounds_count == rounds.len) return error.TooManyRows;
+        const round_id = try id(state.RoundId, row, 0, "invite_rounds");
+        const at: At = .{ .table = "invite_rounds", .id = key(round_id) };
         rounds[rounds_count] = .{
-            .id = try id(state.RoundId, row, 0),
-            .name = try labelText(scratch, row, 1),
+            .id = round_id,
+            .name = try labelText(scratch, row, 1, at, "name"),
         };
+        // The import reads no date, but every other loader of the round refuses a bad one.
+        _ = try round(row, 2, 0);
     }
     return rounds_count;
 }
@@ -637,13 +707,18 @@ fn importParties(
     while (try result.next()) |row| : (parties_count += 1) {
         if (parties_count == parties.len) return error.TooManyRows;
         const max_plus_ones = try row.get(i32, 3);
+        // `parties_max_plus_ones_check` holds it between 0 and `limits.plus_ones_max`.
         check.assertMaxPlusOnes(max_plus_ones);
+        const party_id = try id(state.PartyId, row, 0, "parties");
+        const at: At = .{ .table = "parties", .id = key(party_id) };
         parties[parties_count] = .{
-            .id = try id(state.PartyId, row, 0),
-            .label = try labelText(scratch, row, 1),
-            .round = try id(state.RoundId, row, 2),
+            .id = party_id,
+            .label = try labelText(scratch, row, 1, at, "label"),
+            .round = try id(state.RoundId, row, 2, "invite_rounds"),
             .max_plus_ones = @intCast(max_plus_ones),
         };
+        // The import reads no message, but the RSVP page and the reports refuse a bad one.
+        if (!check.isMessage(try row.get([]const u8, 4))) return broken(at, "message");
     }
     return parties_count;
 }
@@ -654,17 +729,26 @@ fn importGuests(conn: *pg.Conn, scratch: std.mem.Allocator, guests: []import_pla
     var guests_count: usize = 0;
     while (try result.next()) |row| : (guests_count += 1) {
         if (guests_count == guests.len) return error.TooManyRows;
+        const guest_id = try id(state.GuestId, row, 0, "guests");
+        const at: At = .{ .table = "guests", .id = key(guest_id) };
         const guest: import_plan.Guest = .{
-            .id = try id(state.GuestId, row, 0),
-            .party = try id(state.PartyId, row, 1),
-            .name = try name(scratch, row, 2),
+            .id = guest_id,
+            .party = try id(state.PartyId, row, 1, "parties"),
+            .name = try name(scratch, row, 2, at),
             .is_plus_one = try row.get(bool, 3),
             .phone = try optionalPhone(row, 4),
             .invited_by = try row.get(?state.Inviter, 5),
             .has_token = try row.get(bool, 6),
-            .invite_sent = try row.get(bool, 7),
+            .invite_sent = try optionalTimestamp(row, 7, at, "invite_sent_at") != null,
         };
-        // A plus-one has no inviter, phone or token; a listed guest has an inviter.
+        // The import reads no email, but every loader of the party refuses a bad one.
+        const email = try optionalEmail(row, 8, at);
+        const verified_at = try optionalTimestamp(row, 9, at, "email_verified_at");
+        if (verified_at != null and email == null) {
+            return brokenRule(at, verified_without_email);
+        }
+        // The checks on `is_plus_one` keep a plus-one without an inviter, phone or token, and
+        // a listed guest with an inviter.
         assert(guest.is_plus_one == (guest.invited_by == null));
         if (guest.is_plus_one) assert(guest.phone == null and !guest.has_token);
         guests[guests_count] = guest;
@@ -714,12 +798,14 @@ fn outboxRows(conn: *pg.Conn, sql: []const u8, args: anytype, rows: []outbox.Row
     while (try result.next()) |row| : (rows_count += 1) {
         // The query's limit is the batch's size.
         assert(rows_count < rows.len);
+        const outbox_id = try id(state.OutboxId, row, 0, "email_outbox");
+        const at: At = .{ .table = "email_outbox", .id = key(outbox_id) };
         rows[rows_count] = .{
-            .id = try id(state.OutboxId, row, 0),
+            .id = outbox_id,
             .kind = try row.get(state.EmailKind, 1),
-            .attempts = try nonNegative(u32, try row.get(i32, 2)),
+            .attempts = try attempts(row, 2, at),
             .sent = try row.get(bool, 3),
-            .created_at = try timestamp(row, 4),
+            .created_at = try timestamp(row, 4, at, "created_at"),
         };
     }
     return rows[0..rows_count];
@@ -743,78 +829,120 @@ pub fn sentToday(conn: *pg.Conn, now: Timestamp) !outbox.SentToday {
     return result;
 }
 
-// Values, read by column. Each asserts what `apply.zig` asserted before writing it.
+// Values, read by column. Each checks what `apply.zig` asserted before writing it, and returns
+// `error.StoredRowInvalid` through `check.invalid` when the stored value breaks the rule,
+// naming the row as `At` gives it. A value a constraint guarantees is asserted, naming it.
 
-fn id(comptime Id: type, row: pg.Row, column: usize) !Id {
+/// The table and id of the row a value is read from.
+pub const At = struct { table: []const u8, id: i64 };
+
+/// The row's `column` holds a value core refuses.
+pub fn broken(at: At, column: []const u8) check.Error {
+    return check.invalid(.{ .table = at.table, .id = at.id, .column = column });
+}
+
+pub const too_many_guests = "more guests than a party holds";
+pub const verified_without_email = "email_verified_at without email";
+
+/// The row, with others, breaks `rule`, though each value in it is one core accepts.
+pub fn brokenRule(at: At, rule: []const u8) check.Error {
+    return check.invalid(.{ .table = at.table, .id = at.id, .column = rule, .kind = .rule });
+}
+
+/// The id in `column`, of a row of `table`: the row's own, or the row a foreign key names.
+pub fn id(comptime Id: type, row: pg.Row, column: usize, table: []const u8) !Id {
     const value = try row.get(i64, column);
-    // Identity columns count from 1.
-    assert(value >= 1);
+    // Identity columns count from 1, but an insert `overriding system value` stores any id.
+    // A rule, not a value to correct: the column is `generated always`, so no update sets it.
+    if (value < 1) return brokenRule(.{ .table = table, .id = value }, "id");
     return @fromBackingInt(value);
 }
 
-fn timestamp(row: pg.Row, column: usize) !Timestamp {
-    return .fromMicroseconds(try row.get(i64, column));
+/// The row of `table` whose id is in `column`, its id checked as `id` checks it.
+pub fn rowAt(row: pg.Row, column: usize, table: []const u8) !At {
+    const found = try id(state.GuestId, row, column, table);
+    return .{ .table = table, .id = key(found) };
 }
 
-fn optionalTimestamp(row: pg.Row, column: usize) !?Timestamp {
-    const value = try row.get(?i64, column);
-    return if (value) |found| .fromMicroseconds(found) else null;
+/// An instant core can work with, in UTC and in the event's zone. A `timestamp` column holds
+/// any, `infinity` included.
+pub fn timestamp(row: pg.Row, column: usize, at: At, column_name: []const u8) !Timestamp {
+    const found: Timestamp = .fromMicroseconds(try row.get(i64, column));
+    if (!core.time.isUsable(found)) return broken(at, column_name);
+    return found;
 }
 
-/// A round's dates, in two columns.
-fn round(row: pg.Row, column: usize) !state.Round {
+pub fn optionalTimestamp(row: pg.Row, column: usize, at: At, column_name: []const u8) !?Timestamp {
+    if (try row.get(?i64, column) == null) return null;
+    return try timestamp(row, column, at, column_name);
+}
+
+/// A round's dates, in the two columns from `column`, and its id in `id_column`.
+pub fn round(row: pg.Row, column: usize, id_column: usize) !state.Round {
+    const round_id = try id(state.RoundId, row, id_column, "invite_rounds");
+    const at: At = .{ .table = "invite_rounds", .id = key(round_id) };
     const result: state.Round = .{
-        .opens_at = try optionalTimestamp(row, column),
-        .rsvp_closes_at = try optionalTimestamp(row, column + 1),
+        .opens_at = try optionalTimestamp(row, column, at, "opens_at"),
+        .rsvp_closes_at = try optionalTimestamp(row, column + 1, at, "rsvp_closes_at"),
     };
     if (result.opens_at) |opens_at| if (result.rsvp_closes_at) |closes_at| {
-        assert(!closes_at.before(opens_at));
+        if (closes_at.before(opens_at)) return brokenRule(at, "rsvp_closes_at before opens_at");
     };
     return result;
 }
 
-fn name(scratch: std.mem.Allocator, row: pg.Row, column: usize) ![]const u8 {
-    const text = try scratch.dupe(u8, try row.get([]const u8, column));
-    check.assertName(text);
-    return text;
+fn name(scratch: std.mem.Allocator, row: pg.Row, column: usize, at: At) ![]const u8 {
+    const text = try row.get([]const u8, column);
+    if (!check.isName(text)) return broken(at, "name");
+    return scratch.dupe(u8, text);
 }
 
-fn labelText(scratch: std.mem.Allocator, row: pg.Row, column: usize) ![]const u8 {
-    const text = try scratch.dupe(u8, try row.get([]const u8, column));
-    check.assertLabel(text);
-    return text;
+fn labelText(
+    scratch: std.mem.Allocator,
+    row: pg.Row,
+    column: usize,
+    at: At,
+    column_name: []const u8,
+) ![]const u8 {
+    const text = try row.get([]const u8, column);
+    if (!check.isLabel(text)) return broken(at, column_name);
+    return scratch.dupe(u8, text);
 }
 
-fn optionalEmail(row: pg.Row, column: usize) !?EmailAddress {
+fn optionalEmail(row: pg.Row, column: usize, at: At) !?EmailAddress {
     const text = (try row.get(?[]const u8, column)) orelse return null;
-    check.assertEmail(text);
+    if (!check.isEmail(text)) return broken(at, "email");
     return core.email_address.normalize(text).address;
 }
 
 fn optionalPhone(row: pg.Row, column: usize) !?core.phone.Phone {
     const text = (try row.get(?[]const u8, column)) orelse return null;
+    // `guests_phone_check` stores only what `phone.normalize` returns.
     check.assertPhone(text);
     return core.phone.normalize(text).?;
 }
 
-fn hash(row: pg.Row, column: usize) !token.Hash {
+fn hash(row: pg.Row, column: usize, at: At) !token.Hash {
     const bytes = try row.get([]const u8, column);
-    assert(bytes.len == 32);
+    if (bytes.len != 32) return broken(at, "code_hash");
     return .{ .bytes = bytes[0..32].* };
 }
 
-fn count(row: pg.Row, column: usize) !u32 {
-    return nonNegative(u32, try row.get(i64, column));
+/// An attempt total, which no constraint keeps from going below zero.
+pub fn attempts(row: pg.Row, column: usize, at: At) !u32 {
+    const value = try row.get(i32, column);
+    if (value < 0) return broken(at, "attempts");
+    return @intCast(value);
 }
 
-/// A count or an attempt total, which no column lets go below zero. One past `T` is more rows
-/// than any limit allows.
-fn nonNegative(comptime T: type, value: anytype) !T {
+/// A `count(*)`, never below zero. One past a `u32` is more rows than any limit allows.
+pub fn count(row: pg.Row, column: usize) !u32 {
+    const value = try row.get(i64, column);
     assert(value >= 0);
-    return std.math.cast(T, value) orelse error.TooManyRows;
+    return std.math.cast(u32, value) orelse error.TooManyRows;
 }
 
-fn key(row_id: anytype) i64 {
+pub fn key(row_id: anytype) i64 {
     return @backingInt(row_id);
 }
 

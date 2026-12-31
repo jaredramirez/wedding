@@ -530,6 +530,12 @@ pub const Unknown = struct {
 /// match it ignoring case, by `operator.spellsAlike`, so the operator sees how to spell it.
 pub fn refuseUnknown(conn: *pg.Conn, err: *std.Io.Writer, unknown: Unknown) !void {
     const typed = unknown.typed;
+    // Read once before printing, so a stored label core refuses stops it before half a line.
+    {
+        var checked = try db.reports.labels(conn, unknown.kind);
+        defer checked.deinit();
+        while (try checked.next()) |_| {}
+    }
     try err.print("wedding {s}: no {s} {s}", .{ unknown.command, switch (unknown.kind) {
         .party => "party is labelled",
         .round => "round is named",
@@ -654,12 +660,22 @@ pub const UnlinkEmailChange = struct {
         }
         const id = guest.?.id;
         const found = (try db.reports.recipient(conn, id, &change.name_buffer)).?;
+        try checkMates(conn, id);
         try context.out.print("{s} has {s}.\n", .{ found.name, change.email.slice() });
         try writeMates(conn, id, found.name, context.out);
         change.named = .{.{ .id = @backingInt(id), .name = found.name }};
         return .{ .actions = change.decision.slice(), .names = .{ .guests = &change.named } };
     }
 };
+
+/// Reads what `writeMates` prints, so a stored row core refuses stops the command before it
+/// prints any line of the plan.
+fn checkMates(conn: *pg.Conn, guest_id: state.GuestId) !void {
+    _ = try db.reports.firstSession(conn, guest_id);
+    var rows = try db.reports.mateRows(conn, guest_id);
+    defer rows.deinit();
+    while (try rows.next()) |_| {}
+}
 
 /// Lists the party-mates of `guest_id`, `name`, whose email the operator should check after
 /// the unlink, by `operator.unlinkFollowUp`.

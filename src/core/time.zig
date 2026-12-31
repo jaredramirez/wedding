@@ -57,6 +57,21 @@ pub fn isInRange(timestamp: Timestamp) bool {
 
 const offset_us: i64 = @as(i64, event.utc_offset_minutes) * std.time.us_per_min;
 
+/// Whether `timestamp` is in range both as it is and moved to the event's zone, so every
+/// function here takes it, `writeEventTime` included. The first hours of `timestamp_min` are
+/// in range in UTC and not in the event's zone. The clock and every stored time must hold it.
+pub fn isUsable(timestamp: Timestamp) bool {
+    return isInRange(timestamp) and isInRange(timestamp.plus(offset_us));
+}
+
+/// The clock's reading, as the server takes it for each request and a command once, or
+/// `error.ClockOutOfRange` when it is not usable: a machine whose clock is that far off is
+/// broken, and every time it would store would be refused when read back.
+pub fn clock(now: Timestamp) error{ClockOutOfRange}!Timestamp {
+    if (!isUsable(now)) return error.ClockOutOfRange;
+    return now;
+}
+
 /// The day `timestamp` falls on in the event's zone.
 pub fn eventDate(timestamp: Timestamp) Date {
     assert(isInRange(timestamp));
@@ -160,6 +175,7 @@ pub fn writeIsoUtc(w: *std.Io.Writer, timestamp: Timestamp) std.Io.Writer.Error!
 /// Writes an instant in the event's zone, as an operator command prints one, with its offset:
 /// `2027-04-14 23:59:59 -04:00` for `2027-04-15T03:59:59Z`.
 pub fn writeEventTime(w: *std.Io.Writer, timestamp: Timestamp) std.Io.Writer.Error!void {
+    assert(isUsable(timestamp));
     const at = utcDateTime(timestamp.plus(offset_us));
     assert(event.utc_offset_minutes < 0 and @mod(event.utc_offset_minutes, 60) == 0);
     try writeDate(w, at.date);
@@ -182,6 +198,26 @@ test "an instant is written in the event's zone with its offset" {
         "2027-04-14 23:59:59 -04:00|2026-12-31 20:00:00 -04:00",
         w.buffered(),
     );
+}
+
+test "an instant is usable only when it is in range in UTC and in the event's zone" {
+    // West of UTC, the range's first hours are before it in the event's zone.
+    assert(offset_us < 0);
+    try std.testing.expect(!isUsable(timestamp_min));
+    try std.testing.expect(!isUsable(timestamp_min.plus(-offset_us - 1)));
+    try std.testing.expect(isUsable(timestamp_min.plus(-offset_us)));
+    try std.testing.expect(isUsable(timestamp_max));
+    try std.testing.expect(!isUsable(timestamp_max.plus(1)));
+}
+
+test "a clock is refused one microsecond outside the usable range at either end" {
+    const first = timestamp_min.plus(-offset_us);
+    try std.testing.expectError(error.ClockOutOfRange, clock(first.plus(-1)));
+    try std.testing.expectEqual(first, try clock(first));
+    try std.testing.expectEqual(first.plus(1), try clock(first.plus(1)));
+    try std.testing.expectEqual(timestamp_max.plus(-1), try clock(timestamp_max.plus(-1)));
+    try std.testing.expectEqual(timestamp_max, try clock(timestamp_max));
+    try std.testing.expectError(error.ClockOutOfRange, clock(timestamp_max.plus(1)));
 }
 
 const month_names = [12][]const u8{

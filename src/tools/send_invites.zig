@@ -249,6 +249,10 @@ fn decide(send_run: Run, which: Which, now: Timestamp, decided: *Decided) !Step 
 }
 
 fn dryRun(send_run: Run) anyerror!bool {
+    // Every guest is decided once without printing, in the one snapshot the printing pass
+    // reads, so a stored row core refuses stops the run before it prints a text.
+    _ = try send_run.session.conn.exec("set transaction isolation level repeatable read", .{});
+    _ = try textable(send_run, false) orelse return false;
     const listed = try textable(send_run, true) orelse return false;
     const count = listed.guest_ids.len;
     try send_run.context.out.print("The lengths are for links to {s}.\n", .{
@@ -365,7 +369,7 @@ fn handOver(send_run: Run, sender: Sender, which: Which, hand_off: *HandOff) any
         try send_run.context.out.print("Another run is texting {s}; skipped.\n", .{found.name});
         return .busy;
     }
-    switch (try decide(send_run, which, clock(io), &hand_off.decided)) {
+    switch (try decide(send_run, which, try clock(io), &hand_off.decided)) {
         .skip => return .skip,
         .refused => |outcome| return .{ .refused = outcome },
         .send => |found| {
@@ -379,7 +383,7 @@ fn handOver(send_run: Run, sender: Sender, which: Which, hand_off: *HandOff) any
             };
             hand_off.texted = found;
             const sent: Failed = .{ .guest_id = which.guest_id, .texted = &found };
-            const recorded = try record(conn, sent, clock(io));
+            const recorded = try record(conn, sent, try clock(io));
             return writeRecorded(send_run, &found, recorded);
         },
     }
@@ -437,7 +441,12 @@ fn recordAgain(send_run: Run, pause: Pause, failed: Failed, first: anyerror) !Ou
         if (attempt > 1) try pause(send_run.context.io, .before_record_retry);
         if (reconnect(send_run)) {
             const conn = &send_run.session.conn;
-            const now = clock(send_run.context.io);
+            // A clock refused here is a failed try, so the run still says the guest was
+            // texted and not recorded.
+            const now = clock(send_run.context.io) catch |err| {
+                last = err;
+                continue;
+            };
             if (db.connect.transaction(conn, record, .{ conn, failed, now })) |recorded| {
                 return writeRecorded(send_run, failed.texted, recorded);
             } else |err| last = err;
@@ -467,8 +476,9 @@ fn reconnect(send_run: Run) !void {
     send_run.session.* = fresh;
 }
 
-fn clock(io: std.Io) Timestamp {
-    return .fromMicroseconds(std.Io.Timestamp.now(io, .real).toMicroseconds());
+/// The clock, read again for each guest, refused as the first reading is when it is not usable.
+fn clock(io: std.Io) !Timestamp {
+    return core.time.clock(.fromMicroseconds(std.Io.Timestamp.now(io, .real).toMicroseconds()));
 }
 
 /// The sender `wedding` passes: Messages on this Mac, through `osascript`.

@@ -11,6 +11,7 @@ const reports = @import("reports.zig");
 const import_list = @import("import.zig");
 pub const send_invites = @import("send_invites.zig");
 const core = @import("core");
+const db = @import("db");
 const limits = core.limits;
 
 const usage =
@@ -105,6 +106,8 @@ pub const Stop = struct {
     server: []const u8 = "",
     /// Whether the command was run with `--apply`.
     applying: bool = false,
+    /// The stored row core refused, when that stopped it.
+    invalid: ?db.check.Invalid = null,
 };
 
 /// Writes one line, with no trace, for a command that stopped, and returns false, its result.
@@ -117,8 +120,13 @@ fn stopped(output: Output, stop: Stop) bool {
 }
 
 pub fn writeStopped(w: *std.Io.Writer, stop: Stop) !void {
-    const refused = stop.err == error.PG and stop.server.len > 0;
-    if (refused) {
+    if (stop.invalid) |found| {
+        try w.print("wedding {s}: stopped: a stored row breaks core's rules: {f}; ", .{
+            stop.command,
+            found,
+        });
+        try w.writeAll(repair(found));
+    } else if (stop.err == error.PG and stop.server.len > 0) {
         try w.print("wedding {s}: stopped: the database refused it: {s}", .{
             stop.command,
             stop.server,
@@ -126,13 +134,32 @@ pub fn writeStopped(w: *std.Io.Writer, stop: Stop) !void {
     } else {
         try w.print("wedding {s}: stopped: {t}", .{ stop.command, stop.err });
     }
-    // Every `--apply` runs in one transaction. A refused statement rolls it back; a connection
-    // that fails during the commit may or may not have committed it.
-    if (stop.applying) try w.writeAll(if (stop.err == error.PG)
+    // Every `--apply` runs in one transaction. A refused statement, or a stored row core
+    // refuses, rolls it back before the commit; a connection that fails during the commit may
+    // or may not have committed it.
+    const rolled_back = stop.err == error.PG or stop.invalid != null;
+    if (stop.applying) try w.writeAll(if (rolled_back)
         "; nothing was changed"
     else
         "; whether it was applied is not known, so run it again without --apply to see");
     try w.writeByte('\n');
+}
+
+/// What repairs a stored row core refuses, as the stop line says it. A rule that rows break
+/// together has no one value to set right, so the line tells no one to change anything: which
+/// row to change, if any, is the owner's to decide.
+fn repair(found: db.check.Invalid) []const u8 {
+    switch (found.kind) {
+        .rule => return "this is not one value to correct; the owner decides how to repair it",
+        .value => {},
+    }
+    const is_guests = std.mem.eql(u8, found.table, "guests");
+    if (is_guests and std.mem.eql(u8, found.column, "invite_sent_at")) {
+        return "wedding reset-invite --apply clears that column, with no database client; " ++
+            "then run it again";
+    }
+    return "that column needs a value core accepts, set with a database client, " ++
+        "then run it again";
 }
 
 /// Standard output and error, as files, to tell a reader that closed its end.
@@ -205,10 +232,9 @@ fn runOperator(
     defer memory.deinit(init.gpa);
     var stdin_buffer: [limits.confirm_line_bytes_max]u8 = undefined;
     var stdin_reader = std.Io.File.stdin().readerStreaming(io, &stdin_buffer);
-    const now: core.time.Timestamp = .fromMicroseconds(
+    const now = try core.time.clock(.fromMicroseconds(
         std.Io.Timestamp.now(io, .real).toMicroseconds(),
-    );
-    if (!core.time.isInRange(now)) return error.ClockOutOfRange;
+    ));
     return run(.{
         .io = io,
         .gpa = init.gpa,
@@ -223,6 +249,7 @@ fn runOperator(
         .command = invocation.command,
         .err = err,
         .server = memory.buffers.failure.message(),
+        .invalid = if (err == error.StoredRowInvalid) db.check.lastInvalid() else null,
         .applying = for (invocation.args) |arg| {
             if (std.mem.eql(u8, arg, "--apply")) break true;
         } else false,

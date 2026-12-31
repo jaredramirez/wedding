@@ -2362,3 +2362,112 @@ test "a guest's RSVP and claim go through while send-invites hands their text to
     try harness.expectRows(1, "select count(*) from guests where id = 1 and rsvp = 'yes' " ++
         "and email = 'ana@example.com' and invite_sent_at is not null");
 }
+
+// Stored rows core refuses: a value a database client set that the constraints allow and core
+// does not fails only the requests that load it.
+
+const BadRow = struct {
+    /// What a database client sets; `undo` puts it back.
+    sql: []const u8,
+    undo: []const u8,
+    /// What the log line names.
+    logged: []const u8,
+    /// Text of the bad value the log must never hold.
+    secret: []const u8,
+    /// Whether a save loads the bad value. A save replaces the party's message without
+    /// reading the one stored.
+    save_fails: bool = true,
+};
+
+const bad_rows = [_]BadRow{
+    .{
+        .sql = "update guests set name = ' Luis Rivera' where id = 2",
+        .undo = "update guests set name = 'Luis Rivera' where id = 2",
+        .logged = "guests row 2, name",
+        .secret = "Luis",
+    },
+    .{
+        .sql = "update guests set name = 'Luis' || chr(1) where id = 2",
+        .undo = "update guests set name = 'Luis Rivera' where id = 2",
+        .logged = "guests row 2, name",
+        .secret = "Luis",
+    },
+    .{
+        .sql = "update parties set message = repeat('m', 5000) where id = 1",
+        .undo = "update parties set message = '' where id = 1",
+        .logged = "parties row 1, message",
+        .secret = "mmmm",
+        .save_fails = false,
+    },
+    .{
+        .sql = "update guests set email = 'luis@example.com ' where id = 2",
+        .undo = "update guests set email = 'luis@example.com' where id = 2",
+        .logged = "guests row 2, email",
+        .secret = "luis@",
+    },
+    .{
+        .sql = "update invite_rounds set rsvp_closes_at = 'infinity' where id = 1",
+        .undo = "update invite_rounds set rsvp_closes_at = null where id = 1",
+        .logged = "invite_rounds row 1, rsvp_closes_at",
+        .secret = "infinity",
+    },
+    // In range in UTC, and before `time.timestamp_min` in the event's zone.
+    .{
+        .sql = "update invite_rounds set opens_at = '2000-01-01 03:59:59.999999' where id = 1",
+        .undo = "update invite_rounds set opens_at = (now() at time zone 'utc') - " ++
+            "interval '1 day' where id = 1",
+        .logged = "invite_rounds row 1, opens_at",
+        .secret = "03:59",
+    },
+};
+
+const oscar_token = "DDDDDDDDDDDDDDDDDDDDDA";
+
+test "a stored row core refuses fails only the requests that load it, with a 500 and a log line" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    _ = try harness.conn.exec("update guests set invite_token = $1 where id = 4", .{oscar_token});
+    var oscar_buffer: CookieBuffer = undefined;
+    const oscar = try claimAs(harness, oscar_token, claimForm("oscar@example.com"), &oscar_buffer);
+    for (bad_rows) |bad| {
+        errdefer std.debug.print("case: {s}\n", .{bad.sql});
+        // The round, which the session loads, is party 3's too, and every page's.
+        const round_breaks = std.mem.indexOf(u8, bad.sql, "invite_rounds") != null;
+        const failures = 1 + @as(usize, @intFromBool(round_breaks)) + @intFromBool(bad.save_fails);
+        _ = try harness.conn.exec(bad.sql, .{});
+        harness.log.clearRetainingCapacity();
+        try expectStatus(harness, 500, .{ .route = &routes.rsvp_page, .cookie = rivera.ana });
+        // Signed in, `/` loads only the session.
+        const index_status: u16 = if (round_breaks) 500 else 200;
+        try expectStatus(harness, index_status, .{ .route = &routes.index, .cookie = rivera.ana });
+        var saved = try harness.send(postFormHtmx(&routes.rsvp_save, rivera.ana, both_answer));
+        defer saved.deinit();
+        if (bad.save_fails) {
+            try expectAlert(&saved, 500);
+        } else try std.testing.expectEqual(200, saved.status());
+        const logged = harness.log.written();
+        try std.testing.expectEqual(failures, std.mem.count(u8, logged, "error=StoredRowInvalid"));
+        // In the request line itself, so no other request's line can come between them.
+        var line_buffer: [128]u8 = undefined;
+        const line_format = "error=StoredRowInvalid: a stored row breaks core's rules: {s}\n";
+        const line = try std.fmt.bufPrint(&line_buffer, line_format, .{bad.logged});
+        try std.testing.expectEqual(failures, std.mem.count(u8, logged, line));
+        try std.testing.expect(std.mem.indexOf(u8, logged, bad.secret) == null);
+        // The server and its pool go on answering everyone else.
+        try expectStatus(harness, 200, .{ .route = &routes.index });
+        try expectStatus(harness, 200, .{ .route = &routes.healthz });
+        const other: u16 = if (round_breaks) 500 else 200;
+        try expectStatus(harness, other, .{ .route = &routes.rsvp_page, .cookie = oscar });
+        _ = try harness.conn.exec(bad.undo, .{});
+        try expectStatus(harness, 200, .{ .route = &routes.rsvp_page, .cookie = rivera.ana });
+    }
+    // The ends of the range the event's zone can show render as any other date.
+    _ = try harness.conn.exec("update invite_rounds set opens_at = '2000-01-01 04:00', " ++
+        "rsvp_closes_at = '2099-12-31 23:59:59.999999' where id = 1", .{});
+    var edges = try harness.send(.{ .route = &routes.rsvp_page, .cookie = rivera.ana });
+    defer edges.deinit();
+    try std.testing.expectEqual(200, edges.status());
+    try std.testing.expect(std.mem.indexOf(u8, edges.body(), "December 31, 2099") != null);
+}
