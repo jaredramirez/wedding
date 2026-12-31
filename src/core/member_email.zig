@@ -39,6 +39,22 @@ pub const Outcome = enum {
 
 pub const Decision = actions.Decision(Outcome);
 
+/// What the RSVP page offers for a listed member's email.
+pub const Status = enum {
+    /// No email yet: a form to add one.
+    none,
+    /// An email no code has been accepted for: a form to correct it.
+    unverified,
+    /// A code was accepted for it, so it is fixed and no form is shown.
+    fixed,
+};
+
+pub fn status(member: *const state.Member) Status {
+    assert(!member.is_plus_one);
+    if (member.email_verified) return .fixed;
+    return if (member.email == null) .none else .unverified;
+}
+
 /// `POST /party/members/:id/email`.
 pub fn decide(party: *const state.Party, input: *const Input, now: Timestamp) Decision {
     party.assertValid();
@@ -46,12 +62,13 @@ pub fn decide(party: *const state.Party, input: *const Input, now: Timestamp) De
         .round_not_open => .round_not_open,
         .round_closed => .round_closed,
     });
-    const member = party.member(input.guest) orelse return .refuse(.not_found);
-    if (member.is_plus_one) return .refuse(.not_found);
+    const member = party.listedMember(input.guest) orelse return .refuse(.not_found);
+    // Before the address is compared: the page hides a fixed email, so every attempt on one
+    // gets the same answer, and none confirms a guess.
+    if (member.email_verified) return .refuse(.email_verified);
     if (input.email_owner) |owner| {
         if (owner == member.id) return .{ .outcome = .unchanged };
     }
-    if (member.email_verified) return .refuse(.email_verified);
     if (input.email_owner != null) return .refuse(.email_taken);
     var decision: Decision = .{ .outcome = .saved };
     decision.add(.{ .set_email = .{ .guest = member.id, .email = input.email } });
@@ -61,6 +78,7 @@ pub fn decide(party: *const state.Party, input: *const Input, now: Timestamp) De
 
 const email_address = @import("email_address.zig");
 const limits = @import("limits.zig");
+const rsvp = @import("rsvp.zig");
 
 const opens = time.startOfEventDay(.{ .year = 2027, .month = 1, .day = 10 });
 const closes = time.endOfEventDay(.{ .year = 2027, .month = 4, .day = 14 });
@@ -119,12 +137,20 @@ test "a member's email is set or corrected, ending their codes, and sends nothin
     try std.testing.expectEqual(.saved, outcomeFor(1, null, test_now));
 }
 
-test "a verified email is fixed, a taken one is refused, and the same one is unchanged" {
+test "a verified email is fixed whatever is sent, a taken one is refused, the same one unchanged" {
     try std.testing.expectEqual(.email_verified, outcomeFor(3, null, test_now));
-    try std.testing.expectEqual(.unchanged, outcomeFor(3, 3, test_now));
+    // Sending the fixed address itself gets the same refusal, so it confirms no guess.
+    try std.testing.expectEqual(.email_verified, outcomeFor(3, 3, test_now));
+    try std.testing.expectEqual(.email_verified, outcomeFor(3, 1, test_now));
     try std.testing.expectEqual(.email_taken, outcomeFor(1, 3, test_now));
     try std.testing.expectEqual(.email_taken, outcomeFor(1, 77, test_now));
     try std.testing.expectEqual(.unchanged, outcomeFor(2, 2, test_now));
+}
+
+test "the page offers a form for a missing or unverified email, and none for a fixed one" {
+    try std.testing.expectEqual(.none, status(&members[0]));
+    try std.testing.expectEqual(.unverified, status(&members[1]));
+    try std.testing.expectEqual(.fixed, status(&members[2]));
 }
 
 test "only a listed member of the party gets an email, and only while the round is open" {
@@ -159,8 +185,18 @@ fn checkMemberEmail(_: void, smith: *std.testing.Smith) !void {
         .email = state.fuzzEmail(smith),
         .email_owner = if (smith.value(bool)) state.fuzzId(state.GuestId, smith) else null,
     };
-    const decision = decide(&fuzz_party, &input, state.fuzzTimestamp(smith));
+    const fuzz_now = state.fuzzTimestamp(smith);
+    const decision = decide(&fuzz_party, &input, fuzz_now);
     if (decision.outcome.isRefusal()) try std.testing.expectEqual(0, decision.actions_count);
+    // A form that did not parse is refused as the decision refuses one that did.
+    const target: rsvp.Target = .{ .listed = input.guest };
+    if (rsvp.targetRefusal(&fuzz_party, target, fuzz_now)) |refusal| {
+        try std.testing.expectEqualStrings(@tagName(refusal), @tagName(decision.outcome));
+    }
+    for (fuzz_party.members) |*member| {
+        if (member.is_plus_one) continue;
+        try std.testing.expectEqual(member.email_verified, status(member) == .fixed);
+    }
     if (decision.outcome == .saved) {
         try std.testing.expect(!fuzz_party.member(input.guest).?.email_verified);
     }

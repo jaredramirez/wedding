@@ -53,6 +53,8 @@ pub const Session = struct {
     expires_at: Timestamp,
     revoked: bool,
     last_seen_at: Timestamp,
+    /// The guest's party, which every RSVP route edits.
+    party: state.PartyId,
     /// The round of the guest's party.
     round: state.Round,
 };
@@ -436,6 +438,7 @@ fn testSession() Session {
         .expires_at = test_now.plus(session_lifetime_us),
         .revoked = false,
         .last_seen_at = test_now,
+        .party = @fromBackingInt(4),
         .round = open_round,
     };
 }
@@ -596,6 +599,7 @@ fn checkLogin(_: void, smith: *std.testing.Smith) !void {
         .expires_at = state.fuzzTimestamp(smith),
         .revoked = smith.value(bool),
         .last_seen_at = state.fuzzTimestamp(smith),
+        .party = @fromBackingInt(1),
         .round = state.fuzzRound(smith),
     };
     const loaded: ?*const Session = if (smith.value(bool)) null else &session;

@@ -50,3 +50,86 @@ button,
   padding-top: 1rem;
   border-top: 1px solid #ccc;
 }
+
+select,
+textarea {
+  display: block;
+  width: 100%;
+  max-width: 24rem;
+  font: inherit;
+  padding: 0.5rem;
+  box-sizing: border-box;
+}
+
+textarea {
+  max-width: none;
+}
+
+fieldset {
+  margin: 1rem 0;
+  border: 1px solid #ccc;
+}
+
+legend {
+  font-weight: 600;
+}
+
+.choices {
+  margin: 0;
+}
+
+label.choice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  font-weight: normal;
+}
+
+.choice input {
+  width: auto;
+  margin: 0;
+}
+
+.hint {
+  margin: 0.25rem 0;
+  color: #555;
+}
+
+.notice {
+  color: #060;
+  font-weight: 600;
+}
+
+.message {
+  white-space: pre-wrap;
+}
+
+.plus-ones,
+.emails {
+  list-style: none;
+  padding-left: 0;
+}
+
+.plus-ones > li,
+.emails > li {
+  margin-top: 1rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid #ccc;
+}
+
+/* Where dispatch's own answer to an htmx request goes: held at the foot of the screen, so
+   it shows wherever the form that was sent is, and in the flow at the page's end, so it
+   covers no part of the page once scrolled to the bottom. Empty, it takes no room. */
+.request-error:empty {
+  display: none;
+}
+
+.request-error {
+  position: sticky;
+  bottom: 0;
+  margin: 0;
+  padding: 1rem;
+  border-top: 2px solid #a00;
+  background: #fff;
+}

@@ -12,6 +12,7 @@ const app_module = @import("app.zig");
 const static = @import("static.zig");
 const public = @import("routes/public.zig");
 const auth = @import("routes/auth.zig");
+const rsvp = @import("routes/rsvp.zig");
 
 const App = app_module.App;
 const Route = app_module.Route;
@@ -104,6 +105,28 @@ pub const routes = struct {
     pub const login: Route = .{ .pattern = "/login", .needs = .database, .handle = auth.login };
     pub const code: Route = .{ .pattern = "/login/code", .needs = .database, .handle = auth.code };
     pub const logout: Route = .{ .pattern = "/logout", .needs = .session, .handle = auth.logout };
+    pub const rsvp_page: Route = .{ .pattern = "/rsvp", .needs = .session, .handle = rsvp.page };
+    pub const rsvp_save: Route = .{ .pattern = "/rsvp", .needs = .session, .handle = rsvp.save };
+    pub const plus_one_add: Route = .{
+        .pattern = "/party/plus-ones",
+        .needs = .session,
+        .handle = rsvp.addPlusOne,
+    };
+    pub const plus_one_update: Route = .{
+        .pattern = "/party/plus-ones/:id",
+        .needs = .session,
+        .handle = rsvp.updatePlusOne,
+    };
+    pub const plus_one_remove: Route = .{
+        .pattern = "/party/plus-ones/:id/remove",
+        .needs = .session,
+        .handle = rsvp.removePlusOne,
+    };
+    pub const member_email: Route = .{
+        .pattern = "/party/members/:id/email",
+        .needs = .session,
+        .handle = rsvp.memberEmail,
+    };
     pub const static_files: Route = .{
         .pattern = static.url_prefix ++ "*",
         .needs = .nothing,
@@ -112,13 +135,17 @@ pub const routes = struct {
 
     fn register(router: anytype) !void {
         // http.zig's `get` registers GET alone. A HEAD gets what a GET does, without the body.
-        for ([_]*const Route{ &index, &healthz, &calendar, &invite, &static_files }) |route| {
+        const pages = [_]*const Route{ &index, &healthz, &calendar, &invite, &rsvp_page };
+        for (pages ++ [_]*const Route{&static_files}) |route| {
             try router.tryGet(route.pattern, route, .{});
             try router.tryHead(route.pattern, route, .{});
         }
-        for ([_]*const Route{ &claim, &login, &code, &logout }) |route| {
-            try router.tryPost(route.pattern, route, .{});
-        }
+        const forms = [_]*const Route{
+            &claim,        &login,        &code,            &logout,
+            &rsvp_save,    &plus_one_add, &plus_one_update, &plus_one_remove,
+            &member_email,
+        };
+        for (forms) |route| try router.tryPost(route.pattern, route, .{});
     }
 
     fn serveStatic(context: *RequestContext) !void {
@@ -313,4 +340,5 @@ test "formatLogLine prefixes the level and scope, and cuts a long line to the bu
 test {
     _ = static;
     _ = public;
+    _ = rsvp;
 }

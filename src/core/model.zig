@@ -594,6 +594,7 @@ pub const Model = struct {
             .expires_at = found.expires_at,
             .revoked = found.revoked_at != null,
             .last_seen_at = found.last_seen_at,
+            .party = model.guestAt(found.guest).party,
             .round = model.roundOf(model.guestAt(found.guest).party),
         };
     }
@@ -628,6 +629,11 @@ pub const Model = struct {
         };
         result.assertValid();
         return result;
+    }
+
+    /// The party's message to the couple. It points into `model`.
+    pub fn partyMessage(model: *const Model, id: PartyId) []const u8 {
+        return model.parties[slot(id, model.parties_count)].message.slice();
     }
 
     /// Memory `importCurrent` writes into.

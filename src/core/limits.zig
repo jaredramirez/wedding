@@ -148,6 +148,11 @@ pub const outbox_login_code_reserve = 20;
 /// Years a typed date may name, and so the years every timestamp the site deals in falls in.
 pub const year_min = 2000;
 pub const year_max = 2099;
+/// Bytes of a timestamp as `time.writeIsoUtc` writes it, with a four-digit year.
+pub const iso_utc_bytes = "2027-04-15T03:59:59Z".len;
+/// Bytes of the longest date `time.writeLongDate` writes: the longest month name, a two-digit
+/// day and a four-digit year.
+pub const long_date_bytes_max = "September 30, 2027".len;
 
 // The database. pg.zig sizes each connection's memory from these, and the pool's from the
 // connection count.

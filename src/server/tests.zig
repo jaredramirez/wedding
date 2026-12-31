@@ -30,7 +30,8 @@ const sol_token = "CCCCCCCCCCCCCCCCCCCCCA";
 /// A link no guest has.
 const missing_token = "ZZZZZZZZZZZZZZZZZZZZZA";
 
-/// Round 1 opened a day ago; round 2 has not opened. No parameters, so pg.zig sends it as one
+/// Round 1 opened a day ago; round 2 has not opened. Party 3 is another party in round 1, whose
+/// listed guest is 4 and whose plus-one is 5. No parameters, so pg.zig sends it as one
 /// simple query.
 const seed_sql =
     \\insert into invite_rounds (name, opens_at) values
@@ -40,6 +41,9 @@ const seed_sql =
     \\  (1, 'Ana Rivera', 'bride', 'AAAAAAAAAAAAAAAAAAAAAA'),
     \\  (1, 'Luis Rivera', 'bride', 'BBBBBBBBBBBBBBBBBBBBBA'),
     \\  (2, 'Sol Later', 'groom', 'CCCCCCCCCCCCCCCCCCCCCA');
+    \\insert into parties (label, round_id, max_plus_ones) values ('Other', 1, 1);
+    \\insert into guests (party_id, name, invited_by) values (3, 'Oscar Other', 'groom');
+    \\insert into guests (party_id, name, is_plus_one, rsvp) values (3, 'Olga Other', true, 'yes');
 ;
 
 /// A server on a test database: the app `dispatch` runs with, its pool, and a connection of
@@ -119,7 +123,11 @@ const Harness = struct {
         defer ht.deinit();
         for (0..request.junk_headers) |_| ht.header("x-junk", "1");
         ht.req.method = request.method;
+        // As http.zig's server sets it.
+        ht.res.head = request.method == .HEAD;
+        if (request.url) |url| ht.url(url);
         if (request.token) |invite_token| ht.param("token", invite_token);
+        if (request.id) |id| ht.param("id", id);
         if (request.form) |form| {
             ht.header("content-type", "application/x-www-form-urlencoded");
             ht.body(form);
@@ -132,7 +140,9 @@ const Harness = struct {
         if (request.cookie) |cookie| ht.header("cookie", cookie);
         if (request.htmx) ht.header("hx-request", "true");
         for (request.forwarded_for) |line| ht.header("x-forwarded-for", line);
-        try harness.app.dispatch(request.route, ht.req, ht.res);
+        if (request.route) |route| {
+            try harness.app.dispatch(route, ht.req, ht.res);
+        } else try harness.app.notFound(ht.req, ht.res);
         const parsed = try ht.parseResponse();
         return .{ .parsed = try httpz.testing.parseWithAllocator(gpa, @constCast(parsed.raw)) };
     }
@@ -157,9 +167,14 @@ const Harness = struct {
 };
 
 const Request = struct {
-    route: *const Route,
+    /// Null for a path no route has, which `App.notFound` answers.
+    route: ?*const Route,
     method: httpz.Method = .GET,
     token: ?[]const u8 = null,
+    /// The request's URL, for a route that reads its path.
+    url: ?[]const u8 = null,
+    /// A `/party` route's `:id`.
+    id: ?[]const u8 = null,
     /// The body, already form-encoded.
     form: ?[]const u8 = null,
     origin: union(enum) { ours, none, value: []const u8 } = .ours,
@@ -183,8 +198,13 @@ const Response = struct {
         return response.parsed.status;
     }
 
+    /// The header named `name` in any case, as HTTP compares names.
     fn header(response: *const Response, name: []const u8) ?[]const u8 {
-        return response.parsed.headers.get(name);
+        var headers = response.parsed.headers.iterator();
+        while (headers.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) return entry.value_ptr.*;
+        }
+        return null;
     }
 
     fn body(response: *const Response) []const u8 {
@@ -226,7 +246,7 @@ fn claimAs(
     });
     defer response.deinit();
     try std.testing.expectEqual(303, response.status());
-    try std.testing.expectEqualStrings("/", response.header("Location").?);
+    try std.testing.expectEqualStrings("/", response.header("Location") orelse "");
     return response.sessionCookie(buffer);
 }
 
@@ -242,13 +262,14 @@ fn expectStatus(harness: *Harness, expected: u16, request: Request) !void {
 /// Every row a guest can change, as text, to tell whether a request changed any.
 const snapshot_sql =
     \\select coalesce((select string_agg(g::text, ';' order by id) from guests g), '') || '|' ||
+    \\  coalesce((select string_agg(p::text, ';' order by id) from parties p), '') || '|' ||
     \\  coalesce((select string_agg(s::text, ';' order by id) from sessions s), '') || '|' ||
     \\  coalesce((select string_agg(c::text, ';' order by id) from login_codes c), '') || '|' ||
     \\  coalesce((select string_agg(o::text, ';' order by id) from email_outbox o), '')
 ;
 
 fn snapshot(harness: *Harness) ![]u8 {
-    var row = (try harness.conn.row(snapshot_sql, .{})).?;
+    var row = (try harness.conn.row(snapshot_sql, .{})) orelse return error.NoSnapshot;
     defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
     return gpa.dupe(u8, try row.get([]const u8, 0));
 }
@@ -406,7 +427,7 @@ test "two guests claiming one address at once: the second sees email_taken, not 
     });
     defer ordinary.deinit();
     try std.testing.expectEqual(422, ordinary.status());
-    try std.testing.expectEqualStrings(ordinary.body(), racing.body.?);
+    try std.testing.expectEqualStrings(ordinary.body(), racing.body orelse "");
 }
 
 // Codes and sessions.
@@ -496,7 +517,7 @@ test "a code fails after 5 wrong attempts, the right one included, and after it 
     });
     defer signed_in.deinit();
     try std.testing.expectEqual(303, signed_in.status());
-    try std.testing.expectEqualStrings("/rsvp", signed_in.header("Location").?);
+    try std.testing.expectEqualStrings("/rsvp", signed_in.header("Location") orelse "");
     try expectStatus(harness, 422, .{
         .route = &routes.code,
         .method = .POST,
@@ -611,7 +632,7 @@ test "logout revokes the cookie's session, clears the cookie, and leaves the gue
     });
     defer response.deinit();
     try std.testing.expectEqual(303, response.status());
-    const cleared = response.header("Set-Cookie").?;
+    const cleared = response.header("Set-Cookie") orelse "";
     try std.testing.expect(std.mem.startsWith(u8, cleared, "wedding_session=;"));
     try expectSignedIn(harness, cookie, false);
     try expectSignedIn(harness, other, true);
@@ -639,7 +660,8 @@ test "a POST without our Origin is refused and changes nothing; with it, it goes
         });
         defer response.deinit();
         try std.testing.expectEqual(403, response.status());
-        try std.testing.expectEqualStrings("same-origin", response.header("Referrer-Policy").?);
+        const policy = response.header("Referrer-Policy") orelse "";
+        try std.testing.expectEqualStrings("same-origin", policy);
     }
     try harness.expectRows(0, "select count(*) from email_outbox");
     try expectStatus(harness, 200, .{
@@ -855,7 +877,7 @@ test "a request whose headers fill the table gets a 431 and changes nothing" {
     });
     defer response.deinit();
     try std.testing.expectEqual(431, response.status());
-    try std.testing.expectEqualStrings("same-origin", response.header("Referrer-Policy").?);
+    try std.testing.expectEqualStrings("same-origin", response.header("Referrer-Policy") orelse "");
     const after = try snapshot(harness);
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);
@@ -1039,7 +1061,7 @@ test "a request that fills the scratch gets a 500 and one log line naming the pa
     var response = try harness.send(.{ .route = &routes.invite, .token = ana_token });
     defer response.deinit();
     try std.testing.expectEqual(500, response.status());
-    try std.testing.expectEqualStrings("same-origin", response.header("Referrer-Policy").?);
+    try std.testing.expectEqualStrings("same-origin", response.header("Referrer-Policy") orelse "");
     const logged = harness.log.written();
     try std.testing.expectEqual(1, std.mem.count(u8, logged, "\n"));
     try std.testing.expect(std.mem.startsWith(u8, logged, "GET /i/:token 500 "));
@@ -1065,6 +1087,144 @@ test "a handler that fails after setting a cookie and writing gets only the 500"
     try std.testing.expectEqual(1, std.mem.count(u8, response.parsed.raw, "Referrer-Policy:"));
     try std.testing.expectEqualStrings("Internal server error\n", response.body());
     try std.testing.expect(std.mem.startsWith(u8, harness.log.written(), "GET /test-fail 500 "));
+}
+
+/// The answer `dispatch` writes itself to an htmx request: text for the layout's alert, which
+/// leaves the form and what was typed in it where they are.
+fn expectAlert(response: *const Response, status: u16) !void {
+    try std.testing.expectEqual(status, response.status());
+    try std.testing.expectEqualStrings("#request-error", response.header("HX-Retarget") orelse "");
+    try std.testing.expectEqualStrings("innerHTML", response.header("HX-Reswap") orelse "");
+    const content_type = response.header("Content-Type") orelse "";
+    try std.testing.expect(std.mem.startsWith(u8, content_type, "text/plain"));
+    try std.testing.expect(response.contains("Reload the page"));
+    try std.testing.expect(!response.contains("<"));
+}
+
+test "a 500 or a refused origin with htmx goes to the page's alert; without htmx it does not" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    const route: Route = .{ .pattern = "/test-fail", .needs = .nothing, .handle = failHalfway };
+    var failed = try harness.send(.{ .route = &route, .htmx = true });
+    defer failed.deinit();
+    try expectAlert(&failed, 500);
+    try std.testing.expect(failed.header("Set-Cookie") == null);
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    var refused = try harness.send(.{
+        .route = &routes.rsvp_save,
+        .method = .POST,
+        .form = both_answer,
+        .origin = .{ .value = "https://evil.example" },
+        .cookie = rivera.ana,
+        .htmx = true,
+    });
+    defer refused.deinit();
+    try expectAlert(&refused, 403);
+    var plain = try harness.send(.{
+        .route = &routes.rsvp_save,
+        .method = .POST,
+        .form = both_answer,
+        .origin = .none,
+        .cookie = rivera.ana,
+    });
+    defer plain.deinit();
+    try std.testing.expectEqual(403, plain.status());
+    try std.testing.expect(plain.header("HX-Retarget") == null);
+    try std.testing.expectEqualStrings("Forbidden\n", plain.body());
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+const request_error_cleared =
+    "<p id=\"request-error\" class=\"error request-error\" role=\"alert\" " ++
+    "hx-swap-oob=\"true\"></p>\n";
+
+test "every htmx fragment ends by emptying the page's alert; a page has its one empty alert" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    // A change, a refused change, a refused plus-one, a refused email and a sign-in panel.
+    const fragments = [_]Request{
+        postFormHtmx(&routes.rsvp_save, rivera.ana, both_answer),
+        postFormHtmx(&routes.rsvp_save, rivera.ana, "attendance-1=no&dietary-1=none&message="),
+        postFormHtmx(&routes.plus_one_add, rivera.ana, "name=&dietary=none"),
+        withId(postFormHtmx(&routes.member_email, rivera.ana, "email=nope"), "2"),
+        .{ .route = &routes.logout, .method = .POST, .cookie = rivera.luis, .htmx = true },
+    };
+    for (fragments) |request| {
+        var fragment = try harness.send(request);
+        defer fragment.deinit();
+        try std.testing.expect(std.mem.endsWith(u8, fragment.body(), request_error_cleared));
+        const alerts = std.mem.count(u8, fragment.body(), "id=\"request-error\"");
+        try std.testing.expectEqual(1, alerts);
+    }
+    // A whole page, plain or asked for by htmx history, has the layout's alert and no other.
+    const pages = [_]Request{
+        .{ .route = &routes.rsvp_page, .cookie = rivera.ana },
+        .{ .route = &routes.rsvp_page, .cookie = rivera.ana, .htmx = true },
+        postForm(&routes.rsvp_save, rivera.ana, "message="),
+    };
+    for (pages) |request| {
+        var page = try harness.send(request);
+        defer page.deinit();
+        try std.testing.expectEqual(1, std.mem.count(u8, page.body(), "id=\"request-error\""));
+        try std.testing.expect(!page.contains("hx-swap-oob"));
+    }
+    // An answer with no body loads a page, so it gets nothing added.
+    var signed_out = try harness.send(postFormHtmx(&routes.rsvp_save, "", both_answer));
+    defer signed_out.deinit();
+    try std.testing.expectEqualStrings("/", signed_out.header("HX-Redirect") orelse "");
+    try std.testing.expectEqualStrings("", signed_out.body());
+}
+
+test "no page or fragment is stored by the browser; static files and the calendar keep theirs" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    const html_requests = [_]Request{
+        .{ .route = &routes.index },
+        .{ .route = &routes.rsvp_page, .cookie = rivera.ana },
+        .{ .route = &routes.rsvp_page, .cookie = rivera.ana, .htmx = true },
+        withId(postFormHtmx(&routes.member_email, rivera.ana, "email=nope"), "2"),
+        // A path no route has, answered by `App.notFound`.
+        .{ .route = null, .url = "/nowhere" },
+    };
+    for (html_requests) |request| {
+        var response = try harness.send(request);
+        defer response.deinit();
+        const content_type = response.header("Content-Type") orelse "";
+        try std.testing.expect(std.mem.startsWith(u8, content_type, "text/html"));
+        try std.testing.expectEqualStrings("no-store", response.header("Cache-Control") orelse "");
+    }
+    const Kept = struct { request: Request, cache_control: ?[]const u8 };
+    const kept = [_]Kept{
+        // A HEAD, since the harness cannot read a chunked body back. A dev build's.
+        .{
+            .request = .{
+                .route = &routes.static_files,
+                .method = .HEAD,
+                .url = "/static/css/site.css",
+            },
+            .cache_control = "no-cache",
+        },
+        .{ .request = .{ .route = &routes.calendar }, .cache_control = null },
+    };
+    for (kept) |case| {
+        var response = try harness.send(case.request);
+        defer response.deinit();
+        try std.testing.expectEqual(200, response.status());
+        try std.testing.expectEqual(null, std.mem.find(u8, response.parsed.raw, "no-store"));
+        if (case.cache_control) |expected| {
+            const cache_control = response.header("Cache-Control") orelse "";
+            try std.testing.expectEqualStrings(expected, cache_control);
+        } else try std.testing.expect(response.header("Cache-Control") == null);
+    }
 }
 
 test "a handler that fails on /i/:token logs the pattern and never the token" {
@@ -1114,4 +1274,1017 @@ test "the log line of a whole sign-in holds no token, email, code or cookie" {
     }
     try std.testing.expect(std.mem.indexOf(u8, logged, "POST /login/code 303 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, logged, " guest=1\n") != null);
+}
+
+// RSVP.
+
+/// Party 3's listed guest and plus-one, whom no `/party` route of party 1's guests may touch.
+const oscar_id = "4";
+const olga_id = "5";
+
+/// Ana's and Luis's cookies, each from claiming their own link: an unverified session, which
+/// may RSVP at once.
+const Rivera = struct {
+    ana_buffer: CookieBuffer = undefined,
+    luis_buffer: CookieBuffer = undefined,
+    ana: []const u8 = "",
+    luis: []const u8 = "",
+
+    fn claim(rivera: *Rivera, harness: *Harness) !void {
+        rivera.ana = try claimAs(harness, ana_token, claimForm(
+            "ana@example.com",
+        ), &rivera.ana_buffer);
+        rivera.luis = try claimAs(
+            harness,
+            luis_token,
+            claimForm("luis@example.com"),
+            &rivera.luis_buffer,
+        );
+    }
+};
+
+const both_answer =
+    "attendance-1=yes&dietary-1=vegetarian&attendance-2=no&dietary-2=gluten_free" ++
+    "&message=See+you+%3Cthere%3E";
+/// What a refused `both_answer` shows as it was sent, none of it what the seed holds.
+const both_answer_kept = [_][]const u8{
+    "name=\"attendance-2\" value=\"no\" checked",
+    "<option value=\"vegetarian\" selected>",
+    ">See you &lt;there&gt;</textarea>",
+};
+
+/// A plain form that changed something goes back to the page.
+fn expectBackToPage(response: *const Response) !void {
+    std.testing.expectEqual(303, response.status()) catch |err| {
+        std.debug.print("body:\n{s}\n", .{response.body()});
+        return err;
+    };
+    try std.testing.expectEqualStrings("/rsvp", response.header("Location") orelse "");
+}
+
+/// A page, with the layout, for a plain form that was refused.
+fn expectPage(response: *const Response, status: u16, text: []const u8) !void {
+    std.testing.expectEqual(status, response.status()) catch |err| {
+        std.debug.print("body:\n{s}\n", .{response.body()});
+        return err;
+    };
+    try std.testing.expect(std.mem.startsWith(u8, response.body(), "<!doctype html>"));
+    try std.testing.expect(response.contains(text));
+    try std.testing.expect(response.header("Location") == null);
+}
+
+fn postForm(route: *const Route, cookie: []const u8, form: []const u8) Request {
+    return .{ .route = route, .method = .POST, .cookie = cookie, .form = form };
+}
+
+fn postFormHtmx(route: *const Route, cookie: []const u8, form: []const u8) Request {
+    return .{ .route = route, .method = .POST, .cookie = cookie, .form = form, .htmx = true };
+}
+
+fn withId(request: Request, id: []const u8) Request {
+    var with = request;
+    with.id = id;
+    return with;
+}
+
+test "GET /rsvp sends a visitor who is not signed in to /, and shows a guest their own party" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var signed_out = try harness.send(.{ .route = &routes.rsvp_page });
+    defer signed_out.deinit();
+    try std.testing.expectEqual(303, signed_out.status());
+    try std.testing.expectEqualStrings("/", signed_out.header("Location") orelse "");
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    // Even with `HX-Request`, as htmx sends when it restores history, a GET gets the page.
+    var page = try harness.send(.{
+        .route = &routes.rsvp_page,
+        .cookie = rivera.ana,
+        .htmx = true,
+    });
+    defer page.deinit();
+    try expectPage(&page, 200, "<legend>Ana Rivera</legend>");
+    try std.testing.expect(page.contains("<legend>Luis Rivera</legend>"));
+    try std.testing.expect(!page.contains("Oscar"));
+    try std.testing.expect(!page.contains("Sol Later"));
+    // Party 1 may bring no plus-ones, so the page has no plus-ones part.
+    try std.testing.expect(!page.contains("plus-one"));
+    try std.testing.expect(page.contains("action=\"/party/members/2/email\""));
+}
+
+test "two members signed in apart see each other's answers, plain and with htmx" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    var saved = try harness.send(postForm(&routes.rsvp_save, rivera.ana, both_answer));
+    defer saved.deinit();
+    try expectBackToPage(&saved);
+    try harness.expectRows(1, "select count(*) from guests where id = 1 and rsvp = 'yes' " ++
+        "and dietary = 'vegetarian'");
+    try harness.expectRows(1, "select count(*) from parties where id = 1 " ++
+        "and message = 'See you <there>' and rsvp_updated_at is not null");
+    var seen = try harness.send(.{ .route = &routes.rsvp_page, .cookie = rivera.luis });
+    defer seen.deinit();
+    try expectPage(&seen, 200, "name=\"attendance-1\" value=\"yes\" checked>");
+    try std.testing.expect(seen.contains("name=\"attendance-2\" value=\"no\" checked>"));
+    try std.testing.expect(seen.contains("dir=\"auto\">See you &lt;there&gt;</textarea>"));
+
+    // Luis answers with htmx, and gets the answers section alone.
+    const luis_answer = "attendance-1=yes&dietary-1=vegetarian&attendance-2=yes" ++
+        "&dietary-2=none&message=";
+    var swapped = try harness.send(postFormHtmx(&routes.rsvp_save, rivera.luis, luis_answer));
+    defer swapped.deinit();
+    try expectFragment(&swapped, 200, "Your answers were saved.");
+    try std.testing.expect(std.mem.startsWith(u8, swapped.body(), "<h2>Who's coming</h2>"));
+    try std.testing.expect(swapped.contains("name=\"attendance-2\" value=\"yes\" checked>"));
+    var seen_again = try harness.send(.{ .route = &routes.rsvp_page, .cookie = rivera.ana });
+    defer seen_again.deinit();
+    try expectPage(&seen_again, 200, "name=\"attendance-2\" value=\"yes\" checked>");
+    try std.testing.expect(seen_again.contains("dir=\"auto\"></textarea>"));
+    try harness.expectRows(1, "select count(*) from parties where id = 1 and message = ''");
+}
+
+test "a save that leaves out a member, names a plus-one or another party's guest changes nothing" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    // `kept`: what the refused page shows as it was typed, not as it was saved.
+    const Refused = struct { form: []const u8, text: []const u8, kept: []const []const u8 = &.{} };
+    const refused = [_]Refused{
+        .{
+            .form = "attendance-1=no&dietary-1=gluten_free&message=hi",
+            .text = "Choose an answer",
+            .kept = &.{
+                "name=\"attendance-1\" value=\"no\" checked>",
+                "<option value=\"gluten_free\" selected>",
+                ">hi</textarea>",
+            },
+        },
+        .{
+            .form = both_answer ++ "&attendance-5=yes&dietary-5=none",
+            .text = "out of date",
+            .kept = &both_answer_kept,
+        },
+        .{
+            .form = both_answer ++ "&attendance-4=yes&dietary-4=none",
+            .text = "out of date",
+            .kept = &both_answer_kept,
+        },
+        // A form that does not parse: a bad choice, and no message field.
+        .{
+            .form = "attendance-1=maybe&dietary-1=none&attendance-2=no&dietary-2=none&message=",
+            .text = "Choose one of the answers shown.",
+            .kept = &.{"name=\"attendance-2\" value=\"no\" checked>"},
+        },
+        .{
+            .form = "attendance-1=no&dietary-1=none&attendance-2=no&dietary-2=none",
+            .text = "out of date",
+        },
+        .{ .form = "message=%zz", .text = "out of date" },
+    };
+    for (refused) |case| {
+        var page = try harness.send(postForm(&routes.rsvp_save, rivera.ana, case.form));
+        defer page.deinit();
+        try expectPage(&page, 422, case.text);
+        var fragment = try harness.send(postFormHtmx(&routes.rsvp_save, rivera.ana, case.form));
+        defer fragment.deinit();
+        try expectFragment(&fragment, 422, case.text);
+        for (case.kept) |kept| {
+            try std.testing.expect(page.contains(kept));
+            try std.testing.expect(fragment.contains(kept));
+        }
+    }
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a refused message comes back as it was typed, with the answers as they were chosen" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    // A control character pasted into the message.
+    const form = "attendance-1=no&dietary-1=gluten_free&attendance-2=yes&dietary-2=none" ++
+        "&message=Hi%01there";
+    var fragment = try harness.send(postFormHtmx(&routes.rsvp_save, rivera.ana, form));
+    defer fragment.deinit();
+    try expectFragment(&fragment, 422, "The message has a character we can");
+    try std.testing.expect(fragment.contains("dir=\"auto\" aria-invalid=\"true\" " ++
+        "aria-describedby=\"message-error\">Hi\x01there</textarea>"));
+    try std.testing.expect(fragment.contains("name=\"attendance-1\" value=\"no\" checked>"));
+    try std.testing.expect(fragment.contains("<option value=\"gluten_free\" selected>"));
+    var long_form: std.Io.Writer.Allocating = .init(gpa);
+    defer long_form.deinit();
+    try long_form.writer.writeAll("attendance-1=yes&dietary-1=none&attendance-2=yes" ++
+        "&dietary-2=none&message=");
+    try long_form.writer.splatByteAll('m', limits.message_bytes_max + 1);
+    var page = try harness.send(postForm(&routes.rsvp_save, rivera.ana, long_form.written()));
+    defer page.deinit();
+    try expectPage(&page, 422, "That message is too long.");
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+fn setPlusOnesLimit(harness: *Harness, max_plus_ones: u8) !void {
+    _ = try harness.conn.exec("update parties set max_plus_ones = $1 where id = 1", .{
+        @as(i32, max_plus_ones),
+    });
+}
+
+/// The id of party 1's newest plus-one, as text for a path.
+fn newestPlusOne(harness: *Harness, buffer: *[20]u8) ![]const u8 {
+    var row = (try harness.conn.row(
+        "select id from guests where party_id = 1 and is_plus_one order by id desc limit 1",
+        .{},
+    )) orelse return error.NoPlusOne;
+    defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
+    return std.fmt.bufPrint(buffer, "{d}", .{try row.get(i64, 0)});
+}
+
+test "a plus-one is added, changed and removed, by a plain form and with htmx" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 2);
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    var added = try harness.send(postForm(
+        &routes.plus_one_add,
+        rivera.ana,
+        "name=Sam+Lee&dietary=none",
+    ));
+    defer added.deinit();
+    try expectBackToPage(&added);
+    var swapped = try harness.send(postFormHtmx(
+        &routes.plus_one_add,
+        rivera.luis,
+        "name=Jo&dietary=vegetarian",
+    ));
+    defer swapped.deinit();
+    try expectFragment(&swapped, 200, "The plus-one was added.");
+    try std.testing.expect(std.mem.startsWith(u8, swapped.body(), "<h2>Plus-ones</h2>"));
+    var id_buffer: [20]u8 = undefined;
+    const jo = try newestPlusOne(harness, &id_buffer);
+    // The swapped-in section already holds the new plus-one's own forms.
+    var action_buffer: [64]u8 = undefined;
+    try std.testing.expect(swapped.contains(try std.fmt.bufPrint(
+        &action_buffer,
+        "action=\"/party/plus-ones/{s}/remove\"",
+        .{jo},
+    )));
+    try std.testing.expect(swapped.contains("Your party has added every plus-one"));
+    try harness.expectRows(1, "select count(*) from guests where is_plus_one and party_id = 1 " ++
+        "and name = 'Jo' and dietary = 'vegetarian' and rsvp = 'yes' and email is null");
+
+    var changed = try harness.send(withId(postForm(
+        &routes.plus_one_update,
+        rivera.ana,
+        "name=Jo+Park&dietary=gluten_free",
+    ), jo));
+    defer changed.deinit();
+    try expectBackToPage(&changed);
+    var changed_htmx = try harness.send(withId(postFormHtmx(
+        &routes.plus_one_update,
+        rivera.luis,
+        "name=Jo+P&dietary=none",
+    ), jo));
+    defer changed_htmx.deinit();
+    try expectFragment(&changed_htmx, 200, "The plus-one was saved.");
+    try std.testing.expect(changed_htmx.contains("value=\"Jo P\">"));
+    try harness.expectRows(
+        1,
+        "select count(*) from guests where name = 'Jo P' and dietary = 'none'",
+    );
+
+    var removed = try harness.send(withId(postForm(&routes.plus_one_remove, rivera.ana, ""), jo));
+    defer removed.deinit();
+    try expectBackToPage(&removed);
+    var sam_buffer: [20]u8 = undefined;
+    const sam = try newestPlusOne(harness, &sam_buffer);
+    var removed_htmx = try harness.send(withId(postFormHtmx(
+        &routes.plus_one_remove,
+        rivera.luis,
+        "",
+    ), sam));
+    defer removed_htmx.deinit();
+    try expectFragment(&removed_htmx, 200, "The plus-one was removed.");
+    try std.testing.expect(removed_htmx.contains("Plus-ones your party can still add: 2."));
+    try harness.expectRows(0, "select count(*) from guests where is_plus_one and party_id = 1");
+}
+
+test "a refused plus-one form changes nothing and comes back as it was typed" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 2);
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    try expectStatus(harness, 303, postForm(
+        &routes.plus_one_add,
+        rivera.ana,
+        "name=Sam&dietary=none",
+    ));
+    var id_buffer: [20]u8 = undefined;
+    const sam = try newestPlusOne(harness, &id_buffer);
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    const Refused = struct { form: []const u8, text: []const u8, typed: []const u8 };
+    const refused = [_]Refused{
+        .{ .form = "name=+&dietary=none", .text = "Enter their name.", .typed = "value=\" \"" },
+        .{
+            .form = "name=ana+RIVERA&dietary=vegetarian",
+            .text = "already has that name",
+            .typed = "value=\"ana RIVERA\"",
+        },
+        .{
+            .form = "name=Jo%E2%80%8B&dietary=none",
+            .text = "a character we can",
+            .typed = "value=\"Jo\u{200b}\"",
+        },
+        .{
+            .form = "name=Jo&dietary=vegan",
+            .text = "Choose one of the dietary needs",
+            .typed = "value=\"Jo\"",
+        },
+        .{ .form = "name=%zz", .text = "Enter their name.", .typed = "value=\"\"" },
+    };
+    for (refused) |case| {
+        for ([_]Request{
+            postForm(&routes.plus_one_add, rivera.ana, case.form),
+            withId(postForm(&routes.plus_one_update, rivera.ana, case.form), sam),
+        }) |plain| {
+            var page = try harness.send(plain);
+            defer page.deinit();
+            try expectPage(&page, 422, case.text);
+            try std.testing.expect(page.contains(case.typed));
+            var htmx_request = plain;
+            htmx_request.htmx = true;
+            var fragment = try harness.send(htmx_request);
+            defer fragment.deinit();
+            try expectFragment(&fragment, 422, case.text);
+            try std.testing.expect(fragment.contains(case.typed));
+        }
+    }
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a party at its limit adds no plus-one, and one allowed none sees no plus-ones part" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    try expectStatus(harness, 422, postForm(
+        &routes.plus_one_add,
+        rivera.ana,
+        "name=Sam&dietary=none",
+    ));
+    try harness.expectRows(0, "select count(*) from guests where party_id = 1 and is_plus_one");
+    try setPlusOnesLimit(harness, 1);
+    try expectStatus(harness, 303, postForm(
+        &routes.plus_one_add,
+        rivera.ana,
+        "name=Sam&dietary=none",
+    ));
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    var page = try harness.send(postForm(
+        &routes.plus_one_add,
+        rivera.luis,
+        "name=Jo&dietary=none",
+    ));
+    defer page.deinit();
+    try expectPage(&page, 422, "Your party has added every plus-one its invitation allows.");
+    try std.testing.expect(!page.contains("Add a plus-one"));
+    var fragment = try harness.send(postFormHtmx(
+        &routes.plus_one_add,
+        rivera.luis,
+        "name=Jo&dietary=none",
+    ));
+    defer fragment.deinit();
+    try expectFragment(&fragment, 422, "role=\"alert\">Your party has added every plus-one");
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    // A limit lowered below what the party added keeps its plus-ones on the page.
+    try setPlusOnesLimit(harness, 0);
+    var lowered = try harness.send(.{ .route = &routes.rsvp_page, .cookie = rivera.ana });
+    defer lowered.deinit();
+    try expectPage(&lowered, 200, "Remove Sam");
+    try std.testing.expect(!lowered.contains("Add a plus-one"));
+}
+
+/// A request on a thread of its own, its status kept for the test.
+const Racing = struct {
+    harness: *Harness,
+    request: Request,
+    done: std.atomic.Value(bool) = .init(false),
+    status: anyerror!u16 = error.NotRun,
+    body: ?[]u8 = null,
+
+    fn run(racing: *Racing) void {
+        defer racing.done.store(true, .release);
+        var response = racing.harness.send(racing.request) catch |err| {
+            racing.status = err;
+            return;
+        };
+        defer response.deinit();
+        racing.status = response.status();
+        racing.body = gpa.dupe(u8, response.body()) catch null;
+    }
+};
+
+test "a plus-one added while another is being added waits for it, and is refused at the limit" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 1);
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    // Another member's add, as its transaction holds it: the party's row locked, its plus-one
+    // written and not yet committed.
+    var holder = try harness.test_db.open();
+    defer holder.deinit();
+    try holder.begin();
+    _ = try holder.exec("select id from parties where id = 1 for no key update", .{});
+    _ = try holder.exec("insert into guests (party_id, name, is_plus_one, rsvp) " ++
+        "values (1, 'Sam', true, 'yes')", .{});
+    var racing: Racing = .{
+        .harness = harness,
+        .request = postForm(&routes.plus_one_add, rivera.luis, "name=Jo&dietary=none"),
+    };
+    const thread = try std.Thread.spawn(.{}, Racing.run, .{&racing});
+    var observer = try harness.test_db.open();
+    defer observer.deinit();
+    const waited = db.testing.waitUntilBlockedOrDone(&observer, &racing.done);
+    try holder.commit();
+    thread.join();
+    try waited;
+    defer if (racing.body) |body| gpa.free(body);
+    try std.testing.expectEqual(422, try racing.status);
+    try std.testing.expect(std.mem.indexOf(u8, racing.body orelse "", "every plus-one") != null);
+    try harness.expectRows(1, "select count(*) from guests where party_id = 1 and is_plus_one");
+}
+
+/// How a request sent while another transaction held a change to the party ended.
+const Raced = struct {
+    /// It was waiting on a lock when the other transaction committed.
+    waited: bool,
+    status: u16,
+    body: []u8,
+};
+
+/// Runs `holder_sql` in one transaction of its own, sends `request` while it is open, and
+/// commits it once the request waits on a lock or has ended. The caller frees `body`.
+fn raceAgainst(harness: *Harness, holder_sql: []const []const u8, request: Request) !Raced {
+    var holder = try harness.test_db.open();
+    defer holder.deinit();
+    try holder.begin();
+    for (holder_sql) |sql| _ = try holder.exec(sql, .{});
+    var racing: Racing = .{ .harness = harness, .request = request };
+    const thread = try std.Thread.spawn(.{}, Racing.run, .{&racing});
+    var observer = try harness.test_db.open();
+    defer observer.deinit();
+    const waited = db.testing.waitUntilBlockedOrDone(&observer, &racing.done);
+    const still_running = !racing.done.load(.acquire);
+    try holder.commit();
+    thread.join();
+    try waited;
+    errdefer if (racing.body) |body| gpa.free(body);
+    const body = racing.body orelse return error.NoBody;
+    return .{ .waited = still_running, .status = try racing.status, .body = body };
+}
+
+/// Adds a plus-one named Sam to party 1 and returns its id, as text for a path.
+fn addSam(harness: *Harness, cookie: []const u8, buffer: *[20]u8) ![]const u8 {
+    try setPlusOnesLimit(harness, 1);
+    var added = try harness.send(postForm(&routes.plus_one_add, cookie, "name=Sam&dietary=none"));
+    defer added.deinit();
+    try expectBackToPage(&added);
+    return newestPlusOne(harness, buffer);
+}
+
+test "a save waits for a change to the party in flight, even one to a row it does not write" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    var id_buffer: [20]u8 = undefined;
+    _ = try addSam(harness, rivera.ana, &id_buffer);
+    // Another member renaming the plus-one: its row locked, the change not yet committed.
+    const raced = try raceAgainst(
+        harness,
+        &.{"update guests set name = 'Jo' where party_id = 1 and is_plus_one"},
+        postForm(&routes.rsvp_save, rivera.luis, both_answer),
+    );
+    defer gpa.free(raced.body);
+    try std.testing.expect(raced.waited);
+    try std.testing.expectEqual(303, raced.status);
+    try harness.expectRows(1, "select count(*) from guests where id = 2 and rsvp = 'no'");
+}
+
+test "a plus-one changed or removed while another member removes it gets the 404" {
+    const changes = [_]struct { route: *const Route, form: []const u8 }{
+        .{ .route = &routes.plus_one_update, .form = "name=Jo&dietary=none" },
+        .{ .route = &routes.plus_one_remove, .form = "" },
+    };
+    for (changes) |change| {
+        const harness = try Harness.create(.{});
+        defer harness.destroy();
+        var rivera: Rivera = .{};
+        try rivera.claim(harness);
+        var id_buffer: [20]u8 = undefined;
+        const sam = try addSam(harness, rivera.ana, &id_buffer);
+        // The other member's removal as it holds it: the party's rows locked, Sam deleted.
+        const raced = try raceAgainst(
+            harness,
+            &.{
+                "select id from parties where id = 1 for no key update",
+                "delete from guests where party_id = 1 and is_plus_one",
+            },
+            withId(postForm(change.route, rivera.luis, change.form), sam),
+        );
+        defer gpa.free(raced.body);
+        try std.testing.expect(raced.waited);
+        try std.testing.expectEqual(404, raced.status);
+        try harness.expectRows(0, "select count(*) from guests where party_id = 1 and is_plus_one");
+    }
+}
+
+test "an email set while its guest confirms it is refused as confirmed, and stays theirs" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    // Luis's code accepted: his row locked, his email confirmed, not yet committed.
+    const raced = try raceAgainst(
+        harness,
+        &.{"update guests set email_verified_at = now() where id = 2"},
+        withId(postForm(&routes.member_email, rivera.ana, "email=new%40example.com"), "2"),
+    );
+    defer gpa.free(raced.body);
+    try std.testing.expect(raced.waited);
+    try std.testing.expectEqual(422, raced.status);
+    try std.testing.expect(std.mem.indexOf(u8, raced.body, "This email is confirmed") != null);
+    try harness.expectRows(1, "select count(*) from guests " ++
+        "where id = 2 and email = 'luis@example.com' and email_verified_at is not null");
+}
+
+test "plus-ones added by many members at the same moment do not pass the limit" {
+    const count = limits.handler_threads_count;
+    const harness = try Harness.create(.{ .slots = count });
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 2);
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    // The log buffer is not shared between threads; at the test's log level the lines drop.
+    harness.app.log_sink = null;
+    var forms_buffer: [count][32]u8 = undefined;
+    var racing: [count]Racing = undefined;
+    var threads: [count]std.Thread = undefined;
+    for (&racing, &threads, &forms_buffer, 0..) |*one, *thread, *form, index| {
+        const cookie = if (index % 2 == 0) rivera.ana else rivera.luis;
+        const body = try std.fmt.bufPrint(form, "name=Guest+{d}&dietary=none", .{index});
+        one.* = .{ .harness = harness, .request = postForm(&routes.plus_one_add, cookie, body) };
+        thread.* = try std.Thread.spawn(.{}, Racing.run, .{one});
+    }
+    for (threads) |thread| thread.join();
+    var added: usize = 0;
+    for (&racing) |*one| {
+        defer if (one.body) |body| gpa.free(body);
+        const status = try one.status;
+        try std.testing.expect(status == 303 or status == 422);
+        if (status == 303) added += 1;
+    }
+    try std.testing.expectEqual(2, added);
+    try harness.expectRows(2, "select count(*) from guests where party_id = 1 and is_plus_one");
+}
+
+/// The session Ana gets from claiming her link, with Luis left with no email.
+fn claimAna(harness: *Harness, buffer: *CookieBuffer) ![]const u8 {
+    return claimAs(harness, ana_token, claimForm("ana@example.com"), buffer);
+}
+
+test "a member's email is added and corrected until confirmed, and nothing is sent to it" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var cookie_buffer: CookieBuffer = undefined;
+    const ana = try claimAna(harness, &cookie_buffer);
+    var none = try harness.send(.{ .route = &routes.rsvp_page, .cookie = ana });
+    defer none.deinit();
+    try expectPage(&none, 200, "<label for=\"email-2\">Luis Rivera</label>\n<input");
+    try std.testing.expect(none.contains(">Add email</button>"));
+    const outbox_before = try countRows(&harness.conn, "select count(*) from email_outbox");
+
+    var added = try harness.send(withId(
+        postForm(&routes.member_email, ana, "email=Luis%40Example.com"),
+        "2",
+    ));
+    defer added.deinit();
+    try expectBackToPage(&added);
+    try harness.expectRows(1, "select count(*) from guests where id = 2 " ++
+        "and email = 'luis@example.com' and email_verified_at is null");
+    var unverified = try harness.send(.{ .route = &routes.rsvp_page, .cookie = ana });
+    defer unverified.deinit();
+    try expectPage(&unverified, 200, "Not confirmed yet.");
+    try std.testing.expect(unverified.contains("value=\"luis@example.com\""));
+
+    var corrected = try harness.send(withId(
+        postFormHtmx(&routes.member_email, ana, "email=luis2%40example.com"),
+        "2",
+    ));
+    defer corrected.deinit();
+    try expectFragment(&corrected, 200, "The email was saved.");
+    try std.testing.expect(std.mem.startsWith(u8, corrected.body(), "<h2>Emails</h2>"));
+    try std.testing.expect(corrected.contains("value=\"luis2@example.com\""));
+    try harness.expectRows(
+        1,
+        "select count(*) from guests where id = 2 and email = 'luis2@example.com'",
+    );
+    try harness.expectRows(outbox_before, "select count(*) from email_outbox");
+
+    // Once Luis signs in with a code, the email is his and stays.
+    _ = try harness.conn.exec("update guests set email_verified_at = now() where id = 2", .{});
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    var fixed = try harness.send(.{ .route = &routes.rsvp_page, .cookie = ana });
+    defer fixed.deinit();
+    try expectPage(&fixed, 200, "<strong>Luis Rivera</strong> has confirmed their email");
+    try std.testing.expect(!fixed.contains("action=\"/party/members/2/email\""));
+    const Refused = struct {
+        id: []const u8,
+        form: []const u8,
+        text: []const u8,
+        typed: []const u8,
+    };
+    const refused = [_]Refused{
+        .{
+            .id = "2",
+            .form = "email=new%40example.com",
+            .text = "This email is confirmed",
+            .typed = "signs in with it.\n<p class=\"error\" role=\"alert\">This email",
+        },
+        .{
+            .id = "1",
+            .form = "email=luis2%40example.com",
+            .text = "Another guest already uses",
+            .typed = "value=\"luis2@example.com\"",
+        },
+        .{
+            .id = "1",
+            .form = "email=nope",
+            .text = "does not look like an email",
+            .typed = "value=\"nope\"",
+        },
+        .{ .id = "1", .form = "email=", .text = "Enter an email.", .typed = "value=\"\"" },
+        .{ .id = "1", .form = "email=%zz", .text = "Enter an email.", .typed = "value=\"\"" },
+    };
+    for (refused) |case| {
+        const plain = withId(postForm(&routes.member_email, ana, case.form), case.id);
+        var page = try harness.send(plain);
+        defer page.deinit();
+        expectPage(&page, 422, case.text) catch |err| {
+            std.debug.print("case: {s} {s}\n{s}\n", .{ case.id, case.form, page.body() });
+            return err;
+        };
+        try std.testing.expect(page.contains(case.typed));
+        var htmx_request = plain;
+        htmx_request.htmx = true;
+        var fragment = try harness.send(htmx_request);
+        defer fragment.deinit();
+        try expectFragment(&fragment, 422, case.text);
+        try std.testing.expect(fragment.contains(case.typed));
+    }
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+/// A member's email set on a thread of its own, which waits on the unique index while another
+/// transaction holds the same address.
+const RacingEmail = struct {
+    harness: *Harness,
+    cookie: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    status: anyerror!u16 = error.NotRun,
+    body: ?[]u8 = null,
+
+    fn run(racing: *RacingEmail) void {
+        defer racing.done.store(true, .release);
+        var response = racing.harness.send(withId(
+            postForm(&routes.member_email, racing.cookie, "email=same%40example.com"),
+            "2",
+        )) catch |err| {
+            racing.status = err;
+            return;
+        };
+        defer response.deinit();
+        racing.status = response.status();
+        racing.body = gpa.dupe(u8, response.body()) catch null;
+    }
+};
+
+test "two members setting one address on two guests at once: the second sees it taken" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var cookie_buffer: CookieBuffer = undefined;
+    const ana = try claimAna(harness, &cookie_buffer);
+    // Another party's member setting the same address, as its transaction holds it.
+    var holder = try harness.test_db.open();
+    defer holder.deinit();
+    try holder.begin();
+    _ = try holder.exec("update guests set email = 'same@example.com' where id = 4", .{});
+
+    var racing: RacingEmail = .{ .harness = harness, .cookie = ana };
+    const thread = try std.Thread.spawn(.{}, RacingEmail.run, .{&racing});
+    var observer = try harness.test_db.open();
+    defer observer.deinit();
+    const waited = db.testing.waitUntilBlockedOrDone(&observer, &racing.done);
+    try holder.commit();
+    thread.join();
+    try waited;
+    defer if (racing.body) |body| gpa.free(body);
+
+    try std.testing.expectEqual(422, try racing.status);
+    try harness.expectRows(0, "select count(*) from guests where id = 2 and email is not null");
+    // The same page the ordinary refusal shows.
+    var ordinary = try harness.send(withId(
+        postForm(&routes.member_email, ana, "email=same%40example.com"),
+        "2",
+    ));
+    defer ordinary.deinit();
+    try std.testing.expectEqual(422, ordinary.status());
+    try std.testing.expect(ordinary.contains("Another guest already uses that email."));
+    try std.testing.expectEqualStrings(ordinary.body(), racing.body orelse "");
+}
+
+/// Every party-editing request, each with a form that would be applied, refused, or not
+/// parsed. `plus_one` is a plus-one of party 1's.
+fn partyRequests(cookie: []const u8, plus_one: []const u8) [12]Request {
+    return .{
+        postForm(&routes.rsvp_save, cookie, both_answer),
+        postForm(&routes.rsvp_save, cookie, "attendance-1=no&dietary-1=none&message=hi"),
+        postForm(&routes.rsvp_save, cookie, "message=%zz"),
+        postForm(&routes.plus_one_add, cookie, "name=Jo&dietary=none"),
+        postForm(&routes.plus_one_add, cookie, "name=&dietary=none"),
+        withId(postForm(&routes.plus_one_update, cookie, "name=Jo&dietary=none"), plus_one),
+        withId(postForm(&routes.plus_one_update, cookie, "name="), plus_one),
+        withId(postForm(&routes.plus_one_remove, cookie, ""), plus_one),
+        withId(postForm(&routes.member_email, cookie, "email=luis%40example.org"), "2"),
+        withId(postForm(&routes.member_email, cookie, "email=nope"), "2"),
+        // Another party's ids, which the closed round is refused for first.
+        withId(postForm(&routes.plus_one_remove, cookie, ""), olga_id),
+        withId(postForm(&routes.member_email, cookie, "email=nope"), oscar_id),
+    };
+}
+
+test "a closed round's page is read-only, and every change to the party gets 403" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 2);
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    try expectStatus(harness, 303, postForm(&routes.rsvp_save, rivera.ana, both_answer));
+    try expectStatus(harness, 303, postForm(
+        &routes.plus_one_add,
+        rivera.ana,
+        "name=Sam&dietary=none",
+    ));
+    var id_buffer: [20]u8 = undefined;
+    const sam = try newestPlusOne(harness, &id_buffer);
+    _ = try harness.conn.exec("update invite_rounds set rsvp_closes_at = " ++
+        "(now() at time zone 'utc') - interval '1 hour' where id = 1", .{});
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+
+    var page = try harness.send(.{ .route = &routes.rsvp_page, .cookie = rivera.luis });
+    defer page.deinit();
+    try expectPage(&page, 200, "reply to the text message your invitation came in");
+    try std.testing.expect(page.contains("Replies closed on <local-time datetime=\""));
+    try std.testing.expect(page.contains(
+        "<p class=\"message\" dir=\"auto\">See you &lt;there&gt;</p>",
+    ));
+    try std.testing.expect(page.contains("Sam"));
+    try std.testing.expect(!page.contains("<form"));
+    try std.testing.expect(!page.contains("<input"));
+    try std.testing.expect(!page.contains("<h2>Emails</h2>"));
+
+    for (partyRequests(rivera.ana, sam)) |plain| {
+        var refused = try harness.send(plain);
+        defer refused.deinit();
+        try expectPage(&refused, 403, "reply to the text message your invitation came in");
+        try std.testing.expect(!refused.contains("<form"));
+        var htmx_request = plain;
+        htmx_request.htmx = true;
+        var fragment = try harness.send(htmx_request);
+        defer fragment.deinit();
+        try std.testing.expectEqual(403, fragment.status());
+        try std.testing.expectEqualStrings("true", fragment.header("HX-Refresh") orelse "");
+        try std.testing.expectEqualStrings("", fragment.body());
+    }
+    // An id that is not a number names no guest, so it is the 404 whatever the round.
+    const remove = postForm(&routes.plus_one_remove, rivera.ana, "");
+    var not_a_number = try harness.send(withId(remove, "abc"));
+    defer not_a_number.deinit();
+    try std.testing.expectEqual(404, not_a_number.status());
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a member signed in with a code changes the party as one who claimed a link does" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 1);
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    var cookie_buffer: CookieBuffer = undefined;
+    const ana = try signInWithCode(harness, "ana@example.com", &cookie_buffer);
+    try harness.expectRows(1, "select count(*) from sessions where verified and guest_id = 1");
+    try expectStatus(harness, 200, .{ .route = &routes.rsvp_page, .cookie = ana });
+    try expectStatus(harness, 303, postForm(&routes.rsvp_save, ana, both_answer));
+    try expectStatus(harness, 303, postForm(&routes.plus_one_add, ana, "name=Sam&dietary=none"));
+    var id_buffer: [20]u8 = undefined;
+    const sam = try newestPlusOne(harness, &id_buffer);
+    try expectStatus(harness, 303, withId(postForm(
+        &routes.plus_one_update,
+        ana,
+        "name=Jo&dietary=none",
+    ), sam));
+    try expectStatus(harness, 303, withId(postForm(
+        &routes.member_email,
+        ana,
+        "email=luis%40example.org",
+    ), "2"));
+    try harness.expectRows(1, "select count(*) from guests where name = 'Jo' and is_plus_one");
+    try expectStatus(harness, 303, withId(postForm(&routes.plus_one_remove, ana, ""), sam));
+    try harness.expectRows(1, "select count(*) from guests where id = 2 and rsvp = 'no' " ++
+        "and email = 'luis@example.org'");
+    try harness.expectRows(0, "select count(*) from guests where party_id = 1 and is_plus_one");
+}
+
+test "an id in the path that is not the party's gets the 404 an unknown id gets" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 2);
+    var rivera: Rivera = .{};
+    try rivera.claim(harness);
+    try expectStatus(harness, 303, postForm(
+        &routes.plus_one_add,
+        rivera.ana,
+        "name=Sam&dietary=none",
+    ));
+    var id_buffer: [20]u8 = undefined;
+    const sam = try newestPlusOne(harness, &id_buffer);
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    var unknown = try harness.send(withId(
+        postForm(&routes.plus_one_remove, rivera.ana, ""),
+        "999",
+    ));
+    defer unknown.deinit();
+    try std.testing.expectEqual(404, unknown.status());
+    // Another party's plus-one and listed guest, one of this party's listed guests where a
+    // plus-one belongs and the other way round, an id that does not exist, and ids that are
+    // not as `std.fmt` prints one: not a number, zero, a leading zero, and more digits than
+    // any id has. Each with a form that parses and one that does not.
+    const Case = struct { route: *const Route, id: []const u8 };
+    const cases = [_]Case{
+        .{ .route = &routes.plus_one_update, .id = olga_id },
+        .{ .route = &routes.plus_one_update, .id = "2" },
+        .{ .route = &routes.plus_one_update, .id = "abc" },
+        .{ .route = &routes.plus_one_update, .id = "0" },
+        .{ .route = &routes.plus_one_update, .id = "01" },
+        .{ .route = &routes.plus_one_update, .id = "1234567890123456789" },
+        .{ .route = &routes.member_email, .id = sam },
+        .{ .route = &routes.plus_one_remove, .id = olga_id },
+        .{ .route = &routes.plus_one_remove, .id = oscar_id },
+        .{ .route = &routes.plus_one_remove, .id = "1" },
+        .{ .route = &routes.plus_one_remove, .id = "-1" },
+        .{ .route = &routes.member_email, .id = oscar_id },
+        .{ .route = &routes.member_email, .id = olga_id },
+        .{ .route = &routes.member_email, .id = "999" },
+        .{ .route = &routes.member_email, .id = "2x" },
+    };
+    for (cases) |case| {
+        const bodies = [_][]const u8{
+            "name=Jo&dietary=none&email=jo%40example.com",
+            "name=&email=nope",
+        };
+        for (bodies) |form| {
+            const plain = withId(postForm(case.route, rivera.ana, form), case.id);
+            var page = try harness.send(plain);
+            defer page.deinit();
+            std.testing.expectEqual(404, page.status()) catch |err| {
+                std.debug.print("{s} {s}\n", .{ case.route.pattern, case.id });
+                return err;
+            };
+            try std.testing.expectEqualStrings(unknown.body(), page.body());
+            var htmx_request = plain;
+            htmx_request.htmx = true;
+            var fragment = try harness.send(htmx_request);
+            defer fragment.deinit();
+            try std.testing.expectEqual(404, fragment.status());
+            try std.testing.expectEqualStrings("true", fragment.header("HX-Refresh") orelse "");
+            try std.testing.expectEqualStrings("", fragment.body());
+        }
+    }
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a change from somebody not signed in goes to /, as a plain form and with htmx" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 2);
+    var cookie_buffer: CookieBuffer = undefined;
+    const ana = try claimAna(harness, &cookie_buffer);
+    try expectStatus(harness, 303, postForm(&routes.plus_one_add, ana, "name=Sam&dietary=none"));
+    var id_buffer: [20]u8 = undefined;
+    const sam = try newestPlusOne(harness, &id_buffer);
+    // A revoked session, a cookie no session has, and a guest whose round has not opened.
+    try expectStatus(harness, 303, .{ .route = &routes.logout, .method = .POST, .cookie = ana });
+    var sol_buffer: CookieBuffer = undefined;
+    _ = try harness.conn.exec("update invite_rounds set opens_at = now() where id = 2", .{});
+    const sol = try claimAs(harness, sol_token, claimForm("sol@example.com"), &sol_buffer);
+    _ = try harness.conn.exec("update invite_rounds set opens_at = null where id = 2", .{});
+    const before = try snapshot(harness);
+    defer gpa.free(before);
+    const unknown_cookie = "wedding_session=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    for ([_][]const u8{ ana, unknown_cookie, sol }) |cookie| {
+        for (partyRequests(cookie, sam)) |plain| {
+            var page = try harness.send(plain);
+            defer page.deinit();
+            try std.testing.expectEqual(303, page.status());
+            try std.testing.expectEqualStrings("/", page.header("Location") orelse "");
+            var htmx_request = plain;
+            htmx_request.htmx = true;
+            var fragment = try harness.send(htmx_request);
+            defer fragment.deinit();
+            try std.testing.expectEqual(200, fragment.status());
+            try std.testing.expectEqualStrings("/", fragment.header("HX-Redirect") orelse "");
+            try std.testing.expectEqualStrings("", fragment.body());
+        }
+    }
+    const after = try snapshot(harness);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "the log of a whole RSVP holds no name, email, message, token or cookie" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    try setPlusOnesLimit(harness, 1);
+    var cookie_buffer: CookieBuffer = undefined;
+    const ana = try claimAna(harness, &cookie_buffer);
+    try expectStatus(harness, 200, .{ .route = &routes.rsvp_page, .cookie = ana });
+    try expectStatus(harness, 303, postForm(&routes.rsvp_save, ana, both_answer));
+    try expectStatus(harness, 422, postForm(&routes.rsvp_save, ana, "message=Secret%01note"));
+    try expectStatus(harness, 303, postForm(
+        &routes.plus_one_add,
+        ana,
+        "name=Zed+Quill&dietary=none",
+    ));
+    var id_buffer: [20]u8 = undefined;
+    const zed = try newestPlusOne(harness, &id_buffer);
+    try expectStatus(harness, 200, withId(postFormHtmx(
+        &routes.plus_one_update,
+        ana,
+        "name=Zed+Q&dietary=none",
+    ), zed));
+    try expectStatus(harness, 303, withId(postForm(&routes.plus_one_remove, ana, ""), zed));
+    try expectStatus(harness, 303, withId(
+        postForm(&routes.member_email, ana, "email=luis%40example.com"),
+        "2",
+    ));
+    try expectStatus(harness, 422, withId(
+        postForm(&routes.member_email, ana, "email=ana%40example.com"),
+        "2",
+    ));
+    const logged = harness.log.written();
+    try std.testing.expectEqual(9, std.mem.count(u8, logged, "\n"));
+    const cookie_value = ana["wedding_session=".len..];
+    const secrets = [_][]const u8{
+        ana_token, "ana@example.com", "luis@example.com", "Ana",        "Luis", "Rivera",
+        "Zed",     "See you",         "Secret",           cookie_value,
+    };
+    for (secrets) |secret| {
+        std.testing.expect(std.mem.indexOf(u8, logged, secret) == null) catch |err| {
+            std.debug.print("logged:\n{s}\n", .{logged});
+            return err;
+        };
+    }
+    try std.testing.expect(std.mem.indexOf(u8, logged, "POST /party/plus-ones/:id 200 ") != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        logged,
+        "POST /party/members/:id/email 422 ",
+    ) != null);
 }

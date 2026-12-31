@@ -133,6 +133,19 @@ pub const Party = struct {
         return null;
     }
 
+    /// The listed member with `id`, or null when the party has none: a plus-one, a guest of
+    /// another party and an id nobody has are all not one.
+    pub fn listedMember(party: *const Party, id: GuestId) ?*const Member {
+        const found = party.member(id) orelse return null;
+        return if (found.is_plus_one) null else found;
+    }
+
+    /// The plus-one with `id`, or null when the party has none.
+    pub fn plusOne(party: *const Party, id: GuestId) ?*const Member {
+        const found = party.member(id) orelse return null;
+        return if (found.is_plus_one) found else null;
+    }
+
     pub fn plusOnesCount(party: *const Party) u8 {
         var count: u8 = 0;
         for (party.members) |*candidate| count += @intFromBool(candidate.is_plus_one);

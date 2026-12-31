@@ -270,6 +270,19 @@ test "dates print in the forms people and elements read" {
     try std.testing.expectEqualStrings("2027-04-04|April 4, 2027", w.buffered());
 }
 
+test "the longest long date and every ISO timestamp fit the buffers named for them" {
+    var date_buffer: [limits.long_date_bytes_max]u8 = undefined;
+    var date: std.Io.Writer = .fixed(&date_buffer);
+    try writeLongDate(&date, .{ .year = limits.year_max, .month = 9, .day = 30 });
+    try std.testing.expectEqual(date_buffer.len, date.buffered().len);
+    var iso_buffer: [limits.iso_utc_bytes]u8 = undefined;
+    for ([_]Timestamp{ timestamp_min, timestamp_max }) |at| {
+        var iso: std.Io.Writer = .fixed(&iso_buffer);
+        try writeIsoUtc(&iso, at);
+        try std.testing.expectEqual(iso_buffer.len, iso.buffered().len);
+    }
+}
+
 test "the UTC day starts at midnight UTC" {
     const day = startOfUtcDay(.{ .year = 2027, .month = 4, .day = 14 });
     try std.testing.expectEqual(day, utcDayStart(day));

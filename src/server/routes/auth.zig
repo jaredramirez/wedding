@@ -73,7 +73,7 @@ pub fn claim(context: *RequestContext) !void {
         .errors => |errors| return claimRefused(context, .{
             .reply = reply,
             .invite_token = invite_token,
-            .typed = typedEmail(fields),
+            .typed = forms.typedEmail(fields),
             .problem = invitationProblem(emailProblem(&errors)),
         }),
     };
@@ -213,7 +213,7 @@ pub fn login(context: *RequestContext) !void {
         .form => |form| form,
         .errors => |errors| return renderSignIn(context, reply, .{
             .intro = .returning,
-            .email = typedEmail(fields),
+            .email = forms.typedEmail(fields),
             .problem = signInProblem(emailProblem(&errors)),
         }),
     };
@@ -322,13 +322,13 @@ fn codeRefused(
 ) !void {
     if (emailProblemOrNull(errors)) |problem| return renderSignIn(context, reply, .{
         .intro = .returning,
-        .email = typedEmail(fields),
+        .email = forms.typedEmail(fields),
         .problem = signInProblem(problem),
     });
     try public.renderPage(context, .{
         .reply = reply,
         .status = 422,
-        .panel = codePanel(typedEmail(fields), .code_invalid),
+        .panel = codePanel(forms.typedEmail(fields), .code_invalid),
     });
 }
 
@@ -395,7 +395,7 @@ fn codePanel(email: []const u8, problem: ?views.auth.CodeProblem) Panel {
 
 /// The 404 page. An htmx request is told to reload, so the page it lands on is the same 404 a
 /// `GET` gets, instead of a page inside the form's section.
-fn notFound(context: *RequestContext, reply: htmx.Reply) !void {
+pub fn notFound(context: *RequestContext, reply: htmx.Reply) !void {
     switch (reply) {
         .page => try app_module.renderNotFound(context.app, context.res),
         .fragment => {
@@ -420,12 +420,12 @@ fn inviteToken(context: *const RequestContext) ?token.InviteToken {
     return token.parseInviteToken(context.req.param("token") orelse return null);
 }
 
-const FieldsBuffer = [limits.form_fields_max]forms.Field;
+pub const FieldsBuffer = [limits.form_fields_max]forms.Field;
 
 /// The form's fields, as http.zig read them, which stops at `max_form_count`. A body that does
 /// not decode, such as one with `%zz` in it, is a form with no fields: the guest gets the same
 /// refusal as for an empty form. Running out of memory is the server's failure, a 500.
-fn formFields(req: *httpz.Request, buffer: *FieldsBuffer) ![]const forms.Field {
+pub fn formFields(req: *httpz.Request, buffer: *FieldsBuffer) ![]const forms.Field {
     const data = req.formData() catch |err| switch (err) {
         error.InvalidEscapeSequence => return buffer[0..0],
         error.OutOfMemory => return err,
@@ -435,19 +435,6 @@ fn formFields(req: *httpz.Request, buffer: *FieldsBuffer) ![]const forms.Field {
         field.* = .{ .name = name, .value = value };
     }
     return buffer[0..count];
-}
-
-/// What was typed in the email field, to put back in the form. Empty when it was not sent
-/// once.
-fn typedEmail(fields: []const forms.Field) []const u8 {
-    var found: ?[]const u8 = null;
-    for (fields) |field| {
-        if (!std.mem.eql(u8, field.name, forms.email_field)) continue;
-        if (found != null) return "";
-        found = field.value;
-    }
-    const typed = found orelse return "";
-    return typed[0..@min(typed.len, limits.email_bytes_max)];
 }
 
 const EmailProblem = enum { empty, too_long, invalid };

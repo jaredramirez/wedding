@@ -909,6 +909,8 @@ fn expectPartyLoadersMatch(
         const id: state.PartyId = @fromBackingInt(@as(i64, @intCast(number)));
         const loaded = (try load.party(conn, scratch, id, intent)).?;
         try expectPartyEqual(model.partyState(id, &members), loaded);
+        const message = (try load.partyMessage(conn, scratch, id)).?;
+        try std.testing.expectEqualStrings(model.partyMessage(id), message);
 
         const moving = (try load.movingParty(conn, scratch, party.label.slice(), intent)).?;
         try std.testing.expectEqual(id, moving.id);
@@ -917,6 +919,7 @@ fn expectPartyLoadersMatch(
     }
     const missing: state.PartyId = @fromBackingInt(@as(i64, model.parties_count) + 1);
     try std.testing.expectEqual(null, try load.party(conn, scratch, missing, intent));
+    try std.testing.expectEqual(null, try load.partyMessage(conn, scratch, missing));
     try std.testing.expectEqual(null, try load.movingParty(conn, scratch, "Nobody", intent));
 }
 
@@ -1601,7 +1604,8 @@ test "party loads party_guests_max guests, and one more is too many" {
 // request does when its buffer is full, and leaves the connection usable.
 
 const allocation_rows_sql =
-    \\insert into parties (label, round_id, max_plus_ones) values ('Rivera', 1, 1);
+    \\insert into parties (label, round_id, max_plus_ones, message)
+    \\  values ('Rivera', 1, 1, 'See you there');
     \\insert into guests (party_id, name, invited_by, invite_token, email)
     \\  values (1, 'Ana Rivera', 'bride', 'AAAAAAAAAAAAAAAAAAAAAA', 'ana@example.com');
     \\insert into guests (party_id, name, invited_by) values (1, 'Luis Rivera', 'bride');
@@ -1628,6 +1632,7 @@ test "every loader that takes scratch fails cleanly at each allocation in turn" 
         .{ invite_token, request, .change },
     );
     try expectAllocationFailuresHandled(&conn, load.party, .{ party_id, .change });
+    try expectAllocationFailuresHandled(&conn, load.partyMessage, .{party_id});
     try expectAllocationFailuresHandled(&conn, load.movingParty, .{ "Rivera", .change });
     try expectAllocationFailuresHandled(&conn, load.importCurrent, .{ &agreement_import, .change });
 }

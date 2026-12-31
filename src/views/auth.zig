@@ -10,6 +10,7 @@ const html = @import("html.zig");
 const invitation_start = @embedFile("templates/invitation_start.html");
 const invitation_end = @embedFile("templates/invitation_end.html");
 const form_error = @embedFile("templates/form_error.html");
+const field_error = @embedFile("templates/field_error.html");
 const sign_in_intro = @embedFile("templates/sign_in_intro.html");
 const already_set_up_intro = @embedFile("templates/already_set_up_intro.html");
 const sign_in_form_start = @embedFile("templates/sign_in_form_start.html");
@@ -96,8 +97,14 @@ pub fn renderPanel(w: *std.Io.Writer, panel: Panel) std.Io.Writer.Error!void {
 
 fn renderInvitation(w: *std.Io.Writer, view: Invitation) std.Io.Writer.Error!void {
     try w.print(invitation_start, .{ .name = view.name, .action = view.action });
-    if (view.problem) |problem| try renderError(w, invitationMessage(problem));
-    try w.print(invitation_end, .{ .email = view.email });
+    const field: html.FieldId = .{ .prefix = "email" };
+    // A rate limit is about the request, not what was typed in the field.
+    const on_field = if (view.problem) |problem| problem != .rate_limited else false;
+    if (view.problem) |problem| try renderError(w, field, on_field, invitationMessage(problem));
+    try w.print(invitation_end, .{
+        .email = view.email,
+        .invalid = html.Invalid{ .field = field, .on = on_field },
+    });
 }
 
 fn renderSignIn(w: *std.Io.Writer, view: SignIn) std.Io.Writer.Error!void {
@@ -106,18 +113,37 @@ fn renderSignIn(w: *std.Io.Writer, view: SignIn) std.Io.Writer.Error!void {
         .already_set_up => already_set_up_intro,
     });
     try w.writeAll(sign_in_form_start);
-    if (view.problem) |problem| try renderError(w, signInMessage(problem));
-    try w.print(sign_in_form_end, .{ .email = view.email });
+    const field: html.FieldId = .{ .prefix = "login-email" };
+    const on_field = if (view.problem) |problem| switch (problem) {
+        .email_empty, .email_too_long, .email_invalid, .unknown_email => true,
+        .rate_limited, .code_expired, .no_code, .too_many_attempts => false,
+    } else false;
+    if (view.problem) |problem| try renderError(w, field, on_field, signInMessage(problem));
+    try w.print(sign_in_form_end, .{
+        .email = view.email,
+        .invalid = html.Invalid{ .field = field, .on = on_field },
+    });
 }
 
 fn renderCode(w: *std.Io.Writer, view: Code) std.Io.Writer.Error!void {
     try w.print(code_start, .{ .email = view.email, .minutes = view.minutes });
-    if (view.problem) |problem| try renderError(w, codeMessage(problem));
-    try w.writeAll(code_end);
+    const field: html.FieldId = .{ .prefix = "code" };
+    if (view.problem) |problem| try renderError(w, field, true, codeMessage(problem));
+    try w.print(code_end, .{
+        .invalid = html.Invalid{ .field = field, .on = view.problem != null },
+    });
 }
 
-fn renderError(w: *std.Io.Writer, message: []const u8) std.Io.Writer.Error!void {
-    try w.print(form_error, .{ .message = html.Html{ .text = message } });
+/// An error, tied to `field` by an id its `aria-describedby` names when it is about the field.
+fn renderError(
+    w: *std.Io.Writer,
+    field: html.FieldId,
+    on_field: bool,
+    message: []const u8,
+) std.Io.Writer.Error!void {
+    const text = html.Html{ .text = message };
+    if (!on_field) return w.print(form_error, .{ .message = text });
+    try w.print(field_error, .{ .field = field, .message = text });
 }
 
 const email_empty = "Enter your email.";
@@ -178,7 +204,8 @@ test "the invitation greets the guest, posts to its own link and keeps what was 
     try expectHas(panel, "<form method=\"post\" action=\"/i/abc\" hx-post=\"/i/abc\"");
     try expectHas(panel, "hx-target=\"#account\" hx-swap=\"innerHTML\"");
     try expectHas(panel, "value=\"ana@&quot;x\"");
-    try expectHas(panel, "<p class=\"error\" role=\"alert\">Another guest already uses");
+    try expectHas(panel, "aria-invalid=\"true\" aria-describedby=\"email-error\"");
+    try expectHas(panel, "<p class=\"error\" id=\"email-error\" role=\"alert\">Another guest");
 }
 
 test "a panel with no problem shows no error" {

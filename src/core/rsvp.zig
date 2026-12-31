@@ -39,8 +39,7 @@ pub fn decideSave(party: *const state.Party, form: *const forms.RsvpForm, now: T
         .round_closed => .round_closed,
     });
     for (form.slice()) |answer| {
-        const member = party.member(answer.guest) orelse return .refuse(.unknown_member);
-        if (member.is_plus_one) return .refuse(.unknown_member);
+        if (party.listedMember(answer.guest) == null) return .refuse(.unknown_member);
     }
     var unanswered: forms.Errors = .{};
     for (party.members) |member| {
@@ -68,6 +67,122 @@ fn isAnswered(form: *const forms.RsvpForm, guest: state.GuestId) bool {
     return false;
 }
 
+/// Whether an RSVP form that did not parse is out of date: one of its errors has no place on
+/// the page. That is an answer for someone who is not a listed member of the party, as a page
+/// from before the guest list changed sends, a field the RSVP form does not have, or no message
+/// field at all, which only a hand-made form leaves out. `decideSave`'s `unknown_member` is the
+/// same refusal for a form that parsed.
+pub fn isStaleForm(party: *const state.Party, errors: []const forms.FieldError) bool {
+    for (errors) |found| {
+        const shown = switch (found.field) {
+            .attendance, .member_dietary => |guest| party.listedMember(guest) != null,
+            .message => found.problem != .missing,
+            .email, .code, .name, .dietary, .form => false,
+        };
+        if (!shown) return true;
+    }
+    return false;
+}
+
+/// The message a party left, or null when it left none, so the read-only page can say so.
+pub fn leftMessage(message: []const u8) ?[]const u8 {
+    return if (message.len == 0) null else message;
+}
+
+/// What the RSVP page shows a guest of `party` at `now`.
+pub const Page = struct {
+    /// The round is open, so the page holds the forms. Otherwise it shows the answers
+    /// read-only, with how to reach the couple.
+    editable: bool,
+    /// Whether the plus-ones part is shown: the party may bring some, or has some already
+    /// because the guest list lowered its limit after they were added.
+    plus_ones_shown: bool,
+    /// Whether the form to add a plus-one is shown.
+    can_add_plus_one: bool,
+    /// Whether the part where members add and correct each other's emails is shown.
+    emails_shown: bool,
+    /// Plus-ones the party may still add.
+    plus_ones_left: u8,
+    /// Indexes into the party's members: the listed members, whom the RSVP form answers for
+    /// and whose emails the page offers, and the plus-ones, each in the party's order.
+    listed: [limits.party_guests_max]u8,
+    listed_count: u8,
+    plus_ones: [limits.party_guests_max]u8,
+    plus_ones_count: u8,
+
+    pub fn listedSlice(shown: *const Page) []const u8 {
+        return shown.listed[0..shown.listed_count];
+    }
+
+    pub fn plusOnesSlice(shown: *const Page) []const u8 {
+        return shown.plus_ones[0..shown.plus_ones_count];
+    }
+};
+
+/// `GET /rsvp`, and the page or part of it each party route answers with. A guest whose round
+/// has not opened never sees the page, since their session signs nobody in; the page is
+/// read-only for them too.
+pub fn page(party: *const state.Party, now: Timestamp) Page {
+    party.assertValid();
+    const editable = state.roundRefusal(party.round, .guest, now) == null;
+    const count = party.plusOnesCount();
+    const left = party.max_plus_ones -| count;
+    var result: Page = .{
+        .editable = editable,
+        .plus_ones_shown = party.max_plus_ones > 0 or count > 0,
+        .can_add_plus_one = editable and left > 0,
+        .emails_shown = editable,
+        .plus_ones_left = left,
+        .listed = undefined,
+        .listed_count = 0,
+        .plus_ones = undefined,
+        .plus_ones_count = 0,
+    };
+    for (party.members, 0..) |member, index| {
+        if (member.is_plus_one) {
+            result.plus_ones[result.plus_ones_count] = @intCast(index);
+            result.plus_ones_count += 1;
+        } else {
+            result.listed[result.listed_count] = @intCast(index);
+            result.listed_count += 1;
+        }
+    }
+    assert(result.plus_ones_count == count);
+    if (result.can_add_plus_one) assert(result.plus_ones_shown);
+    return result;
+}
+
+/// What a party-editing request names in its path, besides the party itself.
+pub const Target = union(enum) {
+    /// `POST /rsvp` and `POST /party/plus-ones`.
+    party,
+    /// `POST /party/plus-ones/:id`.
+    plus_one: state.GuestId,
+    /// `POST /party/members/:id/email`.
+    listed: state.GuestId,
+};
+
+pub const TargetRefusal = enum { round_not_open, round_closed, not_found };
+
+/// The refusal a party-editing request gets whatever its form holds, in the order its
+/// decision would give it: the round's state first, then an id the party does not have. A
+/// request whose form did not parse asks this before its field errors are shown, so a closed
+/// round's routes answer 403, and another party's ids 404, however the form is filled in. An id
+/// in the path that is not a number names no guest and never gets here: it is the 404 whatever
+/// the round's state.
+pub fn targetRefusal(party: *const state.Party, target: Target, now: Timestamp) ?TargetRefusal {
+    party.assertValid();
+    if (state.roundRefusal(party.round, .guest, now)) |refusal| return switch (refusal) {
+        .round_not_open => .round_not_open,
+        .round_closed => .round_closed,
+    };
+    return switch (target) {
+        .party => null,
+        .plus_one => |id| if (party.plusOne(id) == null) .not_found else null,
+        .listed => |id| if (party.listedMember(id) == null) .not_found else null,
+    };
+}
+
 pub const OperatorOutcome = enum {
     saved,
     unchanged,
@@ -93,8 +208,7 @@ pub fn decideOperatorSet(
     now: Timestamp,
 ) OperatorDecision {
     party.assertValid();
-    const member = party.member(input.guest) orelse return .refuse(.unknown_member);
-    if (member.is_plus_one) return .refuse(.unknown_member);
+    const member = party.listedMember(input.guest) orelse return .refuse(.unknown_member);
     if (member.rsvp == input.rsvp) return .{ .outcome = .unchanged };
     var decision: OperatorDecision = .{ .outcome = .saved };
     decision.add(
@@ -210,6 +324,107 @@ test "saving is refused outside the round's window and for a guest who is not a 
     try expectOutcome(.unknown_member, decideSave(&party, &stranger, test_now));
 }
 
+test "the page holds forms while the round is open, and offers a plus-one only under the limit" {
+    const members = testMembers();
+    // One plus-one already, and a limit of one.
+    const full = page(&testParty(&members), test_now);
+    try std.testing.expect(full.editable and full.plus_ones_shown);
+    try std.testing.expect(!full.can_add_plus_one);
+    try std.testing.expectEqual(0, full.plus_ones_left);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, full.listedSlice());
+    try std.testing.expectEqualSlices(u8, &.{2}, full.plusOnesSlice());
+    var roomy = testParty(&members);
+    roomy.max_plus_ones = 3;
+    const two_left = page(&roomy, test_now);
+    try std.testing.expect(two_left.can_add_plus_one);
+    try std.testing.expectEqual(2, two_left.plus_ones_left);
+    try std.testing.expect(two_left.emails_shown);
+    const closed = page(&roomy, closes.plus(1));
+    try std.testing.expect(!closed.editable and !closed.can_add_plus_one);
+    try std.testing.expect(closed.plus_ones_shown and !closed.emails_shown);
+    try std.testing.expect(page(&roomy, closes).editable);
+}
+
+test "the page is read-only before the round opens, as after it closes" {
+    const members = testMembers();
+    var roomy = testParty(&members);
+    roomy.max_plus_ones = 3;
+    for ([_]Timestamp{ opens.plus(-1), test_now }, [_]bool{ false, true }) |at, open| {
+        const shown = page(&roomy, at);
+        try std.testing.expectEqual(open, shown.editable);
+        try std.testing.expectEqual(open, shown.can_add_plus_one);
+        try std.testing.expectEqual(open, shown.emails_shown);
+    }
+    var unopened = roomy;
+    unopened.round.opens_at = null;
+    try std.testing.expect(!page(&unopened, test_now).editable);
+}
+
+test "a refused RSVP form is out of date when an error has no place on the page" {
+    const members = testMembers();
+    const party = testParty(&members);
+    const ana: state.GuestId = @fromBackingInt(1);
+    const jo: state.GuestId = @fromBackingInt(3);
+    const stranger: state.GuestId = @fromBackingInt(9);
+    const shown = [_]forms.FieldError{
+        .{ .field = .{ .attendance = ana }, .problem = .invalid },
+        .{ .field = .{ .member_dietary = ana }, .problem = .missing },
+        .{ .field = .message, .problem = .too_long },
+    };
+    try std.testing.expect(!isStaleForm(&party, &shown));
+    try std.testing.expect(!isStaleForm(&party, &.{}));
+    const stale = [_]forms.FieldError{
+        // A plus-one, another party's guest, no message field, and a field the form lacks.
+        .{ .field = .{ .attendance = jo }, .problem = .invalid },
+        .{ .field = .{ .member_dietary = stranger }, .problem = .invalid },
+        .{ .field = .message, .problem = .missing },
+        .{ .field = .name, .problem = .empty },
+    };
+    for (stale) |found| {
+        try std.testing.expect(isStaleForm(&party, &(shown ++ [_]forms.FieldError{found})));
+    }
+}
+
+test "a party that left an empty message left none" {
+    try std.testing.expectEqual(null, leftMessage(""));
+    try std.testing.expectEqualStrings(" ", leftMessage(" ").?);
+}
+
+test "a party allowed no plus-ones sees no plus-ones part, unless it has some already" {
+    const members = testMembers();
+    var lowered = testParty(&members);
+    lowered.max_plus_ones = 0;
+    const kept = page(&lowered, test_now);
+    try std.testing.expect(kept.plus_ones_shown and !kept.can_add_plus_one);
+    try std.testing.expectEqual(0, kept.plus_ones_left);
+    var none = testParty(members[0..2]);
+    none.max_plus_ones = 0;
+    try std.testing.expect(!page(&none, test_now).plus_ones_shown);
+}
+
+test "a request is refused for its round first, then for an id the party does not have" {
+    const members = testMembers();
+    const party = testParty(&members);
+    const ana: state.GuestId = @fromBackingInt(1);
+    const jo: state.GuestId = @fromBackingInt(3);
+    const stranger: state.GuestId = @fromBackingInt(9);
+    try std.testing.expectEqual(null, targetRefusal(&party, .party, test_now));
+    try std.testing.expectEqual(null, targetRefusal(&party, .{ .plus_one = jo }, test_now));
+    try std.testing.expectEqual(null, targetRefusal(&party, .{ .listed = ana }, test_now));
+    const refused = [_]struct { Target, Timestamp, TargetRefusal }{
+        .{ .{ .plus_one = ana }, test_now, .not_found },
+        .{ .{ .plus_one = stranger }, test_now, .not_found },
+        .{ .{ .listed = jo }, test_now, .not_found },
+        .{ .{ .listed = stranger }, test_now, .not_found },
+        .{ .{ .listed = stranger }, closes.plus(1), .round_closed },
+        .{ .party, closes.plus(1), .round_closed },
+        .{ .{ .plus_one = stranger }, opens.plus(-1), .round_not_open },
+    };
+    for (refused) |case| {
+        try std.testing.expectEqual(case[2], targetRefusal(&party, case[0], case[1]).?);
+    }
+}
+
 fn expectOutcome(expected: std.meta.Tag(Outcome), decision: Decision) !void {
     try std.testing.expectEqual(expected, std.meta.activeTag(decision.outcome));
 }
@@ -276,6 +491,12 @@ fn checkRsvp(_: void, smith: *std.testing.Smith) !void {
     }
     const decision = decideSave(&party, &form, fuzz_now);
     if (decision.outcome.isRefusal()) try std.testing.expectEqual(0, decision.actions_count);
+    // A form that did not parse is refused as the decision refuses a form that did.
+    if (targetRefusal(&party, .party, fuzz_now)) |refusal| {
+        try std.testing.expectEqualStrings(@tagName(refusal), @tagName(decision.outcome));
+    }
+    const shown = page(&party, fuzz_now);
+    if (shown.can_add_plus_one) try std.testing.expect(shown.editable);
     const input: OperatorInput = .{
         .guest = state.fuzzId(state.GuestId, smith),
         .rsvp = smith.value(state.Rsvp),

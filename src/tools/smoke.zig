@@ -2,12 +2,18 @@
 //! off. It starts the server on a free port against the development database, opens the
 //! first guest's link that has no email yet, adds an email, follows the redirect home, gets the
 //! calendar file, then signs in again without the first cookie, reading the code from
-//! `email_outbox` as the guest would read the email. It sends `Origin` as a browser does, and
-//! checks that a POST without it is refused.
+//! `email_outbox` as the guest would read the email, follows the redirect to `/rsvp`, saves an
+//! RSVP for the party, and adds and removes a plus-one when the party's limit allows one. It
+//! sends `Origin` as a browser does, and checks that a POST without it is refused.
 //!
 //! When it ends, passing or not, it stops the server and puts the guest back as it found it:
-//! no email, and none of the sessions, codes or outbox rows the run made. The server's log is
-//! left in `.dev/smoke-server.log`, which it checks holds no token, email, code or cookie.
+//! no email, and none of the sessions, codes or outbox rows the run made. It puts the party
+//! back too: its listed guests' answers, its message, when it last answered, and its
+//! plus-ones. A plus-one added and removed still advances the guests' id sequence. The
+//! server's log is left in `.dev/smoke-server.log`, which it checks holds no token, email,
+//! code, cookie, message or name. A run killed part-way, such as by Ctrl-C, puts nothing back,
+//! so its email, sessions, answers and plus-ones stay in the database until `wedding dev-db
+//! reset`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -80,11 +86,9 @@ pub fn run(gpa: std.mem.Allocator, caller: Context, args: []const []const u8) !b
             "run wedding dev-db reset\n");
         return false;
     }
-    var random: [4]u8 = undefined;
-    context.io.random(&random);
-    var email_buffer: [64]u8 = undefined;
-    const suffix = std.mem.readInt(u32, &random, .little);
-    guest.email = try std.fmt.bufPrint(&email_buffer, "smoke-{x:0>8}@example.com", .{suffix});
+    var texts: RunTexts = .{};
+    try texts.fill(context.io, &guest);
+    try keepParty(&conn, &guest);
     defer restoreGuest(&conn, &guest, w) catch |err| std.log.err("smoke: {t}", .{err});
 
     const port = try freePort(context.io);
@@ -113,27 +117,92 @@ fn withServer(gpa: std.mem.Allocator, context: Context, smoke: *Smoke) !bool {
 
 const Guest = struct {
     id: i64,
+    party_id: i64,
     token: [core.token.invite_token_text_bytes]u8,
     email: []const u8,
+    /// The party's listed guests, whose answers the RSVP form sends.
+    members: [core.limits.party_guests_max]i64 = undefined,
+    members_count: usize = 0,
+    /// Whether the party may add a plus-one now.
+    can_add_plus_one: bool = false,
+    /// The plus-one the run adds, which no party has: its suffix is the run's own.
+    plus_one_name: []const u8 = "",
+    message: []const u8 = "",
+
+    fn listed(guest: *const Guest) []const i64 {
+        return guest.members[0..guest.members_count];
+    }
 };
 
+/// The run's own email, plus-one name and message, each with a random suffix no guest has.
+const RunTexts = struct {
+    email: [64]u8 = undefined,
+    name: [32]u8 = undefined,
+    message: [32]u8 = undefined,
+
+    fn fill(texts: *RunTexts, io: std.Io, guest: *Guest) !void {
+        var random: [4]u8 = undefined;
+        io.random(&random);
+        const suffix = std.mem.readInt(u32, &random, .little);
+        guest.email = try std.fmt.bufPrint(&texts.email, "smoke-{x:0>8}@example.com", .{suffix});
+        guest.plus_one_name = try std.fmt.bufPrint(&texts.name, "Smoke {x:0>8}", .{suffix});
+        guest.message = try std.fmt.bufPrint(&texts.message, "smoke {x:0>8}", .{suffix});
+    }
+};
+
+/// A guest whose round is open and has not closed, so the run can answer for the party.
 const guest_sql =
-    \\select g.id, g.invite_token from guests g
+    \\select g.id, g.party_id, g.invite_token,
+    \\  p.max_plus_ones > (select count(*) from guests o where o.party_id = p.id and o.is_plus_one)
+    \\from guests g
     \\join parties p on p.id = g.party_id
     \\join invite_rounds r on r.id = p.round_id
     \\where g.invite_token is not null and g.email is null
     \\  and r.opens_at <= (now() at time zone 'utc')
+    \\  and (r.rsvp_closes_at is null or r.rsvp_closes_at > (now() at time zone 'utc'))
     \\order by g.id limit 1
 ;
 
 fn findGuest(conn: *pg.Conn, guest: *Guest) !bool {
-    var row = (try conn.row(guest_sql, .{})) orelse return false;
-    defer row.deinit() catch |err| std.log.err("smoke: row: {t}", .{err});
-    guest.id = try row.get(i64, 0);
-    const text = try row.get([]const u8, 1);
-    assert(text.len == guest.token.len);
-    @memcpy(&guest.token, text);
+    {
+        var row = (try conn.row(guest_sql, .{})) orelse return false;
+        defer row.deinit() catch |err| std.log.err("smoke: row: {t}", .{err});
+        guest.id = try row.get(i64, 0);
+        guest.party_id = try row.get(i64, 1);
+        const text = try row.get([]const u8, 2);
+        assert(text.len == guest.token.len);
+        @memcpy(&guest.token, text);
+        guest.can_add_plus_one = try row.get(bool, 3);
+    }
+    var result = try conn.query(
+        "select id from guests where party_id = $1 and not is_plus_one order by id",
+        .{guest.party_id},
+    );
+    defer result.deinit();
+    guest.members_count = 0;
+    while (try result.next()) |row| {
+        if (guest.members_count == guest.members.len) return error.PartyTooLarge;
+        guest.members[guest.members_count] = try row.get(i64, 0);
+        guest.members_count += 1;
+    }
     return true;
+}
+
+/// Copies what the run changes in the party into temporary tables of this connection, which
+/// `restoreBody` puts back from: each listed guest's answers, the message and when the party
+/// last answered, and which plus-ones it has.
+fn keepParty(conn: *pg.Conn, guest: *const Guest) !void {
+    var sql_buffer: [512]u8 = undefined;
+    // `create table as` takes no parameters; the id is a number the database gave.
+    const sql = try std.fmt.bufPrint(&sql_buffer,
+        \\create temporary table smoke_members as
+        \\  select id, rsvp, dietary from guests where party_id = {[id]d} and not is_plus_one;
+        \\create temporary table smoke_party as
+        \\  select id, message, rsvp_updated_at from parties where id = {[id]d};
+        \\create temporary table smoke_plus_ones as
+        \\  select id from guests where party_id = {[id]d} and is_plus_one;
+    , .{ .id = guest.party_id });
+    _ = try conn.exec(sql, .{});
 }
 
 /// Puts the guest back: no email, and nothing the run made. No parameters but literals the
@@ -149,6 +218,18 @@ fn restoreGuest(conn: *pg.Conn, guest: *const Guest, w: *std.Io.Writer) !void {
 }
 
 fn restoreBody(conn: *pg.Conn, guest: *const Guest) !void {
+    _ = try conn.exec(
+        \\update guests g set rsvp = s.rsvp, dietary = s.dietary
+        \\from smoke_members s where g.id = s.id
+    , .{});
+    _ = try conn.exec(
+        \\update parties p set message = s.message, rsvp_updated_at = s.rsvp_updated_at
+        \\from smoke_party s where p.id = s.id
+    , .{});
+    _ = try conn.exec(
+        \\delete from guests
+        \\where party_id = $1 and is_plus_one and id not in (select id from smoke_plus_ones)
+    , .{guest.party_id});
     _ = try conn.exec("delete from email_outbox where to_email = $1", .{guest.email});
     _ = try conn.exec("delete from login_codes where guest_id = $1", .{guest.id});
     _ = try conn.exec("delete from sessions where guest_id = $1", .{guest.id});
@@ -290,9 +371,9 @@ const Smoke = struct {
             .body = code_form,
         });
         try expect(response.status == 303);
-        // `/rsvp` arrives with package 4; until then the redirect is checked, not followed.
         try expect(std.mem.eql(u8, response.header("location") orelse "", "/rsvp"));
         try response.cookie(&smoke.second_cookie);
+        try smoke.answer();
 
         smoke.step = "the code's session signing in, and the first cookie's not";
         response = try smoke.send(.{
@@ -324,9 +405,107 @@ const Smoke = struct {
         try expect(response.status == 200 and !response.has("You're on the list"));
 
         smoke.step = "the flow";
-        try smoke.w.writeAll("smoke: link, email, home, calendar, code, sign-in and sign-out " ++
-            "pass\n");
+        try smoke.w.writeAll("smoke: link, email, home, calendar, code, RSVP, sign-in and " ++
+            "sign-out pass\n");
         return true;
+    }
+
+    /// The redirect after the code, followed: the party's page, an RSVP for every listed
+    /// guest with a message, and a plus-one added and removed when the party's limit allows one.
+    fn answer(smoke: *Smoke) !void {
+        const guest = smoke.guest;
+        smoke.step = "following the redirect to the party's page";
+        var response = try smoke.send(.{
+            .method = "GET",
+            .path = "/rsvp",
+            .cookie = &smoke.second_cookie,
+        });
+        try expect(response.status == 200 and response.has("action=\"/rsvp\""));
+
+        smoke.step = "saving an RSVP for the party";
+        var form_buffer: [request_bytes_max]u8 = undefined;
+        var form: std.Io.Writer = .fixed(&form_buffer);
+        for (guest.listed()) |id| {
+            try form.print("attendance-{d}=yes&dietary-{d}=vegetarian&", .{ id, id });
+        }
+        try form.writeAll("message=");
+        for (guest.message) |byte| try form.writeByte(if (byte == ' ') '+' else byte);
+        response = try smoke.send(.{
+            .method = "POST",
+            .path = "/rsvp",
+            .body = form.buffered(),
+            .cookie = &smoke.second_cookie,
+        });
+        try expect(response.status == 303);
+        try expect(std.mem.eql(u8, response.header("location") orelse "", "/rsvp"));
+
+        smoke.step = "seeing the saved RSVP on the party's page";
+        response = try smoke.send(.{
+            .method = "GET",
+            .path = "/rsvp",
+            .cookie = &smoke.second_cookie,
+        });
+        try expect(response.status == 200 and response.has(guest.message));
+        for (guest.listed()) |id| {
+            var checked_buffer: [64]u8 = undefined;
+            const checked = try std.fmt.bufPrint(
+                &checked_buffer,
+                "name=\"attendance-{d}\" value=\"yes\" checked>",
+                .{id},
+            );
+            try expect(response.has(checked));
+        }
+        if (!guest.can_add_plus_one) {
+            try smoke.w.writeAll("smoke: the party may add no plus-one; skipping that step\n");
+            return;
+        }
+        try smoke.addAndRemovePlusOne();
+    }
+
+    fn addAndRemovePlusOne(smoke: *Smoke) !void {
+        const guest = smoke.guest;
+        smoke.step = "adding a plus-one";
+        var form_buffer: [64]u8 = undefined;
+        var form: std.Io.Writer = .fixed(&form_buffer);
+        try form.writeAll("name=");
+        for (guest.plus_one_name) |byte| try form.writeByte(if (byte == ' ') '+' else byte);
+        try form.writeAll("&dietary=none");
+        var response = try smoke.send(.{
+            .method = "POST",
+            .path = "/party/plus-ones",
+            .body = form.buffered(),
+            .cookie = &smoke.second_cookie,
+        });
+        try expect(response.status == 303);
+        response = try smoke.send(.{
+            .method = "GET",
+            .path = "/rsvp",
+            .cookie = &smoke.second_cookie,
+        });
+        try expect(response.status == 200 and response.has(guest.plus_one_name));
+
+        smoke.step = "removing the plus-one";
+        const id = id: {
+            var row = (try smoke.conn.row(
+                \\select id from guests where party_id = $1 and is_plus_one and name = $2
+            , .{ guest.party_id, guest.plus_one_name })) orelse return error.PlusOneNotAdded;
+            defer row.deinit() catch |err| std.log.err("smoke: row: {t}", .{err});
+            break :id try row.get(i64, 0);
+        };
+        var path_buffer: [64]u8 = undefined;
+        response = try smoke.send(.{
+            .method = "POST",
+            .path = try std.fmt.bufPrint(&path_buffer, "/party/plus-ones/{d}/remove", .{id}),
+            .body = "",
+            .cookie = &smoke.second_cookie,
+        });
+        try expect(response.status == 303);
+        response = try smoke.send(.{
+            .method = "GET",
+            .path = "/rsvp",
+            .cookie = &smoke.second_cookie,
+        });
+        try expect(response.status == 200 and !response.has(guest.plus_one_name));
     }
 
     fn waitForServer(smoke: *Smoke) !void {
@@ -469,6 +648,8 @@ fn checkLog(context: Context, smoke: *const Smoke) !bool {
         &smoke.code,
         &smoke.first_cookie,
         &smoke.second_cookie,
+        smoke.guest.message,
+        smoke.guest.plus_one_name,
     };
     for (secrets) |secret| {
         if (std.mem.indexOf(u8, log, secret) == null) continue;
@@ -479,6 +660,8 @@ fn checkLog(context: Context, smoke: *const Smoke) !bool {
         try context.w.print("smoke: {s} has no line for the code's request\n", .{log_path});
         return false;
     }
-    try context.w.print("smoke: {s} holds no token, email, code or cookie\n", .{log_path});
+    try context.w.print("smoke: {s} holds no token, email, code, cookie, message or name\n", .{
+        log_path,
+    });
     return true;
 }

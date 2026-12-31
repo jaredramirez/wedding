@@ -24,6 +24,30 @@ pub const Raw = struct {
     }
 };
 
+/// A form field's id: a fixed prefix from the source, such as `email-`, and for a field that
+/// repeats per guest, the guest's id after it. Its error's id is the same with `-error`.
+pub const FieldId = struct {
+    prefix: []const u8,
+    number: ?i64 = null,
+
+    pub fn format(id: FieldId, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(id.prefix);
+        if (id.number) |number| try w.print("{d}", .{number});
+    }
+};
+
+/// On a field with an error, `aria-invalid` and `aria-describedby` naming the error's id, so a
+/// screen reader reads the error with the field. Nothing on a field without one.
+pub const Invalid = struct {
+    field: FieldId,
+    on: bool,
+
+    pub fn format(invalid: Invalid, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (!invalid.on) return;
+        try w.print(" aria-invalid=\"true\" aria-describedby=\"{f}-error\"", .{invalid.field});
+    }
+};
+
 /// The longest replacement `escape` writes for one input byte, `&quot;`.
 pub const escape_expansion_max = 6;
 

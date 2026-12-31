@@ -245,7 +245,7 @@ pub fn codeState(conn: *pg.Conn, email: EmailAddress, intent: Intent) !login.Cod
 
 const session_sql =
     \\select s.id, s.guest_id, s.verified, s.expires_at, s.revoked_at is not null,
-    \\  s.last_seen_at, r.opens_at, r.rsvp_closes_at
+    \\  s.last_seen_at, g.party_id, r.opens_at, r.rsvp_closes_at
     \\from sessions s
     \\join guests g on g.id = s.guest_id
     \\join parties p on p.id = g.party_id
@@ -265,7 +265,8 @@ pub fn session(conn: *pg.Conn, session_token: token.SessionToken) !?login.Sessio
         .expires_at = try timestamp(found.row, 3),
         .revoked = try found.get(bool, 4),
         .last_seen_at = try timestamp(found.row, 5),
-        .round = try round(found.row, 6),
+        .party = try id(state.PartyId, found.row, 6),
+        .round = try round(found.row, 7),
     };
     try found.deinit();
     return result;
@@ -324,6 +325,23 @@ pub fn party(
     };
     loaded.assertValid();
     return loaded;
+}
+
+const party_message_sql = "select message from parties where id = $1";
+
+/// The party's message to the couple, copied into `scratch`, for the RSVP page. No decision
+/// reads it, so it takes no `Intent` and locks nothing. Null when no party has the id.
+pub fn partyMessage(
+    conn: *pg.Conn,
+    scratch: std.mem.Allocator,
+    party_id: state.PartyId,
+) !?[]const u8 {
+    var found = (try conn.row(party_message_sql, .{key(party_id)})) orelse return null;
+    errdefer finish(found.result);
+    const message = try scratch.dupe(u8, try found.get([]const u8, 0));
+    check.assertMessage(message);
+    try found.deinit();
+    return message;
 }
 
 fn member(scratch: std.mem.Allocator, row: pg.Row) !state.Member {

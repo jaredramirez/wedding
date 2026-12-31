@@ -139,7 +139,9 @@ test "the landing page shows the all-day date as plain text and both calendar li
     try expectHas(page, "<a href=\"/save-the-date.ics\">");
     try expectHas(page, "<a href=\"" ++ core.ics.google_calendar_prefix ++ "&amp;text=");
     try expectHas(page, "<section id=\"account\" aria-live=\"polite\">\n<h2>You're on the list");
-    try std.testing.expect(std.mem.endsWith(u8, page, "</section>\n</main>\n</body>\n</html>\n"));
+    try std.testing.expect(std.mem.endsWith(u8, page, "</section>\n</main>\n" ++
+        "<p id=\"request-error\" class=\"error request-error\" role=\"alert\"></p>\n" ++
+        "</body>\n</html>\n"));
 }
 
 test "a timed event's start goes through local-time, with the event-zone date inside" {

@@ -6,6 +6,7 @@ pub const html = @import("html.zig");
 pub const layout = @import("layout.zig");
 pub const landing = @import("landing.zig");
 pub const auth = @import("auth.zig");
+pub const rsvp = @import("rsvp.zig");
 pub const email = @import("email.zig");
 
 test {
@@ -13,5 +14,6 @@ test {
     _ = layout;
     _ = landing;
     _ = auth;
+    _ = rsvp;
     _ = email;
 }

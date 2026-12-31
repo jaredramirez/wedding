@@ -14,6 +14,7 @@ const views = @import("views");
 const db = @import("db");
 const Config = @import("config").Config;
 const ScratchPool = @import("main.zig").ScratchPool;
+const htmx = @import("htmx.zig");
 
 const limits = core.limits;
 const login = core.login;
@@ -65,8 +66,10 @@ pub const App = struct {
             .scratch = lease.scratch,
             .client_ip = core.client_ip.fromForwardedFor(lastForwardedFor(req)),
         };
-        const failure = run(&context);
+        const ran = run(&context);
+        const failure = if (ran == null) clearRequestError(req, res) else ran;
         if (failure) |err| fail(&context, err);
+        noStore(res);
         app.logRequest(.{
             .method = @tagName(req.method),
             .pattern = route.pattern,
@@ -82,6 +85,7 @@ pub const App = struct {
         const started = std.Io.Timestamp.now(app.io, .awake);
         res.header("Referrer-Policy", "same-origin");
         renderNotFound(app, res) catch |err| failResponse(res, err);
+        noStore(res);
         app.logRequest(.{
             .method = @tagName(req.method),
             .pattern = "(no route)",
@@ -204,14 +208,14 @@ fn run(context: *RequestContext) ?anyerror {
     if (!core.time.isInRange(context.now)) return error.ClockOutOfRange;
     // http.zig drops headers past the table's size without a word, so a request that filled it
     // may have lost the `X-Forwarded-For` Caddy appended, and would count under `unknown`.
-    if (headersFull(context.req)) return tooManyHeaders(context.res);
+    if (headersFull(context.req)) return tooManyHeaders(context.req, context.res);
     if (context.client_ip.isUnknown()) app.warnProxy();
     if (!isSafe(context.req.method)) {
         const allowed = core.origin.allows(.{
             .base_url = app.config.base_url,
             .origin = context.req.header("origin"),
         });
-        if (!allowed) return forbidden(context.res);
+        if (!allowed) return forbidden(context.req, context.res);
     }
     switch (context.route.needs) {
         .nothing => {
@@ -242,11 +246,66 @@ fn headersFull(req: *const httpz.Request) bool {
     return req.headers.len == req.headers.keys.len;
 }
 
-fn tooManyHeaders(res: *httpz.Response) ?anyerror {
-    res.status = 431;
-    res.content_type = .TEXT;
-    res.body = "Too many request headers\n";
+fn tooManyHeaders(req: *const httpz.Request, res: *httpz.Response) ?anyerror {
+    answerItself(req, res, .{
+        .status = 431,
+        .plain = "Too many request headers\n",
+        .alert = refused_alert,
+    });
     return null;
+}
+
+/// What an htmx request is told when `dispatch` answers it itself. Each holds for a change
+/// that was never made and, after a 500, for one that committed before what followed failed.
+const refused_alert = "We couldn't take that request. Reload the page to see what was saved, " ++
+    "then try again.";
+const failed_alert = "Something went wrong on our side. Reload the page to see what was saved.";
+
+/// The layout's element for `alert`, which every page has.
+pub const alert_target = "#request-error";
+
+const ItselfAnswer = struct {
+    status: u16,
+    /// The body a plain request gets.
+    plain: []const u8,
+    /// The sentence an htmx request gets, as text.
+    alert: []const u8,
+};
+
+/// An answer `dispatch` writes itself, without a handler's view. htmx 4.0.2 swaps every status
+/// but 204 and 304 into the form's target, which would replace the form and what was typed, so
+/// an htmx request's answer goes into the layout's alert element instead. htmx reads
+/// `HX-Retarget` and `HX-Reswap` on an error status too.
+fn answerItself(req: *const httpz.Request, res: *httpz.Response, answer: ItselfAnswer) void {
+    res.status = answer.status;
+    res.content_type = .TEXT;
+    switch (htmx.reply(req)) {
+        .page => res.body = answer.plain,
+        .fragment => {
+            res.header("HX-Retarget", alert_target);
+            res.header("HX-Reswap", "innerHTML");
+            res.body = answer.alert;
+        },
+    }
+}
+
+/// Ends a fragment with the page's alert emptied out of band, so the text of an earlier 500 or
+/// 403 does not stay beside the section's new answer. Done here, after the handler, so no
+/// handler can leave it out. A fragment is an htmx POST's HTML body: a GET always answers a
+/// whole page, which has its own empty alert, and an answer with no body, such as
+/// `HX-Redirect` or `HX-Refresh`, loads a page.
+fn clearRequestError(req: *const httpz.Request, res: *httpz.Response) ?anyerror {
+    if (isSafe(req.method) or htmx.reply(req) == .page) return null;
+    if (res.content_type != .HTML or res.writer().end == 0) return null;
+    views.layout.renderRequestErrorCleared(res.writer()) catch |err| return err;
+    return null;
+}
+
+/// A page or fragment holds the guest's party once signed in, so the browser keeps none of
+/// them: back after signing out must not show one. Static files and the calendar file are not
+/// HTML and keep their own caching.
+fn noStore(res: *httpz.Response) void {
+    if (res.content_type == .HTML) res.header("Cache-Control", "no-store");
 }
 
 fn isSafe(method: httpz.Method) bool {
@@ -254,10 +313,8 @@ fn isSafe(method: httpz.Method) bool {
 }
 
 /// A request that is not a GET or a HEAD, from an origin that is not ours, changes nothing.
-fn forbidden(res: *httpz.Response) ?anyerror {
-    res.status = 403;
-    res.content_type = .TEXT;
-    res.body = "Forbidden\n";
+fn forbidden(req: *const httpz.Request, res: *httpz.Response) ?anyerror {
+    answerItself(req, res, .{ .status = 403, .plain = "Forbidden\n", .alert = refused_alert });
     return null;
 }
 
@@ -281,18 +338,24 @@ fn loadSession(context: *RequestContext) !void {
 }
 
 /// The response to a request that failed, which says nothing about why.
-fn fail(context: *RequestContext, err: anyerror) void {
+fn fail(context: *RequestContext, _: anyerror) void {
     // Anything the handler set is dropped, a cookie included, since its change rolled back.
     context.res.headers.reset();
     context.res.clearWriter();
     context.res.header("Referrer-Policy", "same-origin");
-    failResponse(context.res, err);
+    answerItself(context.req, context.res, .{
+        .status = 500,
+        .plain = failed_body,
+        .alert = failed_alert,
+    });
 }
+
+const failed_body = "Internal server error\n";
 
 fn failResponse(res: *httpz.Response, _: anyerror) void {
     res.status = 500;
     res.content_type = .TEXT;
-    res.body = "Internal server error\n";
+    res.body = failed_body;
 }
 
 fn elapsedUs(io: std.Io, started: std.Io.Timestamp) i64 {
@@ -328,10 +391,16 @@ const emails_bytes = limits.emails_per_decision_max * (limits.email_text_bytes_m
     limits.email_html_bytes_max + views.landing.save_the_date_bytes_max +
     2 * limits.base_url_bytes_max + "/save-the-date.ics".len + "/".len);
 
+/// An RSVP request loads its party twice at most: with `.change` to decide, and with `.read`
+/// after the change committed, with its message, to show the party as it now is. Each load
+/// holds every guest a party may have, plus-ones included, and the message.
+const rsvp_bytes = 2 * (party_load_bytes + limits.message_bytes_max);
+
 comptime {
     // `logRequest` prints a guest id into 24 bytes: an i64 has at most 19 digits and a sign.
     assert(@typeInfo(core.state.GuestId).@"enum".tag_type == i64);
     assert(limits.request_scratch_bytes_max >= party_load_bytes + limits.message_bytes_max +
         emails_bytes);
+    assert(limits.request_scratch_bytes_max >= rsvp_bytes);
     assert(limits.handler_threads_count <= ScratchPool.slots_max);
 }

@@ -10,6 +10,7 @@ const assert = std.debug.assert;
 const actions = @import("actions.zig");
 const forms = @import("forms.zig");
 const limits = @import("limits.zig");
+const rsvp = @import("rsvp.zig");
 const state = @import("state.zig");
 const time = @import("time.zig");
 
@@ -104,8 +105,7 @@ pub fn decideUpdate(
         .round_not_open => .round_not_open,
         .round_closed => .round_closed,
     });
-    const member = party.member(guest) orelse return .refuse(.not_found);
-    if (!member.is_plus_one) return .refuse(.not_found);
+    const member = party.plusOne(guest) orelse return .refuse(.not_found);
     if (nameTaken(party, form.name, guest)) return .refuse(.name_taken);
     const same_name = std.mem.eql(u8, member.name, form.name);
     if (same_name and member.dietary == form.dietary) return .{ .outcome = .unchanged };
@@ -141,8 +141,7 @@ pub fn decideRemove(
         .round_not_open => .round_not_open,
         .round_closed => .round_closed,
     });
-    const member = party.member(guest) orelse return .refuse(.not_found);
-    if (!member.is_plus_one) return .refuse(.not_found);
+    if (party.plusOne(guest) == null) return .refuse(.not_found);
     var decision: RemoveDecision = .{ .outcome = .removed };
     decision.add(.{ .remove_plus_one = .{ .guest = guest } });
     return decision;
@@ -311,4 +310,15 @@ fn checkPlusOnes(_: void, smith: *std.testing.Smith) !void {
     if (updated.outcome.isRefusal()) try std.testing.expectEqual(0, updated.actions_count);
     const removed = decideRemove(&party, guest, actor, fuzz_now);
     if (removed.outcome.isRefusal()) try std.testing.expectEqual(0, removed.actions_count);
+    // A guest's form that did not parse is refused as the decisions refuse one that did.
+    const target: rsvp.Target = .{ .plus_one = guest };
+    if (rsvp.targetRefusal(&party, target, fuzz_now)) |refusal| {
+        try std.testing.expectEqualStrings(@tagName(refusal), @tagName(updated.outcome));
+        const as_guest = decideRemove(&party, guest, .guest, fuzz_now);
+        try std.testing.expectEqualStrings(@tagName(refusal), @tagName(as_guest.outcome));
+    }
+    if (rsvp.targetRefusal(&party, .party, fuzz_now)) |refusal| {
+        const as_guest = decideAdd(&party, &form, .guest, fuzz_now);
+        try std.testing.expectEqualStrings(@tagName(refusal), @tagName(as_guest.outcome));
+    }
 }

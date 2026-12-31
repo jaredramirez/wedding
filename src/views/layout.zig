@@ -6,6 +6,7 @@ const html = @import("html.zig");
 
 const layout_start = @embedFile("templates/layout_start.html");
 const layout_end = @embedFile("templates/layout_end.html");
+const request_error_cleared = @embedFile("templates/request_error_cleared.html");
 
 pub const View = struct {
     title: html.Html,
@@ -31,6 +32,21 @@ pub fn renderStart(w: *std.Io.Writer, view: View) std.Io.Writer.Error!void {
 
 pub fn renderEnd(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll(layout_end);
+}
+
+/// The page's alert, empty, marked for htmx to swap over the page's own out of band: a
+/// fragment ends with it, so an error from an earlier request is not left showing.
+pub fn renderRequestErrorCleared(w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.writeAll(request_error_cleared);
+}
+
+test "the cleared alert is the layout's own alert, with hx-swap-oob and nothing in it" {
+    const own = "<p id=\"request-error\" class=\"error request-error\" role=\"alert\">";
+    try std.testing.expect(std.mem.find(u8, layout_end, own ++ "</p>") != null);
+    try std.testing.expectEqualStrings(
+        own[0 .. own.len - 1] ++ " hx-swap-oob=\"true\"></p>\n",
+        request_error_cleared,
+    );
 }
 
 test "layout escapes its text and links the stylesheet and both scripts with the build id" {

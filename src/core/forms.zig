@@ -256,6 +256,55 @@ pub fn parseId(text: []const u8) ?GuestId {
     return @fromBackingInt(value);
 }
 
+/// What a refused form sent as `name`, to put back in the form: the value when the field was
+/// sent once, or null. It is not parsed, so it is anything the guest typed, except that a value
+/// which is not valid UTF-8 or holds a NUL comes back empty: the page is UTF-8, and a browser
+/// sends neither from a field a guest typed in.
+pub fn typedValue(fields: []const Field, name: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (fields) |field| {
+        if (!std.mem.eql(u8, field.name, name)) continue;
+        if (found != null) return null;
+        found = field.value;
+    }
+    const value = found orelse return null;
+    if (!std.unicode.utf8ValidateSlice(value)) return "";
+    if (std.mem.indexOfScalar(u8, value, 0) != null) return "";
+    return value;
+}
+
+/// What a refused form sent as its email, to put back in the form: `typedValue`'s, or empty
+/// when it was not sent once or is longer than any email, which its error says.
+pub fn typedEmail(fields: []const Field) []const u8 {
+    const typed = typedValue(fields, email_field) orelse return "";
+    return if (typed.len > limits.email_bytes_max) "" else typed;
+}
+
+/// The choice a refused form sent as `name`, when it was sent once and is one of `E`'s.
+pub fn typedEnum(comptime E: type, fields: []const Field, name: []const u8) ?E {
+    return enumValue(E, typedValue(fields, name) orelse return null);
+}
+
+pub const TypedAnswer = struct {
+    rsvp: ?state.Rsvp,
+    dietary: ?state.Dietary,
+};
+
+/// What a refused RSVP form chose for `guest`, so the form comes back as it was sent and the
+/// guest does not choose again.
+pub fn typedAnswer(fields: []const Field, guest: GuestId) TypedAnswer {
+    var attendance: [attendance_prefix.len + 20]u8 = undefined;
+    var dietary: [member_dietary_prefix.len + 20]u8 = undefined;
+    const id = @backingInt(guest);
+    // Each buffer holds its prefix and the 19 digits of any positive i64.
+    const attendance_name = std.fmt.bufPrint(&attendance, attendance_prefix ++ "{d}", .{id});
+    const dietary_name = std.fmt.bufPrint(&dietary, member_dietary_prefix ++ "{d}", .{id});
+    return .{
+        .rsvp = typedEnum(state.Rsvp, fields, attendance_name catch unreachable),
+        .dietary = typedEnum(state.Dietary, fields, dietary_name catch unreachable),
+    };
+}
+
 const PartialAnswer = struct {
     guest: GuestId,
     rsvp: ?state.Rsvp = null,
@@ -731,6 +780,62 @@ test "an RSVP form takes party_members_max members and refuses one more" {
     try std.testing.expectEqual(limits.party_members_max, at_limit.form.answers_count);
     const over = parseRsvp(&fields);
     try expectErrors(&.{.{ .field = .form, .problem = .too_many }}, over.errors);
+}
+
+test "a refused form gives back each value sent once, and each valid choice" {
+    const fields = [_]Field{
+        .{ .name = "attendance-7", .value = "no" },
+        .{ .name = "dietary-7", .value = "vegan" },
+        .{ .name = "attendance-12", .value = "yes" },
+        .{ .name = "attendance-12", .value = "no" },
+        .{ .name = "dietary-12", .value = "gluten_free" },
+        .{ .name = "message", .value = " too\x01long " },
+    };
+    try std.testing.expectEqual(
+        TypedAnswer{ .rsvp = .no, .dietary = null },
+        typedAnswer(&fields, @fromBackingInt(7)),
+    );
+    // Sent twice, so neither value is the one meant.
+    try std.testing.expectEqual(
+        TypedAnswer{ .rsvp = null, .dietary = .gluten_free },
+        typedAnswer(&fields, @fromBackingInt(12)),
+    );
+    try std.testing.expectEqual(
+        TypedAnswer{ .rsvp = null, .dietary = null },
+        typedAnswer(&fields, @fromBackingInt(1)),
+    );
+    try std.testing.expectEqualStrings(" too\x01long ", typedValue(&fields, "message").?);
+    try std.testing.expectEqual(null, typedValue(&fields, "attendance-12"));
+    try std.testing.expectEqual(null, typedValue(&fields, "name"));
+}
+
+test "a typed value that is not valid UTF-8 or holds a NUL comes back empty" {
+    const fields = [_]Field{
+        .{ .name = "message", .value = "\xff\xfe" },
+        .{ .name = "name", .value = "a\x00b" },
+        .{ .name = "email", .value = "caf\xc3" },
+        .{ .name = "dietary", .value = "\x00" },
+        .{ .name = "code", .value = "caf\xc3\xa9 \u{202e}" },
+    };
+    for ([_][]const u8{ "message", "name", "email" }) |name| {
+        try std.testing.expectEqualStrings("", typedValue(&fields, name).?);
+    }
+    try std.testing.expectEqual(null, typedEnum(state.Dietary, &fields, "dietary"));
+    // Valid UTF-8 comes back byte for byte, invisible characters and all.
+    try std.testing.expectEqualStrings("caf\xc3\xa9 \u{202e}", typedValue(&fields, "code").?);
+    try std.testing.expectEqualStrings("", typedEmail(&fields));
+}
+
+test "a typed email comes back unless it was sent twice or is longer than any email" {
+    const local_bytes = limits.email_bytes_max - "@b.co".len;
+    const long: []const u8 = &(@as([local_bytes]u8, @splat('a')) ++ "@b.co".*);
+    try std.testing.expectEqualStrings(long, typedEmail(&.{.{ .name = "email", .value = long }}));
+    const longer = "a" ++ long;
+    try std.testing.expectEqualStrings("", typedEmail(&.{.{ .name = "email", .value = longer }}));
+    try std.testing.expectEqualStrings("", typedEmail(&.{
+        .{ .name = "email", .value = "a@b.co" },
+        .{ .name = "email", .value = "c@d.co" },
+    }));
 }
 
 test "an RSVP form must carry the message field, and an empty one clears the message" {

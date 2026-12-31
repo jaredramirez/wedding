@@ -185,6 +185,8 @@ A handler holds no rules of its own. If it has an `if` about guests, rounds or l
 
 Every path takes its locks in one order, so no two transactions wait on each other: the import's advisory lock, then parties in id order, then guests in id order, then a guest's codes and sessions. A path may skip a step: a code request locks one guest and no party. The import alone writes guests in its file's order, which is safe because it holds every party's row first, and every path that locks more than one guest locks their party before them. A transaction that writes a session row without holding its guest's row, as a logout and `mark_session_seen` do, takes no other row lock, which is why `mark_session_seen` is applied in a short transaction of its own and never in one that loads a party. A transaction that holds the guest's row may write sessions and then codes: `unlink-email` revokes sessions and then ends codes, and a code entry revokes sessions and then inserts one. Rounds come last: the seed in `wedding dev-db` locks its first round after it has written every party and guest, which is safe because the round command, the only other path that locks a round, locks only its round. A foreign key check on a round takes a key-share lock, which a round's `for no key update` does not block. `db/load.zig` lists each loader's locks, and `db/apply.zig` shows, for each statement that must change one row, which lock keeps it there.
 
+A loader that locks a row and joins another table in the same statement reads the joined row as it was before it waited. The party loader locks `parties` and joins `invite_rounds` in one statement, so a party whose `round_id` changes while a request waits on its row is not found, and that request answers 500 once and changes nothing. Likewise a guest moved to another party while a request waits on the guest's row gets the 404 once. Nothing changes either column while the server runs until the operator commands exist. Package 5, which adds them, must fix it by locking the row in a statement of its own and reading the party and its round in the next.
+
 ### Actions as data
 
 Zig has no effect system. The nearest thing is `std.Io`, an interface that a test could replace, but the standard library ships only the real implementation and one that fails every call, and pg.zig has no fake connection. So this design gets the useful part of an effect system another way: every change is a value. `core/actions.zig` defines them as one tagged union: set an email, create a session, revoke unverified sessions, queue an email, set an RSVP, add or remove a plus-one, create a party or guest, set a round's dates, and so on.
@@ -444,6 +446,7 @@ The landing page has a sign-in form for returning guests.
 - Codes are six digits derived from `io.randomSecure` bytes. A code lasts 10 minutes and allows 5 wrong attempts: once 5 are recorded, even by guesses that arrived together, the code is refused. Compare hashes in constant time.
 - `dispatch` rejects any request that is not GET or HEAD unless its `Origin` header equals `BASE_URL`, which is an origin, including requests with no `Origin`. There are no CSRF tokens. Tests and the smoke test must send `Origin`.
 - Every response the app writes carries `Referrer-Policy: same-origin`, so a link that leaves the site never carries an invite link with it. The exception is a request http.zig cannot parse, such as one with a body over `request_body_bytes_max` (413) or a header block over its buffer (431): http.zig answers it from the socket before any route runs, with no way for the app to add a header or a log line. Those responses are a line of plain text with no links, so the policy has nothing to protect in them. Do not use `no-referrer`: browsers then send `Origin: null` on form posts, which the origin check rejects.
+- Every HTML response, page or fragment, success or error, carries `Cache-Control: no-store`, so pressing back after signing out does not show the party from the browser's cache. Static files and the calendar file are not HTML and keep their own caching.
 
 ### Rate limits
 
@@ -479,7 +482,7 @@ Any signed-in member can edit the whole party, so one parent can answer for the 
 - Each listed member's attendance and dietary need: none, gluten-free or vegetarian.
 - The party's plus-ones, up to its limit.
 - The party's message to the couple. Anything the three dietary choices do not cover, such as an allergy, goes here.
-- An email for a listed member who has none, so that person can sign in themselves. Adding an email sends nothing to it. Any member can correct an email until a code has been accepted for it; after that it is fixed. Correcting it ends that guest's outstanding codes. Email addresses are ASCII only: `core/email_address.zig` refuses others with a field error, because Postgres's `lower()` lowercases non-ASCII letters and the column's check could then refuse an address core accepted. An address is `local@domain`, at most 254 bytes. The local part is at most 64 bytes of the characters RFC 5322 allows unquoted, with no dot at its start or end and no two dots together. The domain is two or more labels separated by dots, each of letters, digits and hyphens, none empty or starting or ending with a hyphen, and the last all letters or, for an internationalised top-level domain in its ASCII form, starting `xn--`, as in `user@example.xn--p1ai`. So `a..b@x.co`, `a@-b.com` and `a@1.2` are refused.
+- An email for a listed member who has none, so that person can sign in themselves. Adding an email sends nothing to it. Any member can correct an email until a code has been accepted for it; after that it is fixed, and every address sent for that member gets the same refusal, the fixed one included, so the page, which hides a fixed address, never confirms a guess at it. Correcting it ends that guest's outstanding codes. Email addresses are ASCII only: `core/email_address.zig` refuses others with a field error, because Postgres's `lower()` lowercases non-ASCII letters and the column's check could then refuse an address core accepted. An address is `local@domain`, at most 254 bytes. The local part is at most 64 bytes of the characters RFC 5322 allows unquoted, with no dot at its start or end and no two dots together. The domain is two or more labels separated by dots, each of letters, digits and hyphens, none empty or starting or ending with a hyphen, and the last all letters or, for an internationalised top-level domain in its ASCII form, starting `xn--`, as in `user@example.xn--p1ai`. So `a..b@x.co`, `a@-b.com` and `a@1.2` are refused.
 
 A save holds the whole form: an answer for every listed member, and the message field, which may be empty to clear the message. A form that leaves out a listed member is refused with an error on that member's attendance and changes nothing. A member may stay at, or go back to, pending, so one person can answer for themselves before the rest of the party knows.
 
@@ -544,11 +547,15 @@ Every `/party` route checks that the guest in the path belongs to the session's 
 - Write each form as a real form (`method="post"` and `action`) and add `hx-post`, `hx-target` and `hx-swap` on top.
 - A request with the `hx-request` header gets only the fragment that changed. Without it, the same request gets a 303 redirect on success, or the full page with errors on failure. `htmx.zig` holds the helper that decides.
 - One exception: a plain-form `POST /login` that sends a code answers 200 with the whole page holding the code form, not a 303, because no GET route shows the code form. A guest who reloads that page posts again, and the per-email limit counts the request like any other: the fourth in 15 minutes gets the 429 page, never a 500 or a code beyond the limit.
-- Status codes: 422 for a form the server refused (an invalid, unknown or taken email, a wrong, expired or used code), 409 for an invitation already set up, 429 over a rate limit, 404 for a link that works for nobody, 403 for a request from another origin, and 431 for a request whose header lines fill `request_headers_max`, which might have dropped `X-Forwarded-For`. A 404 to an htmx request carries `HX-Refresh: true`, so the browser loads the same 404 page a plain request gets.
+- Status codes: 422 for a form the server refused (an invalid, unknown or taken email, a wrong, expired or used code, an RSVP without an answer for every listed member, a plus-one over the limit or with a name the party has), 409 for an invitation already set up, 429 over a rate limit, 404 for a link that works for nobody and for a `/party` id that is not one of the session's party, a number or not, 403 for a request from another origin and for a change to a party whose round has closed, and 431 for a request whose header lines fill `request_headers_max`, which might have dropped `X-Forwarded-For`. An id that is not a positive number as `std.fmt` prints it, such as `abc`, `0`, `01` or one of 19 digits, names no guest, so it is the 404 whatever the round's state. A 404 to an htmx request carries `HX-Refresh: true`, so the browser reloads the page it is on: for a `/party` route that is `/rsvp`, which shows the party as it is now.
+- When `dispatch` answers a request itself, with no handler's view (a 500, a 403 from another origin, or a 431), an htmx request gets one sentence of plain text with `HX-Retarget: #request-error` and `HX-Reswap: innerHTML`. htmx 4.0.2 swaps every status but 204 and 304 into the form's target, so without them the error text would replace the form and what the guest typed. `#request-error` is an empty `role="alert"` paragraph at the end of every page, after `<main>`. The stylesheet hides it while it is empty and makes it `position: sticky; bottom: 0`, so it shows at the foot of the screen and, scrolled to the end, sits below the page's last button instead of over it. The sentence tells the guest to reload to see what was saved. Every fragment then ends with the alert emptied, an empty `#request-error` with `hx-swap-oob="true"`, which htmx 4.0.2 lifts out of the response before the main swap and swaps over the page's own by its id, whatever the main swap is. `dispatch` appends it after the handler, to every htmx POST that answered with an HTML body, so no handler can leave it out. A GET always answers with the whole page, whose own alert is empty, and an answer with no body (`HX-Redirect`, `HX-Refresh`) loads a page. A 431 reaches it only when http.zig kept the `HX-Request` header, which a full header table may have dropped; otherwise it gets the plain text.
 - An invite link's claim, done with htmx, answers with `HX-Replace-Url: /`, so the token leaves the address bar as it does after the plain form's 303.
 - Each fragment has one view function, and full pages call the same functions.
 - A failed validation returns status 422 with the form and its error messages. htmx 4 swaps 4xx responses by default; add no configuration for it.
 - After a code is accepted, respond with `HX-Redirect: /rsvp`.
+- `GET /rsvp` always answers with the whole page, `HX-Request` or not, because htmx asks for a page with that header when it restores history.
+- The RSVP page has three sections, `#answers`, `#plus-ones` and `#emails`, and each form swaps the inner HTML of its own section. A change done with htmx answers 200 with that section, loaded again after the change committed, so it holds a new plus-one's own forms. A refused one answers 422 with the section holding the form as it was sent and its errors. Without htmx a change answers with a 303 to `/rsvp`, and a refusal with the whole page at 422.
+- A change from somebody not signed in, or whose round has not opened, goes to `/`: a plain form by a 303, an htmx request by a 200 with `HX-Redirect: /` and no body. A change to a party whose round has closed answers 403: a plain form with the read-only page, an htmx request with `HX-Refresh: true` and no body, so the browser loads the read-only page. Both are decided before a form that does not parse is refused, and so is a `/party` id outside the party, so such a form gets the same status a parsed one would.
 - htmx 4 differs from the version 2 most examples show: attribute inheritance is explicit (`hx-target:inherited`), events are named like `htmx:after:swap`, and extensions load by script tag with no `hx-ext`.
 
 ### Rendering HTML
@@ -577,10 +584,17 @@ pub const Html = struct {
 };
 
 // views/rsvp.zig
-const member_row = @embedFile("templates/member_row.html"); // <li>{f} <span>{f}</span></li>
+// <li><strong>{[name]f}</strong>: {[attendance]f}. Dietary needs: {[dietary]f}.</li>
+const answer_row = @embedFile("templates/answer_row.html");
 
-pub fn renderMember(w: *std.Io.Writer, view: MemberView) !void {
-    try w.print(member_row, .{ view.name, view.dietary_label });
+fn renderAnswersRead(w: *std.Io.Writer, view: Answers) std.Io.Writer.Error!void {
+    try w.writeAll(answers_list_start);
+    for (view.members) |member| try w.print(answer_row, .{
+        .name = member.name,
+        .attendance = html.Html{ .text = attendanceLabel(member.rsvp) },
+        .dietary = html.Html{ .text = dietaryLabel(member.dietary) },
+    });
+    // ...
 }
 ```
 
@@ -852,6 +866,7 @@ Fuzz targets, each with the property it checks:
 | `origin.zig` | For origins built from a scheme, a host and a port, an `Origin` is allowed exactly when its parts equal the base URL's, and a host differing only in case is refused. Every such base URL is accepted, and one with a path or its default port written out is refused. |
 | `views/html.zig` | Escaped text contains none of `<`, `>`, `"`, `'`. |
 | Each view | Rendering any view struct succeeds, and the output is the same on every call. |
+| `views/rsvp.zig` | Any party's page, open or closed, renders the same bytes on every call. A closed one holds no `<form>`. The message, escaped, is the whole content of an element with `dir="auto"`, after the `aria-invalid` and `aria-describedby` a refused message's field also carries. |
 | Each decision, and `operator.zig` | Any state and input returns an outcome. A refusal carries no actions. Each outcome type says which of its values are refusals: every value that changes nothing, except an `unchanged`, which also carries none. A wrong login code is not a refusal, because it records the attempt. |
 | `invite_text.zig` | Any template built from placeholders, braces and text, and any name, renders or is refused, and a text holds at least one link for each `{link}`. |
 | `rate_limit.zig` | Granting every allowed request, from counts at or below each limit, never takes a window past its limit, and from no earlier rows exactly 3 codes are granted. |
@@ -1002,6 +1017,9 @@ All owned by Jared. None blocks milestone 1.
 | Event content: names, time, venue | Nothing. `core/event.zig` holds placeholders and an all-day event until it is known |
 | The wording of the invitation text | The first real send; `invite_message.txt` holds a placeholder until then |
 | Visual direction and which animations to build | Package 8 |
+| Whether a section's "was saved" notice should clear when another section changes. Today it stays until its own section is swapped or the page reloads; clearing it would take an out-of-band swap (`hx-swap-oob`) in every change's answer, which htmx 4.0.2 is known to do, since every fragment already empties `#request-error` that way | Nothing |
+| Where focus goes when the button that was pressed is gone after its swap: after adding the last plus-one the party may have, and after any remove, focus falls to `<body>` | Nothing |
+| Who may set a member's email. Today a session from a claimed link, before any code, may set or correct another member's unconfirmed email. So whoever holds one link can put an address of theirs on a party-mate, sign in as that member with a code sent there, and lock the member out until `wedding unlink-email`. The narrower rule under consideration: an unverified session sets only its own guest's email | The first real send |
 
 ## Ruled out
 
