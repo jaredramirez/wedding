@@ -251,6 +251,7 @@ nix/flake.nix, flake.lock  dev shell: zig, postgresql, openssl, pkg-config, and 
 design.md                  this file
 implementing.md            the rules every implementer follows
 AGENTS.md                  build and test commands, how to operate the site, pointers to both documents
+upstream-bugs.md           bugs found in pg.zig, http.zig and Zig's standard library, none reported yet
 
 src/
   config.zig               environment variables into one Config struct, for all three binaries
