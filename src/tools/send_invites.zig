@@ -215,6 +215,7 @@ fn writeRefusal(send_run: Run, outcome: operator.SendOutcome) !void {
         }),
         .round_closed => try err.print("wedding send-invites: {s} is closed: its guests can " ++
             "no longer answer, so nobody is texted\n", .{round_name}),
+        // `send` calls this only for `.refused`, which `decide` returns for these two alone.
         .send, .skip => unreachable,
     }
 }
@@ -426,8 +427,15 @@ fn writeRecorded(
             });
             return .maybe_twice;
         },
-        // Nothing deletes a guest.
-        .not_found => unreachable,
+        // A database client deleted the guest while Messages had the text: `decide` read them
+        // without a lock, which the record takes. No run can text them again, so the run
+        // stops as for a record that failed, and a run again texts only the rest.
+        .not_found => {
+            try send_run.context.err.print("wedding send-invites: texted {s} at {s} and could " ++
+                "not record it: their row was deleted while Messages had the text; stopped. " ++
+                "A run again texts the rest\n", .{ texted.name, texted.phone.slice() });
+            return .not_recorded;
+        },
     }
 }
 

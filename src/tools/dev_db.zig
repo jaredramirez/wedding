@@ -564,6 +564,8 @@ fn openFirstRound(conn: *pg.Conn, round_name: []const u8, now: Timestamp) !void 
         .opens_at = today,
         .rsvp_closes_at = null,
     });
+    // The import in this transaction made the round, with no dates, and nobody else sees it
+    // before the commit, so today's opening is saved.
     assert(decision.outcome == .saved);
     try db.apply.applyAll(conn, decision.slice(), &.{});
 }

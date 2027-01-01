@@ -434,7 +434,8 @@ const Planner = struct {
 
     fn partyLabel(planner: *const Planner, id: state.PartyId) []const u8 {
         for (planner.current.parties) |party| if (party.id == id) return party.label;
-        // `Current` holds every guest's party.
+        // `Current` holds every guest's party: `load.importCurrent` refuses a guest whose
+        // party it did not read, as one made between its reads.
         unreachable;
     }
 
@@ -492,7 +493,9 @@ const Planner = struct {
         for (planner.current.rounds) |round| {
             if (round.id == id) return round.name;
         }
-        unreachable; // A party's round exists: `parties.round_id` references it.
+        // `load.importCurrent` refuses a party whose round it did not read, as one made
+        // between its reads, and `parties.round_id` references a round that exists.
+        unreachable;
     }
 
     fn findParty(planner: *const Planner, label: []const u8) ?*const Party {

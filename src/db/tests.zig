@@ -3153,9 +3153,11 @@ test "every check a loader makes has a stored case" {
     const reports_checks = countChecks(@embedFile("reports.zig"), marker);
     try std.testing.expectEqual(reports_checks, reports_cases.len);
     try std.testing.expectEqual(reports_checks, distinctSites(&reports_cases, "reports "));
-    // Outside `check.zig`, only `broken` and `brokenRule` call `check.invalid`, below the
-    // marker; a call anywhere else is a check the count above has to see.
-    try std.testing.expectEqual(2, std.mem.count(u8, @embedFile("load.zig"), "check.invalid("));
+    // Outside `check.zig`, only `broken`, `brokenRule` and `readChanged` call `check.invalid`,
+    // below the marker; a call anywhere else is a check the count above has to see.
+    // `readChanged`'s calls need no stored case: foreign keys keep every stored row from
+    // them, and the import's race tests in `src/tools/tests.zig` reach each.
+    try std.testing.expectEqual(3, std.mem.count(u8, @embedFile("load.zig"), "check.invalid("));
     try std.testing.expectEqual(0, std.mem.count(u8, @embedFile("reports.zig"), "check.invalid("));
 }
 

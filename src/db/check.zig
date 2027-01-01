@@ -31,9 +31,10 @@ pub const Invalid = struct {
         /// The values are each fine, and together break a rule, such as two party-mates whose
         /// names match. Which row to change is the owner's to decide.
         rule,
-        /// A change's statement found no row to change: something outside the code, such as
-        /// a hand edit, changed or deleted the row between its load and the statement.
-        /// `column` names the action.
+        /// A change's statement found no row to change, or a loader's later read did not
+        /// agree with its earlier one: something outside the code, such as a hand edit,
+        /// changed or deleted the row between the two. `column` names the action, or what
+        /// did not agree.
         missing,
     };
 

@@ -1528,6 +1528,40 @@ test "a text that cannot be recorded stops the run in one line, and a run again 
     try std.testing.expectEqual(4, try texted(harness));
 }
 
+/// Deletes Ana with a database client while Messages has her text.
+const Deleter = struct {
+    harness: *Harness,
+
+    fn run(context: *anyopaque) !void {
+        const deleter: *Deleter = @ptrCast(@alignCast(context));
+        try deleter.harness.exec("delete from guests where name = 'Ana Rivera'", .{});
+    }
+};
+
+test "a guest deleted while Messages has their text stops the run in one line naming them" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try harness.seed();
+    var deleter: Deleter = .{ .harness = harness };
+    var stub: Stub = .{ .during = .{ .context = &deleter, .run = Deleter.run } };
+    try std.testing.expect(!try sendInvites(harness, &stub, &.{ "dev", "Round 1", "--send" }));
+    try std.testing.expectEqualStrings("wedding send-invites: texted Ana Rivera at " ++
+        "+12125550101 and could not record it: their row was deleted while Messages had the " ++
+        "text; stopped. A run again texts the rest\n", harness.err.written());
+    try std.testing.expectEqual(1, stub.sent_count);
+    try std.testing.expectEqual(0, try texted(harness));
+
+    // The run stopped at Ana, and a run again texts the rest, each once.
+    stub.during = null;
+    try std.testing.expect(try sendInvites(harness, &stub, &.{ "dev", "Round 1", "--send" }));
+    var phones: [8 * 13]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "+12125550101 +12125550102 +12125550103 +12125550104 ",
+        stub.sentPhones(&phones),
+    );
+    try std.testing.expectEqual(3, try texted(harness));
+}
+
 /// A second `send-invites --send`, on a thread of its own, started during the first run's
 /// first hand-off.
 const Second = struct {
@@ -1647,6 +1681,7 @@ const TakeOver = struct {
         try second.harness.exec(
             \\select pg_terminate_backend(pid, 5000) from pg_locks
             \\where locktype = 'advisory' and classid::bigint = $1 and objid::bigint = 1
+            \\  and database = (select oid from pg_database where datname = current_database())
         , .{@as(i64, db.load.send_lock_class)});
     }
 };
@@ -2028,4 +2063,262 @@ test "a change whose row changed while it ran stops with a line that says to run
     });
     try std.testing.expectEqualStrings("wedding import: stopped: NoRowChanged; " ++
         "nothing was changed\n", line.written());
+}
+
+// A row changed between two reads of one command.
+
+const between_key: i64 = 0x7465_7374; // "test"
+
+/// A view's rows wait, at the first read of them in a session, for the advisory lock
+/// `runBetween` holds, then go on: the read's snapshot is taken by then.
+const between_gate_sql = std.fmt.comptimePrint(
+    \\create or replace function between_gate() returns boolean language plpgsql volatile as $$
+    \\begin
+    \\  if current_setting('wedding_test.gated', true) is null then
+    \\    perform set_config('wedding_test.gated', 'yes', false);
+    \\    perform pg_advisory_lock_shared({d});
+    \\    perform pg_advisory_unlock_shared({d});
+    \\  end if;
+    \\  return true;
+    \\end $$
+, .{ between_key, between_key });
+
+const between_waiting_sql = std.fmt.comptimePrint(
+    \\select count(*) from pg_locks
+    \\where locktype = 'advisory' and not granted and objid = {d}
+    \\  and database = (select oid from pg_database where datname = current_database())
+, .{between_key});
+
+/// Where a database client's edit lands: while the command's first read of `table` waits
+/// part-way. The edit names `<table>_rows` for that table's rows.
+const Between = struct { table: []const u8, edit: []const u8 };
+
+/// Runs a command with a database client's edit made and committed between its first read of
+/// `at.table` and its next statement. In the test's own database, `at.table` becomes a view of
+/// its rows, `<table>_rows`, whose first read in a session waits for a lock this holds.
+fn runBetween(harness: *Harness, at: Between, command: Command, args: []const []const u8) !bool {
+    try harness.exec(between_gate_sql, .{});
+    var buffer: [256]u8 = undefined;
+    try harness.exec(try std.fmt.bufPrint(&buffer,
+        \\alter table {0s} rename to {0s}_rows;
+        \\create view {0s} as select * from {0s}_rows where between_gate()
+    , .{at.table}), .{});
+    var editor = try harness.test_db.open();
+    defer editor.deinit();
+    _ = try editor.exec("select pg_advisory_lock($1)", .{between_key});
+    var edited: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{}, editBetween, .{ &editor, at.edit, &edited });
+    const ran = harness.run(command, args);
+    thread.join();
+    try edited;
+    return ran;
+}
+
+fn editBetween(editor: *pg.Conn, edit: []const u8, edited: *anyerror!void) void {
+    edited.* = editWhenWaiting(editor, edit);
+    _ = editor.exec("select pg_advisory_unlock($1)", .{between_key}) catch |err| {
+        edited.* = err;
+    };
+}
+
+/// Makes the edit once the command waits on the gate, or fails after 10 seconds, so a test
+/// whose command never reached it fails instead of passing untested.
+fn editWhenWaiting(editor: *pg.Conn, edit: []const u8) !void {
+    for (0..1000) |_| {
+        if (try countRows(editor, between_waiting_sql) > 0) {
+            _ = try editor.exec(edit, .{});
+            return;
+        }
+        try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.CommandNeverWaited;
+}
+
+test "a dry run plans from one snapshot when its party is deleted between two reads of it" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    // Deleted after `movingParty` read it by its label, before `party` reads it by its id.
+    const at: Between = .{
+        .table = "invite_rounds",
+        .edit = "delete from parties where label = 'Patel and Chen'",
+    };
+    const args = &.{ "dev", "Patel and Chen", "Wei Chen", "no" };
+    try std.testing.expect(try runBetween(harness, at, changes.setRsvp, args));
+    try expectContains(harness.out.written(), "Wei Chen's answer is pending.\n" ++
+        "Would change:\n  - set Wei Chen (guest 5)'s answer to no");
+    try std.testing.expectEqual(0, try harness.count("select count(*) from parties " ++
+        "where label = 'Patel and Chen'"));
+}
+
+test "a dry run plans from one snapshot when its guest is deleted between two reads of them" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    // Deleted after `party` read the party's guests, before `operatorGuest` reads Luis.
+    const at: Between = .{
+        .table = "guests",
+        .edit = "delete from guests_rows where name = 'Luis Rivera'",
+    };
+    const args = &.{ "dev", "Rivera household", "Luis Rivera" };
+    try std.testing.expect(try runBetween(harness, at, changes.resetInvite, args));
+    try expectContains(harness.out.written(), "Luis Rivera was texted.\nWould change:\n");
+}
+
+test "a dry run plans from one snapshot when the email's guest is deleted between two reads" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    // Deleted after `emailGuest` found Luis by his email, before `recipient` reads his name.
+    const at: Between = .{
+        .table = "guests",
+        .edit = "delete from guests_rows where name = 'Luis Rivera'",
+    };
+    const args = &.{ "dev", "luis@example.com" };
+    try std.testing.expect(try runBetween(harness, at, changes.unlinkEmail, args));
+    try expectContains(harness.out.written(), "Luis Rivera has luis@example.com.\n");
+}
+
+/// Runs `wedding import dev <sample> --apply` with `edit` committed while its read of the
+/// parties waits, and checks it stops naming `expected`, in the line `main` prints for it.
+fn expectImportStops(harness: *Harness, edit: []const u8, expected: db.check.Invalid) !void {
+    const at: Between = .{ .table = "parties", .edit = edit };
+    const args = &.{ "dev", sample, "--apply" };
+    const ran = runBetween(harness, at, import_list.run, args);
+    try std.testing.expectError(error.StoredRowInvalid, ran);
+    const found = db.check.lastInvalid();
+    try std.testing.expectEqualStrings(expected.table, found.table);
+    try std.testing.expectEqualStrings(expected.column, found.column);
+    try std.testing.expectEqual(expected.kind, found.kind);
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    try main.writeStopped(&line.writer, .{
+        .command = "import",
+        .err = error.StoredRowInvalid,
+        .applying = true,
+        .invalid = found,
+    });
+    try expectContains(line.written(), "wedding import: stopped: a change found its row " ++
+        "changed since it was loaded: ");
+    try expectContains(line.written(), "; run it again, dry run first; nothing was changed\n");
+}
+
+test "an import whose party moves to a new round between its reads stops in one line" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try harness.seed();
+    try expectImportStops(harness,
+        \\insert into invite_rounds (name) values ('Round 9');
+        \\update parties_rows set round_id = (select id from invite_rounds where name = 'Round 9')
+        \\where label = 'Dana Brooks'
+    , .{
+        .table = "parties",
+        .id = 0,
+        .column = "round_id names a round made since the rounds were read",
+        .kind = .missing,
+    });
+    // The list puts Dana Brooks in Round 2, and the import moved nothing back.
+    try std.testing.expectEqual(1, try harness.count("select count(*) from parties p " ++
+        "join invite_rounds r on r.id = p.round_id " ++
+        "where p.label = 'Dana Brooks' and r.name = 'Round 9'"));
+}
+
+test "an import that meets a guest of a party made between its reads stops in one line" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try harness.seed();
+    try expectImportStops(harness,
+        \\insert into parties_rows (label, round_id) values ('Late party', 1);
+        \\insert into guests (party_id, name, invited_by)
+        \\values ((select id from parties_rows where label = 'Late party'), 'Late Guest', 'bride')
+    , .{
+        .table = "guests",
+        .id = 0,
+        .column = "party_id names a party made since the parties were read",
+        .kind = .missing,
+    });
+}
+
+// A row a database client holds, edits and commits while an `--apply` waits for it.
+
+// A row lock's waiter waits on the holder's transaction id, a lock with no database, so the
+// waiter is found by its session's database.
+const lock_waiting_sql =
+    \\select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid
+    \\where not l.granted and a.datname = current_database()
+;
+
+/// Runs a command with `--apply` while a database client's transaction has made `edit`,
+/// committing it once the command waits for a row it holds.
+fn runAgainstHeld(
+    harness: *Harness,
+    edit: []const u8,
+    command: Command,
+    args: []const []const u8,
+) !bool {
+    var holder = try harness.test_db.open();
+    defer holder.deinit();
+    // Outside any transaction, so each look at `pg_stat_activity` is fresh: a transaction
+    // keeps the first one it took.
+    var watcher = try harness.test_db.open();
+    defer watcher.deinit();
+    try holder.begin();
+    _ = try holder.exec(edit, .{});
+    var committed: anyerror!void = {};
+    const held: Held = .{ .holder = &holder, .watcher = &watcher };
+    const thread = try std.Thread.spawn(.{}, commitWhenWaiting, .{ held, &committed });
+    const ran = harness.run(command, args);
+    thread.join();
+    try committed;
+    return ran;
+}
+
+const Held = struct { holder: *pg.Conn, watcher: *pg.Conn };
+
+/// Commits once another session waits on a lock, or rolls back after 10 seconds, so a test
+/// whose command never waited fails instead of passing untested.
+fn commitWhenWaiting(held: Held, committed: *anyerror!void) void {
+    committed.* = waitThenCommit(held);
+    if (committed.*) |_| {} else |_| db.connect.rollback(held.holder, null);
+}
+
+fn waitThenCommit(held: Held) !void {
+    for (0..1000) |_| {
+        if (try countRows(held.watcher, lock_waiting_sql) > 0) return held.holder.commit();
+        try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.CommandNeverWaited;
+}
+
+test "set-rsvp --apply waits for its party's lock, and a party deleted meanwhile is refused" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    const edit = "delete from parties where label = 'Patel and Chen'";
+    const args = &.{ "dev", "Patel and Chen", "Wei Chen", "no", "--apply" };
+    try std.testing.expect(!try runAgainstHeld(harness, edit, changes.setRsvp, args));
+    try std.testing.expectEqualStrings("wedding set-rsvp: no party is labelled Patel and " ++
+        "Chen\n", harness.err.written());
+}
+
+test "reset-invite --apply waits for its guest's lock, and a guest deleted meanwhile is refused" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    const edit = "delete from guests where name = 'Luis Rivera'";
+    const args = &.{ "dev", "Rivera household", "Luis Rivera", "--apply" };
+    try std.testing.expect(!try runAgainstHeld(harness, edit, changes.resetInvite, args));
+    try std.testing.expectEqualStrings("wedding reset-invite: Rivera household lists nobody " ++
+        "named Luis Rivera\n", harness.err.written());
+}
+
+test "unlink-email --apply waits for its guest's lock, and a guest deleted meanwhile is refused" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try seedAnswers(harness);
+    const edit = "delete from guests where name = 'Luis Rivera'";
+    const args = &.{ "dev", "luis@example.com", "--apply" };
+    try std.testing.expect(!try runAgainstHeld(harness, edit, changes.unlinkEmail, args));
+    try std.testing.expectEqualStrings("wedding unlink-email: no guest has the email " ++
+        "luis@example.com\n", harness.err.written());
 }

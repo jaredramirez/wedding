@@ -171,6 +171,7 @@ fn findGuest(conn: *pg.Conn, guest: *Guest) !bool {
         guest.id = try row.get(i64, 0);
         guest.party_id = try row.get(i64, 1);
         const text = try row.get([]const u8, 2);
+        // `guests_invite_token_check` stores only tokens of this length.
         assert(text.len == guest.token.len);
         @memcpy(&guest.token, text);
         guest.can_add_plus_one = try row.get(bool, 3);

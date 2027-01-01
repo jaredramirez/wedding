@@ -273,6 +273,7 @@ pub fn writeUnclaimed(
             row.round_name,
             row.party_label,
             row.name,
+            // `awaitsNudge` picks only a guest with a phone, from this same row.
             row.phone.?,
             row.guest.invited_by,
         });

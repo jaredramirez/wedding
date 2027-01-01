@@ -661,8 +661,35 @@ pub fn importCurrent(
         .parties = buffers.parties[0..parties_count],
         .guests = buffers.guests[0..guests_count],
     };
+    // The three reads are three statements, each with its own snapshot, and only the parties
+    // are locked. A database client that commits between them can leave a party in a round
+    // made after the rounds were read, or a guest in a party made after the parties were
+    // read. `import_plan` looks each up among what was read, so such a row stops the import
+    // here, and nothing is changed.
+    for (result.parties) |*each| {
+        if (!hasRound(result.rounds, each.round)) return readChanged(.{
+            .table = "parties",
+            .id = key(each.id),
+        }, "round_id names a round made since the rounds were read");
+    }
+    for (result.guests) |*each| {
+        if (!hasParty(result.parties, each.party)) return readChanged(.{
+            .table = "guests",
+            .id = key(each.id),
+        }, "party_id names a party made since the parties were read");
+    }
     for (result.parties) |*each| try checkImportParty(each.id, result.guests);
     return result;
+}
+
+fn hasRound(rounds: []const import_plan.Round, round_id: state.RoundId) bool {
+    for (rounds) |each| if (each.id == round_id) return true;
+    return false;
+}
+
+fn hasParty(parties: []const import_plan.Party, party_id: state.PartyId) bool {
+    for (parties) |each| if (each.id == party_id) return true;
+    return false;
 }
 
 /// Refuses a party whose guests `party` would refuse, as `checkMembers` does, so the import
@@ -1082,6 +1109,13 @@ pub fn broken(at: At, column: []const u8) check.Error {
 
 pub const too_many_guests = "more guests than a party holds";
 pub const verified_without_email = "email_verified_at without email";
+
+/// The row, read by one statement of a loader, does not agree with what an earlier statement
+/// of it read, because a database client committed between them. No stored row alone makes
+/// it: foreign keys hold each one.
+fn readChanged(at: At, what: []const u8) check.Error {
+    return check.invalid(.{ .table = at.table, .id = at.id, .column = what, .kind = .missing });
+}
 
 /// The row, with others, breaks `rule`, though each value in it is one core accepts.
 pub fn brokenRule(at: At, rule: []const u8) check.Error {

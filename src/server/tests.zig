@@ -3128,8 +3128,11 @@ fn waitAllSent(harness: *Harness, ms: u32) !void {
 /// server's worker then sends and records the row. The first's send fails after that.
 fn killThenSecondSends(stub: *Stub, _: *const db.load.OutboxEmail) !void {
     stub.during = null;
+    // Only this test's database: test binaries run at once, and another's sessions, such
+    // as one migrating under its advisory lock, are not this test's to end.
     _ = try stub.harness.?.conn.exec("select pg_terminate_backend(pid) from pg_locks " ++
-        "where locktype = 'advisory' and granted and pid <> pg_backend_pid()", .{});
+        "where locktype = 'advisory' and granted and pid <> pg_backend_pid() " ++
+        "and database = (select oid from pg_database where datname = current_database())", .{});
     try expectNoOutboxLock(stub.harness.?);
     stub.mode = .accept;
     try std.testing.expectEqual(.again, try stub.second.?.tick());

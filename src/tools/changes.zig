@@ -365,6 +365,11 @@ fn ChangeRunner(comptime Change: type) type {
     return struct {
         /// Returns the digest of the plan as shown, or null for a refusal.
         fn dryRun(run: Run, change: *Change) anyerror!?Digest {
+            // A plan reads some rows twice, such as a party by its label and then by its id,
+            // and a dry run locks none of them, so it reads them all in one snapshot: a row a
+            // database client changes or deletes meanwhile is read as it was, as a lock holds
+            // it for `--apply`.
+            _ = try run.session.conn.exec("set transaction isolation level repeatable read", .{});
             const shown = try show(run, change, .read) orelse return null;
             const out = run.context.out;
             if (shown.planned.actions.len == 0) {
@@ -634,7 +639,11 @@ pub const MovePartyChange = struct {
         context: *const env.Context,
     ) !?Planned {
         const party = try db.load.movingParty(conn, context.scratch, change.label, intent);
-        // The party's lock is enough: no round is renamed or removed.
+        // The round is not locked, and a database client may rename it meanwhile. The update
+        // finds it by name again: when no round has the name by then, `parties.round_id`'s
+        // `not null` refuses the statement, and the command stops with the database's line
+        // and changes nothing. When the rename comes after the update found it, the party
+        // is in that round, and the line says the name the operator gave.
         const exists = try db.reports.roundExists(conn, change.round_name);
         change.decision = operator.decideMoveParty(.{
             .party = party,
@@ -719,6 +728,8 @@ pub const UnlinkEmailChange = struct {
             .unlinked => {},
         }
         const id = guest.?.id;
+        // The guest is still there: `emailGuest` locked their row for `--apply`, and a dry
+        // run reads one snapshot (`dryRun`).
         const found = (try db.reports.recipient(conn, id, &change.name_buffer)).?;
         try checkMates(conn, id);
         try context.out.print("{s} has {s}.\n", .{ found.name, change.email.slice() });
@@ -751,6 +762,7 @@ fn writeMates(conn: *pg.Conn, guest_id: state.GuestId, name: []const u8, w: *std
             name,
         });
         listed = true;
+        // `unlinkFollowUp` lists only a mate with an email, from this same row.
         try w.print("  - {s} <{s}>: ", .{ row.name, row.email.? });
         switch (status) {
             .unconfirmed => try w.writeAll("unconfirmed\n"),
@@ -814,7 +826,8 @@ fn findParty(
         });
         return false;
     };
-    // The party's row is locked, so it is still there.
+    // The party is still there: `movingParty` locked its row for `--apply`, and a dry run
+    // reads one snapshot (`dryRun`).
     found.party = (try db.load.party(conn, context.scratch, moving.id, intent)).?;
     found.label = .{.{ .id = @backingInt(moving.id), .name = at.label }};
     for (found.party.members, found.guests[0..found.party.members.len]) |member, *named| {
@@ -853,7 +866,8 @@ pub const ResetInviteChange = struct {
         const guest = try db.load.operatorGuest(conn, member.id, intent);
         change.decision = operator.decideResetInvite(guest);
         switch (change.decision.outcome) {
-            // The party's row is locked, so its listed member is still there.
+            // The listed member `party` read is still there: it locked their row for
+            // `--apply`, and a dry run reads one snapshot (`dryRun`).
             .not_found => unreachable,
             .unchanged => try context.out.print("{s} was never texted.\n", .{member.name}),
             .reset => try context.out.print("{s} was texted.\n", .{member.name}),
