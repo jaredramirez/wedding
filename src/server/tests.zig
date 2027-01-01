@@ -2708,18 +2708,26 @@ const Stub = struct {
     second: ?*mailer.Worker = null,
     /// Sends Resend refuses for the account, with 401, before it takes any.
     refusals_left: u32 = 0,
+    /// Sends Resend answers 503 to, after the refusals, before it takes any.
+    unavailable_left: u32 = 0,
+    /// Sends Resend answers 409 `concurrent_idempotent_requests` to, after the 503s.
+    busy_left: u32 = 0,
+    /// Rows Resend answers 500 to every time, for reasons of their own.
+    poison: []const i64 = &.{},
+    /// Rows Resend answers 403 to every time, as its testing domain does to other addresses.
+    sandboxed: []const i64 = &.{},
     /// A `wedding` command a `during` may start.
     command: ?*CommandRun = null,
-    calls: [64]i64 = undefined,
+    calls: [128]i64 = undefined,
     calls_count: std.atomic.Value(u32) = .init(0),
-    delivered: [64]std.atomic.Value(u32) = @splat(.init(0)),
-    answer_lost: [64]bool = @splat(false),
+    delivered: [128]std.atomic.Value(u32) = @splat(.init(0)),
+    answer_lost: [128]bool = @splat(false),
     during_status: u16 = 0,
     during_failure: ?anyerror = null,
 
     const Mode = enum {
         accept,
-        /// Resend answers 503 and takes nothing.
+        /// Resend refuses the email itself with 422, and takes nothing.
         fail,
         /// Resend takes the email and its answer is lost the first time, as in a timeout.
         lose_first_answer,
@@ -2748,11 +2756,25 @@ const Stub = struct {
             stub.refusals_left -= 1;
             return answer.rejected(401, "resend 401 validation_error", .{});
         }
-        if (stub.mode == .fail) return answer.failed("resend 503", .{});
+        if (stub.unavailable_left > 0) {
+            stub.unavailable_left -= 1;
+            return answer.rejected(503, "resend 503", .{});
+        }
+        if (stub.busy_left > 0) {
+            stub.busy_left -= 1;
+            return answer.rejectedNamed(409, core.outbox.concurrent_request_name);
+        }
+        if (std.mem.findScalar(i64, stub.poison, @intCast(id)) != null) {
+            return answer.rejected(500, "resend 500 api_error", .{});
+        }
+        if (std.mem.findScalar(i64, stub.sandboxed, @intCast(id)) != null) {
+            return answer.rejected(403, "resend 403 validation_error", .{});
+        }
+        if (stub.mode == .fail) return answer.rejected(422, "resend 422 validation_error", .{});
         _ = stub.delivered[id].cmpxchgStrong(0, 1, .monotonic, .monotonic);
         if (stub.mode == .lose_first_answer and !stub.answer_lost[id]) {
             stub.answer_lost[id] = true;
-            return answer.failed("resend: timeout", .{});
+            return answer.unanswered("resend: timeout", .{});
         }
         const provider_id = std.fmt.bufPrint(&answer.provider_id, "stub-{d}", .{id}) catch
             return answer.failed("stub: id too long", .{});
@@ -2895,7 +2917,8 @@ test "a failing row uses its 5 attempts, one per tick, and the rows behind it st
     var worker = try testWorker(harness, &stub, 100, &log);
     defer worker.deinit(gpa);
     for (0..limits.outbox_attempts_max) |_| try std.testing.expectEqual(.idle, try worker.tick());
-    try expectOutbox(harness, 1, "attempts=5 sent=false provider_id= last_error=resend 503");
+    try expectOutbox(harness, 1, "attempts=5 sent=false provider_id= " ++
+        "last_error=resend 422 validation_error");
     try expectNoOutboxLock(harness);
     try std.testing.expectEqual(.idle, try worker.tick());
     try std.testing.expectEqual(limits.outbox_attempts_max, stub.called().len);
@@ -2904,7 +2927,7 @@ test "a failing row uses its 5 attempts, one per tick, and the rows behind it st
     try std.testing.expectEqual(1, try tickUntilIdle(&worker));
     try std.testing.expectEqualSlices(i64, &.{ 1, 1, 1, 1, 1, 2 }, stub.called());
     try std.testing.expect(std.mem.find(u8, log.written(), "id=1 kind=claim_confirmation " ++
-        "attempt=5 result=failed error=resend 503\n") != null);
+        "attempt=5 result=failed error=resend 422 validation_error\n") != null);
     try expectLogClean(log.written());
 }
 
@@ -2918,10 +2941,12 @@ test "a send Resend took whose answer was lost is sent again with its key, and d
     defer log.deinit();
     var worker = try testWorker(harness, &stub, 100, &log);
     defer worker.deinit(gpa);
-    try std.testing.expectEqual(.idle, try worker.tick());
-    try expectOutbox(harness, 1, "attempts=1 sent=false provider_id= last_error=resend: timeout");
+    // A timeout is the provider's failure: it uses no attempt, and the worker waits longer.
+    try std.testing.expectEqual(.backoff, try worker.tick());
+    try expectOutbox(harness, 1, "attempts=0 sent=false provider_id= " ++
+        "last_error=provider unavailable: resend: timeout");
     try std.testing.expectEqual(1, try tickUntilIdle(&worker));
-    try expectOutbox(harness, 1, "attempts=2 sent=true provider_id=stub-1 last_error=");
+    try expectOutbox(harness, 1, "attempts=1 sent=true provider_id=stub-1 last_error=");
     try std.testing.expectEqual(2, stub.called().len);
     try std.testing.expectEqual(1, stub.delivered[1].load(.acquire));
 }
@@ -2952,6 +2977,35 @@ test "a send whose record fails is recorded by the next tick, and not sent again
     try std.testing.expectEqual(0, try tickUntilIdle(&worker));
     try expectOutbox(harness, 1, "attempts=1 sent=true provider_id=stub-1 last_error=");
     try std.testing.expectEqual(1, stub.called().len);
+}
+
+test "a worker that dies in every send before the 503's give-back lands stops after 5" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set email = 'ana@example.com' where id = 1", .{});
+    try queue(harness, .login_code, "ana@example.com", 0);
+    var stub: Stub = .{
+        .during = lockOutbox,
+        .harness = harness,
+        .unavailable_left = limits.outbox_attempts_max + 1,
+    };
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    // Each worker's record waits past the lock timeout, and the worker is gone with its result.
+    for (1..limits.outbox_attempts_max + 1) |attempts| {
+        var worker = try testWorker(harness, &stub, 100, &log);
+        defer worker.deinit(gpa);
+        try std.testing.expectError(error.PG, worker.tick());
+        db.connect.rollback(&harness.conn, null);
+        var expected: [64]u8 = undefined;
+        const state_text = "attempts={d} sent=false provider_id= last_error=";
+        try expectOutbox(harness, 1, try std.fmt.bufPrint(&expected, state_text, .{attempts}));
+    }
+    stub.during = null;
+    var worker = try testWorker(harness, &stub, 100, &log);
+    defer worker.deinit(gpa);
+    try std.testing.expectEqual(.idle, try worker.tick());
+    try std.testing.expectEqual(limits.outbox_attempts_max, stub.called().len);
 }
 
 fn deleteRow(stub: *Stub, email: *const db.load.OutboxEmail) !void {
@@ -3176,12 +3230,14 @@ test "a refused account uses no attempt: ten ticks of 401, then each confirmatio
     defer log.deinit();
     var worker = try testWorker(harness, &stub, 100, &log);
     defer worker.deinit(gpa);
-    // Each refusal ends its tick, so the worker sleeps and does not go on to the next row.
-    for (0..10) |_| try std.testing.expectEqual(.idle, try worker.tick());
-    try std.testing.expectEqualSlices(i64, &@as([10]i64, @splat(1)), stub.called());
+    // Each refusal ends its tick, so the worker waits longer, and the rows refused go after
+    // the others, then take turns.
+    for (0..10) |_| try std.testing.expectEqual(.backoff, try worker.tick());
+    try std.testing.expectEqualSlices(i64, &.{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 1 }, stub.called());
     try expectOutbox(harness, 1, "attempts=2 sent=false provider_id= " ++
         "last_error=account refused: resend 401 validation_error");
-    try expectOutbox(harness, 2, "attempts=0 sent=false provider_id= last_error=");
+    for ([_]i64{ 2, 3 }) |id| try expectOutbox(harness, id, "attempts=0 sent=false " ++
+        "provider_id= last_error=account refused: resend 401 validation_error");
     try expectNoOutboxLock(harness);
     try std.testing.expectEqual(3, try tickUntilIdle(&worker));
     for ([_]i64{ 1, 2, 3 }) |id| {
@@ -3191,12 +3247,201 @@ test "a refused account uses no attempt: ten ticks of 401, then each confirmatio
             "provider_id=stub-{d} last_error=", .{ attempts, id }));
         try std.testing.expectEqual(1, stub.delivered[@intCast(id)].load(.acquire));
     }
-    try std.testing.expectEqual(13, stub.called().len);
-    const line = "outbox: id=1 kind=claim_confirmation result=account_refused status=401 " ++
-        "error=resend 401 validation_error reason=the provider refuses the account; " ++
-        "no attempt used\n";
+    try std.testing.expectEqualSlices(i64, &.{ 2, 3, 1 }, stub.called()[10..]);
+    const line = " kind=claim_confirmation result=account_refused " ++
+        "error=resend 401 validation_error next_try_ms=";
     try std.testing.expectEqual(10, std.mem.count(u8, log.written(), line));
+    try std.testing.expectEqual(10, std.mem.count(u8, log.written(), "reason=the provider " ++
+        "failed, not the email; no attempt used\n"));
     try expectLogClean(log.written());
+}
+
+test "twenty 503s use no attempt, the wait grows to its cap, and the first send brings it back" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set email = 'ana@example.com' where id = 1", .{});
+    for (0..3) |_| try queue(harness, .claim_confirmation, "ana@example.com", 60);
+    var stub: Stub = .{ .unavailable_left = 20 };
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    var worker = try testWorker(harness, &stub, 100, &log);
+    defer worker.deinit(gpa);
+    // The wait `run` sleeps after each tick: the test worker's idle interval, 20 ms, doubled
+    // for each failure in a row, up to the cap.
+    try std.testing.expectEqual(20, worker.backoffMs());
+    for (0..20) |failures| {
+        try std.testing.expectEqual(.backoff, try worker.tick());
+        const doubled = @as(u64, 20) << @intCast(failures + 1);
+        const expected = @min(doubled, limits.outbox_provider_wait_ms_max);
+        try std.testing.expectEqual(expected, worker.backoffMs());
+    }
+    try std.testing.expectEqual(limits.outbox_provider_wait_ms_max, worker.backoffMs());
+    // Each row is tried once, then the oldest; none used an attempt.
+    for ([_]i64{ 1, 2, 3 }) |id| try expectOutbox(harness, id, "attempts=0 sent=false " ++
+        "provider_id= last_error=provider unavailable: resend 503");
+    try std.testing.expectEqual(3, try tickUntilIdle(&worker));
+    try std.testing.expectEqual(20, worker.backoffMs());
+    for ([_]i64{ 1, 2, 3 }) |id| {
+        var expected: [64]u8 = undefined;
+        try expectOutbox(harness, id, try std.fmt.bufPrint(&expected, "attempts=1 sent=true " ++
+            "provider_id=stub-{d} last_error=", .{id}));
+        try std.testing.expectEqual(1, stub.delivered[@intCast(id)].load(.acquire));
+    }
+    try std.testing.expectEqual(23, stub.called().len);
+    const unavailable = "result=provider_unavailable error=resend 503 next_try_ms=";
+    try std.testing.expectEqual(20, std.mem.count(u8, log.written(), unavailable));
+    try std.testing.expect(std.mem.find(u8, log.written(), "next_try_ms=60000 ") != null);
+    try expectLogClean(log.written());
+}
+
+test "a 409 for a request Resend still holds uses no attempt, and the row goes after" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set email = 'ana@example.com' where id = 1", .{});
+    try queue(harness, .claim_confirmation, "ana@example.com", 60);
+    var stub: Stub = .{ .busy_left = limits.outbox_attempts_max + 1 };
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    var worker = try testWorker(harness, &stub, 100, &log);
+    defer worker.deinit(gpa);
+    for (0..limits.outbox_attempts_max + 1) |_| {
+        try std.testing.expectEqual(.backoff, try worker.tick());
+    }
+    try expectOutbox(harness, 1, "attempts=0 sent=false provider_id= " ++
+        "last_error=provider unavailable: resend 409 concurrent_idempotent_requests");
+    try std.testing.expectEqual(1, try tickUntilIdle(&worker));
+    try expectOutbox(harness, 1, "attempts=1 sent=true provider_id=stub-1 last_error=");
+}
+
+test "rows the provider fails every time hold no row behind them, and keep their attempts" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set email = 'ana@example.com' where id = 1", .{});
+    for (0..12) |_| try queue(harness, .claim_confirmation, "ana@example.com", 60);
+    var stub: Stub = .{ .poison = &.{1}, .sandboxed = &.{2} };
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    var worker = try testWorker(harness, &stub, 100, &log);
+    defer worker.deinit(gpa);
+    for (0..40) |_| _ = try worker.tick();
+    for (3..13) |id| {
+        var expected: [64]u8 = undefined;
+        try expectOutbox(harness, @intCast(id), try std.fmt.bufPrint(&expected, "attempts=1 " ++
+            "sent=true provider_id=stub-{d} last_error=", .{id}));
+        try std.testing.expectEqual(1, stub.delivered[id].load(.acquire));
+    }
+    // Each failed once, the rows not failed went, and then the two took turns, using no attempt
+    // until they are a day old.
+    const expected_calls = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 1, 2 };
+    try std.testing.expectEqualSlices(i64, &expected_calls, stub.called()[0..16]);
+    try expectOutbox(harness, 1, "attempts=0 sent=false provider_id= " ++
+        "last_error=provider unavailable: resend 500 api_error");
+    try expectOutbox(harness, 2, "attempts=0 sent=false provider_id= " ++
+        "last_error=account refused: resend 403 validation_error");
+    try std.testing.expectEqual(limits.outbox_provider_wait_ms_max, worker.backoffMs());
+    try expectLogClean(log.written());
+}
+
+test "a batch of rows the provider fails every time hides no row behind it" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set email = 'ana@example.com' where id = 1", .{});
+    const good = 3;
+    const all = limits.outbox_batch_max + good;
+    for (0..all) |_| try queue(harness, .claim_confirmation, "ana@example.com", 60);
+    var poison: [limits.outbox_batch_max]i64 = undefined;
+    for (&poison, 1..) |*id, number| id.* = @intCast(number);
+    var stub: Stub = .{ .poison = &poison };
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    var worker = try testWorker(harness, &stub, 100, &log);
+    defer worker.deinit(gpa);
+    // Each failing row is tried once; the worker then loads the rows behind the batch they
+    // filled, since it gives the loader its list, and they go.
+    for (0..all) |_| _ = try worker.tick();
+    for (limits.outbox_batch_max + 1..all + 1) |id| {
+        try std.testing.expectEqual(1, stub.delivered[id].load(.acquire));
+    }
+    try std.testing.expectEqual(all, stub.called().len);
+}
+
+test "after an outage lists every row, one that keeps failing holds none of the rest" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set email = 'ana@example.com' where id = 1", .{});
+    for (0..6) |_| try queue(harness, .claim_confirmation, "ana@example.com", 60);
+    var stub: Stub = .{ .unavailable_left = 6, .poison = &.{1} };
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    var worker = try testWorker(harness, &stub, 100, &log);
+    defer worker.deinit(gpa);
+    for (0..7) |_| try std.testing.expectEqual(.backoff, try worker.tick());
+    // Row 1 failed last, so the rest go before it.
+    try std.testing.expectEqual(5, try tickUntilIdle(&worker));
+    const expected_calls = [_]i64{ 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6 };
+    try std.testing.expectEqualSlices(i64, &expected_calls, stub.called()[0..12]);
+    for (2..7) |id| try std.testing.expectEqual(1, stub.delivered[id].load(.acquire));
+    try expectOutbox(harness, 1, "attempts=0 sent=false provider_id= " ++
+        "last_error=provider unavailable: resend 500 api_error");
+}
+
+test "a day-old row the provider fails uses its attempts, and retry-email gives it 5 more" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set email = 'ana@example.com' where id = 1", .{});
+    const day: i32 = limits.outbox_give_back_hours_max * 3600;
+    try queue(harness, .claim_confirmation, "ana@example.com", day + 60);
+    var stub: Stub = .{ .unavailable_left = 2 * limits.outbox_attempts_max };
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    var worker = try testWorker(harness, &stub, 100, &log);
+    defer worker.deinit(gpa);
+    var command: CommandRun = undefined;
+    try command.init(harness);
+    defer command.deinit();
+    for (0..2) |_| {
+        // The worker still waits longer for each, since the provider may be down.
+        for (0..limits.outbox_attempts_max) |_| {
+            try std.testing.expectEqual(.backoff, try worker.tick());
+        }
+        try std.testing.expectEqual(.idle, try worker.tick());
+        try expectOutbox(harness, 1, "attempts=5 sent=false provider_id= last_error=resend 503");
+        try std.testing.expect(try command.retryEmail(&.{ "dev", "failed", "--apply" }));
+    }
+    try expectOutbox(harness, 1, "attempts=0 sent=false provider_id= last_error=");
+    try std.testing.expectEqual(1, try tickUntilIdle(&worker));
+    try expectOutbox(harness, 1, "attempts=1 sent=true provider_id=stub-1 last_error=");
+    try std.testing.expectEqual(2 * limits.outbox_attempts_max + 1, stub.called().len);
+    const reason = "reason=the email is a day old, so the provider's failure uses an attempt";
+    const counted = std.mem.count(u8, log.written(), reason);
+    try std.testing.expectEqual(2 * limits.outbox_attempts_max, counted);
+}
+
+test "the running worker waits as the pace says, and stop ends a long wait at once" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    _ = try harness.conn.exec("update guests set email = 'ana@example.com' where id = 1", .{});
+    try queue(harness, .claim_confirmation, "ana@example.com", 60);
+    var stub: Stub = .{ .unavailable_left = 60 };
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    var worker = try testWorker(harness, &stub, 100, &log);
+    defer worker.deinit(gpa);
+    const io = std.testing.io;
+    try worker.start();
+    errdefer worker.stop();
+    // With a 20 ms interval the tries go at about 0, 40, 120, 280, 600 and 1240 ms, and the
+    // next at 2520; unpaced, they would be some 70.
+    try io.sleep(.fromMilliseconds(1_500), .awake);
+    const before = std.Io.Timestamp.now(io, .awake);
+    worker.stop();
+    const took = before.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
+    const calls = stub.called().len;
+    if (calls < 5 or calls > 8) std.debug.print("calls: {d}\n", .{calls});
+    try std.testing.expect(calls >= 5 and calls <= 8);
+    try std.testing.expect(took < 500);
+    try expectOutbox(harness, 1, "attempts=0 sent=false provider_id= " ++
+        "last_error=provider unavailable: resend 503");
 }
 
 /// A `wedding` command run as the operator runs it, against the harness's database, with its
@@ -3282,7 +3527,8 @@ test "retry-email queues a row that failed five times, and the worker sends it o
     for (0..limits.outbox_attempts_max + 1) |_| {
         try std.testing.expectEqual(.idle, try worker.tick());
     }
-    try expectOutbox(harness, 1, "attempts=5 sent=false provider_id= last_error=resend 503");
+    try expectOutbox(harness, 1, "attempts=5 sent=false provider_id= " ++
+        "last_error=resend 422 validation_error");
     var command: CommandRun = undefined;
     try command.init(harness);
     defer command.deinit();
@@ -3291,7 +3537,8 @@ test "retry-email queues a row that failed five times, and the worker sends it o
         "queued again; the worker sends it within the daily caps.\nWould change:\n" ++
         "  - queue email 1 again: 0 attempts, its last error cleared\nDry run: nothing " ++
         "was written. Run again with --apply to apply.\n", command.out.written());
-    try expectOutbox(harness, 1, "attempts=5 sent=false provider_id= last_error=resend 503");
+    try expectOutbox(harness, 1, "attempts=5 sent=false provider_id= " ++
+        "last_error=resend 422 validation_error");
     try std.testing.expect(try command.retryEmail(&.{ "dev", "1", "--apply" }));
     try expectOutbox(harness, 1, "attempts=0 sent=false provider_id= last_error=");
     stub.mode = .accept;

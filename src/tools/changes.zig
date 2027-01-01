@@ -142,7 +142,7 @@ pub fn writeAction(w: *std.Io.Writer, action: *const Action, names: *const Names
         .mark_email_sent,
         .record_email_failure,
         .set_aside_email,
-        .record_account_refusal,
+        .record_provider_failure,
         .retry_email,
         => try writeOutboxAction(w, action),
     }
@@ -158,7 +158,7 @@ fn writeOutboxAction(w: *std.Io.Writer, action: *const Action) !void {
         .mark_email_sent,
         .record_email_failure,
         .set_aside_email,
-        .record_account_refusal,
+        .record_provider_failure,
         => |p| try w.print("{t} for email {d}", .{ action.*, @backingInt(p.email) }),
         // `writeAction` and `writeGuestAction` write the rest.
         .set_email,
@@ -262,7 +262,7 @@ fn writeGuestAction(w: *std.Io.Writer, action: *const Action, names: *const Name
         .mark_email_sent,
         .record_email_failure,
         .set_aside_email,
-        .record_account_refusal,
+        .record_provider_failure,
         .retry_email,
         => unreachable,
     }

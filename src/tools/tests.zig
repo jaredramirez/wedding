@@ -465,6 +465,12 @@ test "outbox counts today's sends and lists each unsent email with its status, s
             .attempts = 1,
             .last_error = "account refused: resend 401 validation_error",
         },
+        .{
+            .kind = .claim_confirmation,
+            .to = "failing@example.com",
+            .created_at = now.plus(-minute),
+            .last_error = "provider unavailable: resend 503",
+        },
     };
     for (rows) |row| {
         const sent_at: ?i64 = if (row.sent) now.microseconds() else null;
@@ -485,7 +491,7 @@ test "outbox counts today's sends and lists each unsent email with its status, s
     defer expected.deinit();
     const w = &expected.writer;
     try w.writeAll("Sent since 00:00 UTC, when the daily cap resets: 2, 1 of them " ++
-        "confirmations.\nUnsent: 7.\n");
+        "confirmations.\nUnsent: 8.\n");
     const statuses = [_][]const u8{
         "failing after 2 attempts; last error: Resend answered 500",
         "waiting after 0 attempts",
@@ -495,19 +501,25 @@ test "outbox counts today's sends and lists each unsent email with its status, s
         "set aside: no guest has this address now",
         "account_refused after 1 attempts; last error: account refused: resend 401 " ++
             "validation_error",
+        "provider_unavailable after 0 attempts; last error: provider unavailable: resend 503",
     };
     for (rows[2..], statuses, 3..) |row, status, id| {
         try w.print("  - #{d} {t} to {s}, queued ", .{ id, row.kind, row.to });
         try core.time.writeEventTime(w, row.created_at);
         try w.print(": {s}\n", .{status});
     }
-    // What to do about a failed row, and that a refused account needs no command.
+    // What to do about a failed row, and that a refused account or a failing provider needs no
+    // command.
     try w.writeAll("Failed rows are never tried again on their own. Once what failed is " ++
         "fixed, wedding retry-email dev <id> queues one again, and wedding retry-email dev " ++
         "failed queues every one.\nThe provider refuses the account, not the emails: a " ++
         "wrong or revoked RESEND_API_KEY (401), a sender or domain Resend has not verified " ++
         "(403), or its rate limit or quota (429). No attempt is used; each is sent once the " ++
-        "account is fixed, with no command.\n");
+        "account is fixed, with no command. One a day old uses its attempts, and then shows " ++
+        "as failed.\nThe provider is failing, not the emails: a 5xx from Resend, a timeout, " ++
+        "or no connection. No attempt is used, and the worker tries less often while it " ++
+        "lasts, once a minute at most; each is sent once Resend answers again, with no " ++
+        "command. One a day old uses its attempts, and then shows as failed.\n");
     try std.testing.expectEqualStrings(
         expected.written(),
         try harness.expectRun(reports.outbox, &.{"dev"}),

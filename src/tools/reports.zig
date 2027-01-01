@@ -377,6 +377,7 @@ pub fn writeOutbox(session: *env.Session, w: *std.Io.Writer, now: Timestamp) any
     var shown_count: u32 = 0;
     var failed_count: u32 = 0;
     var refused_count: u32 = 0;
+    var unavailable_count: u32 = 0;
     while (try rows.next()) |row| : (shown_count += 1) {
         try w.print("  - #{d} {t} to {s}, queued {f}: ", .{
             @backingInt(row.row.id),
@@ -387,6 +388,7 @@ pub fn writeOutbox(session: *env.Session, w: *std.Io.Writer, now: Timestamp) any
         const shown = core.outbox.status(row.row, now);
         failed_count += @intFromBool(shown == .failed);
         refused_count += @intFromBool(shown == .account_refused);
+        unavailable_count += @intFromBool(shown == .provider_unavailable);
         // A row set aside used no attempts on the provider, so it shows why, not a count.
         if (shown == .set_aside) {
             // The worker writes the reason when it reaches the row; until then, it is this.
@@ -408,7 +410,12 @@ pub fn writeOutbox(session: *env.Session, w: *std.Io.Writer, now: Timestamp) any
     if (refused_count > 0) try w.print("The provider refuses the account, not the emails: a " ++
         "wrong or revoked RESEND_API_KEY (401), a sender or domain Resend has not verified " ++
         "(403), or its rate limit or quota (429). No attempt is used; each is sent once the " ++
-        "account is fixed, with no command.\n", .{});
+        "account is fixed, with no command. One a day old uses its attempts, and then shows " ++
+        "as failed.\n", .{});
+    if (unavailable_count > 0) try w.writeAll("The provider is failing, not the emails: a 5xx " ++
+        "from Resend, a timeout, or no connection. No attempt is used, and the worker tries " ++
+        "less often while it lasts, once a minute at most; each is sent once Resend answers " ++
+        "again, with no command. One a day old uses its attempts, and then shows as failed.\n");
     return true;
 }
 

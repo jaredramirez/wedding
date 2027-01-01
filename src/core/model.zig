@@ -185,7 +185,7 @@ pub const Model = struct {
             .mark_email_sent => |payload| model.markEmailSent(payload),
             .record_email_failure => |payload| model.recordEmailFailure(payload),
             .set_aside_email => |payload| model.setAsideEmail(payload),
-            .record_account_refusal => |payload| model.recordAccountRefusal(payload),
+            .record_provider_failure => |payload| model.recordProviderFailure(payload),
             .retry_email => |payload| model.retryEmail(payload),
             .set_answer => |payload| model.setAnswer(payload),
             .set_party_message => |payload| model.party(
@@ -380,17 +380,17 @@ pub const Model = struct {
         found.last_error = .from(w.buffered());
     }
 
-    fn recordAccountRefusal(
+    fn recordProviderFailure(
         model: *Model,
-        payload: @FieldType(Action, "record_account_refusal"),
+        payload: @FieldType(Action, "record_provider_failure"),
     ) void {
         const found = model.outboxRow(payload.email);
         assert(found.sent_at == null);
         assert(found.attempts == payload.attempts);
         var buffer: [limits.outbox_error_bytes_max]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buffer);
-        // `account_refused_text_bytes_max` leaves room for the prefix.
-        outbox.writeAccountRefusal(&w, payload.text) catch unreachable;
+        // `provider_failure_text_bytes_max` leaves room for the prefix.
+        outbox.writeProviderFailure(&w, payload.failure, payload.text) catch unreachable;
         found.attempts -= 1;
         found.last_error = .from(w.buffered());
     }
@@ -615,36 +615,59 @@ pub const Model = struct {
         model: *const Model,
         buffers: *outbox.Buffers,
         now: Timestamp,
+        failed: []const state.OutboxId,
     ) outbox.Batch {
         var codes: std.ArrayList(outbox.Row) = .initBuffer(&buffers.login_codes);
         var confirmations: std.ArrayList(outbox.Row) = .initBuffer(&buffers.confirmations);
-        for (model.emails[0..model.emails_count], 0..) |*each, index| {
-            if (each.sent_at != null or each.attempts >= limits.outbox_attempts_max) continue;
-            const into = switch (each.kind) {
-                .login_code => if (outbox.loginCodesSince(now).before(each.created_at))
-                    &codes
-                else
-                    continue,
-                .claim_confirmation => &confirmations,
-            };
-            // Each query takes the oldest `outbox_batch_max`.
-            if (into.items.len == into.capacity) continue;
-            into.appendAssumeCapacity(.{
-                .id = idAt(state.OutboxId, index),
-                .kind = each.kind,
-                .attempts = each.attempts,
-                .sent = false,
-                .created_at = each.created_at,
-                .address_held = model.emailOwner(each.to) != null,
-                .set_aside = false,
-                .account_refused = outbox.isAccountRefused(each.last_error.slice()),
-            });
+        // As the queries order them: the rows not listed by id, then the listed ones in the
+        // list's order, each batch at most `outbox_batch_max`. The order matters only past a
+        // batch of a kind; no test here checks it, and the loader test "outboxBatch takes the
+        // rows not listed first" pins the order this copies.
+        for (0..model.emails_count) |index| {
+            const id = idAt(state.OutboxId, index);
+            if (std.mem.findScalar(state.OutboxId, failed, id) != null) continue;
+            model.batchRow(index, now, &codes, &confirmations);
+        }
+        for (failed) |id| {
+            const number = @backingInt(id);
+            if (number < 1 or number > model.emails_count) continue;
+            model.batchRow(@intCast(number - 1), now, &codes, &confirmations);
         }
         return .{
             .login_codes = codes.items,
             .confirmations = confirmations.items,
             .refused = &.{},
         };
+    }
+
+    /// Adds the row at `index` to its batch, when the query would load it and the batch has room.
+    fn batchRow(
+        model: *const Model,
+        index: usize,
+        now: Timestamp,
+        codes: *std.ArrayList(outbox.Row),
+        confirmations: *std.ArrayList(outbox.Row),
+    ) void {
+        const each = &model.emails[index];
+        if (each.sent_at != null or each.attempts >= limits.outbox_attempts_max) return;
+        const into = switch (each.kind) {
+            .login_code => if (outbox.loginCodesSince(now).before(each.created_at))
+                codes
+            else
+                return,
+            .claim_confirmation => confirmations,
+        };
+        if (into.items.len == into.capacity) return;
+        into.appendAssumeCapacity(.{
+            .id = idAt(state.OutboxId, index),
+            .kind = each.kind,
+            .attempts = each.attempts,
+            .sent = false,
+            .created_at = each.created_at,
+            .address_held = model.emailOwner(each.to) != null,
+            .set_aside = false,
+            .provider_failure = outbox.providerFailureIn(each.last_error.slice()),
+        });
     }
 
     /// The row with `id`, as `wedding retry-email` loads it, or null when there is none. The
@@ -661,7 +684,7 @@ pub const Model = struct {
             .created_at = each.created_at,
             .address_held = model.emailOwner(each.to) != null,
             .set_aside = outbox.isSetAside(each.last_error.slice()),
-            .account_refused = outbox.isAccountRefused(each.last_error.slice()),
+            .provider_failure = outbox.providerFailureIn(each.last_error.slice()),
         };
     }
 
@@ -968,6 +991,8 @@ const Run = struct {
     sessions: [limits.model_steps_max]token.SessionToken = undefined,
     sessions_count: usize = 0,
     last_email: usize = 0,
+    /// The outbox worker's memory of the provider's failures, as the worker keeps it.
+    pace: outbox.Pace = .{},
     /// What the step being taken applied, for `Generator.taken`.
     step_actions: std.ArrayList(Action) = .empty,
 
@@ -1150,12 +1175,14 @@ fn runStep(run: *Run, step: Step, params: Params) !void {
 }
 
 /// The outbox worker's tick, with the send's result chosen. `a % 4 == 0` sets the day's cap to
-/// what was sent today, so nothing more goes. `b % 4` is what came of a send: 0 accepted with
-/// an id, 1 accepted with none, 2 failed, 3 refused for the account. `c % 8 == 7` has the
-/// loader refuse the first row of the batches, as it would one holding a value core refuses.
+/// what was sent today, so nothing more goes. `b % 6` is what came of a send: 0 accepted with
+/// an id, 1 accepted with none, 2 failed for the row, 3 refused for the account, 4 a 503, 5 no
+/// answer. `c % 8 == 7` has the loader refuse the first row of the batches, as it would one
+/// holding a value core refuses.
 fn sendEmail(run: *Run, params: Params) !void {
     var buffers: outbox.Buffers = undefined;
-    var batch = test_model.outboxBatch(&buffers, run.now);
+    const listed = run.pace.listed();
+    var batch = test_model.outboxBatch(&buffers, run.now, listed);
     const loaded = if (batch.login_codes.len > 0) batch.login_codes else batch.confirmations;
     if (params.c % 8 == 7 and loaded.len > 0) {
         buffers.refused[0] = .{ .id = loaded[0].id, .column = "attempts" };
@@ -1163,7 +1190,8 @@ fn sendEmail(run: *Run, params: Params) !void {
     }
     const sent = test_model.sentToday(run.now);
     const cap: u32 = if (params.a % 4 == 0) sent.all else 100;
-    switch (outbox.next(batch, sent, .{ .daily_cap = cap, .now = run.now })) {
+    const options: outbox.Options = .{ .daily_cap = cap, .now = run.now, .listed = listed };
+    switch (outbox.next(batch, sent, options)) {
         // Below the caps, the worker waits only when no row of either batch is left.
         .wait => if (cap > sent.all) {
             try std.testing.expectEqual(0, batch.login_codes.len);
@@ -1173,14 +1201,18 @@ fn sendEmail(run: *Run, params: Params) !void {
         },
         .set_aside => |aside| run.apply(&.{outbox.setAside(aside)}),
         .send => |row| {
-            const result: outbox.Result = switch (params.b % 4) {
+            const result: outbox.Result = switch (params.b % 6) {
                 0 => .{ .accepted = "4ef9a417-02e9-4d39-ad75-9611e0fcc33c" },
                 1 => .{ .accepted = "" },
-                2 => .{ .rejected = .{ .status = 500, .text = "resend 500 api_error" } },
-                else => .{ .rejected = .{ .status = 401, .text = "resend 401 validation_error" } },
+                2 => .{ .rejected = .{ .status = 422, .text = "resend 422 validation_error" } },
+                3 => .{ .rejected = .{ .status = 401, .text = "resend 401 validation_error" } },
+                4 => .{ .rejected = .{ .status = 503, .text = "resend 503" } },
+                else => .{ .unanswered = "resend: timeout" },
             };
-            const recorded = outbox.record(row.id, row.attempts + 1, result, run.now);
+            const own = outbox.ownFailure(row, run.now);
+            const recorded = outbox.record(row.id, row.attempts + 1, result, run.now, own);
             run.apply(&.{ outbox.claim(row, run.now), recorded });
+            run.pace = run.pace.after(row.id, result);
         },
     }
 }
@@ -2160,8 +2192,13 @@ const corpus_rate_limit = sequence(.{}, &.{
     .{ .retry_email, .{ .a = 5 } },
     .{ .retry_email, .{ .a = 7 } },
     .{ .retry_email, .{ .a = 0 } },
-    // The account is refused for 7, which keeps its attempts, and then 7 fails five times.
+    // The account is refused for 7, which keeps its attempts and goes after 8, which gets a
+    // 503, then 7 no answer, each keeping its attempts. 8 is sent, so the provider is up, and 7
+    // fails five times for its own reasons.
     .{ .send_email, .{ .a = 1, .b = 3 } },
+    .{ .send_email, .{ .a = 1, .b = 4 } },
+    .{ .send_email, .{ .a = 1, .b = 5 } },
+    .{ .send_email, .{ .a = 1, .b = 0 } },
     .{ .send_email, .{ .a = 1, .b = 2 } },
     .{ .send_email, .{ .a = 1, .b = 2 } },
     .{ .send_email, .{ .a = 1, .b = 2 } },
@@ -2172,9 +2209,9 @@ const corpus_rate_limit = sequence(.{}, &.{
     .{ .retry_email, .{ .a = 6 } },
     .{ .unlink_email, .{ .a = 1 } },
     .{ .retry_email, .{ .a = 6 } },
-    // Ten minutes on, code 8 has expired.
+    // Ten minutes on, code 9 has expired.
     .{ .advance_time, .{ .a = 3 } },
-    .{ .retry_email, .{ .a = 8 } },
+    .{ .retry_email, .{ .a = 9 } },
 });
 
 const model_corpus: []const []const u8 = &.{

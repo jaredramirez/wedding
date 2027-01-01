@@ -12,13 +12,15 @@
 //! `setAside` gives the row its last attempt and a `last_error` saying why, so the worker
 //! never looks at it again and `wedding outbox` shows it as `set_aside`.
 //!
-//! Retries are not spaced, by the owner's decision: a failing row may use its attempts within
-//! seconds, on consecutive ticks, and after that it stays unsent until an operator queues it
-//! again with `wedding retry-email`, whose rule is `decideRetry`.
-//!
-//! A refusal that is the account's and not the row's, a wrong or revoked key, an unverified
-//! domain, or Resend's rate limit or quota, uses up no attempt: `record` gives back the one the
-//! claim counted, and the row is sent once the account is fixed. See `isAccountRefusal`.
+//! A failure that is the provider's and not the row's uses up no attempt, by the owner's
+//! decision of 2027-01-01: `record` gives back the one the claim counted, and the row is sent
+//! once the provider answers again. `providerFailure` says which failures those are. While
+//! the provider fails, the worker waits longer between ticks, as `Pace.waitMs` says, and the
+//! rows the provider failed go after the other due rows of their kind and take turns, so rows
+//! that fail for their own reasons cannot hold the rest: see `Pace`. A row a day old counts
+//! every try: see `ownFailure`. A row that fails for its own reasons uses its attempts, and
+//! after that it stays unsent until an operator queues it again with `wedding retry-email`,
+//! whose rule is `decideRetry`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -42,8 +44,8 @@ pub const Row = struct {
     address_held: bool,
     /// Whether `setAside` wrote the row's `last_error`.
     set_aside: bool,
-    /// Whether the last send was refused for the account, as `record` writes it.
-    account_refused: bool = false,
+    /// What failed the last send when it was the provider's, as `record` writes it.
+    provider_failure: ?ProviderFailure = null,
 };
 
 /// A row of a batch that the loader refused: one of its stored values breaks core's rules.
@@ -91,6 +93,9 @@ pub const Options = struct {
     /// `EMAIL_DAILY_CAP`.
     daily_cap: u32,
     now: Timestamp,
+    /// Rows a provider failure came from, as `Pace.listed` gives them: they go after every
+    /// other due row, and take turns in this order.
+    listed: []const state.OutboxId = &.{},
 };
 
 pub const Choice = union(enum) {
@@ -119,12 +124,19 @@ pub const Reason = union(enum) {
 pub const Result = union(enum) {
     /// The provider took the email. Its id, or empty when its answer held none.
     accepted: []const u8,
-    /// It did not, or the worker cannot tell, with no answer from the provider, as after a
-    /// timeout: what an operator reads in `last_error`, such as `resend: timeout`. Never the
-    /// address, the body or a key.
+    /// It did not, and the failure is the row's though the provider gave no answer with a
+    /// status: what an operator reads in `last_error`. Never the address, the body or a key.
+    /// The Resend client gives one when its call is canceled, and the worker one for a sender
+    /// that breaks its contract.
     failed: []const u8,
-    /// The provider answered, and not with a 2xx. `record` decides from `status` whether the
-    /// refusal is the row's or the account's.
+    /// No HTTP answer with a status came: a timeout, a refused or lost connection, a TLS
+    /// handshake or a DNS lookup that failed, an answer that is not HTTP, or a failure on this
+    /// machine, such as no memory. As for `failed`, such as `resend: timeout`, at most
+    /// `provider_failure_text_bytes_max`. A send timeout or a lost connection may follow a
+    /// request the provider took.
+    unanswered: []const u8,
+    /// The provider answered, and not with a 2xx. `record` decides from `status` and `name` whether
+    /// the refusal is the row's or the provider's.
     rejected: Rejected,
 };
 
@@ -132,8 +144,10 @@ pub const Rejected = struct {
     /// The HTTP status, 100 to 599 and not 2xx.
     status: u16,
     /// As for `failed`, such as `resend 422 validation_error`, at most
-    /// `account_refused_text_bytes_max`, so the account's prefix still fits.
+    /// `provider_failure_text_bytes_max`, so a provider failure's prefix still fits.
     text: []const u8,
+    /// Resend's error name, such as `validation_error`, or empty when the answer named none.
+    name: []const u8 = "",
 };
 
 /// The instant from which the worker counts today's sends.
@@ -152,33 +166,72 @@ pub fn confirmationsCap(daily_cap: u32) u32 {
     return daily_cap -| limits.outbox_login_code_reserve;
 }
 
-/// A refused row first, to set aside, since that sends nothing. Then the oldest live login
-/// code, or else the oldest live confirmation, within the day's caps: sent when a guest has its
-/// address, and otherwise set aside.
+/// A refused row first, to set aside, since that sends nothing. Then a login code, or else a
+/// confirmation, within the day's caps: sent when a guest has its address, and otherwise set
+/// aside. Of a kind, the oldest live row not in `options.listed` goes first, and when only
+/// listed rows of the kind are due, the first of them in `options.listed`, so listed rows take
+/// turns.
 pub fn next(batch: Batch, sent: SentToday, options: Options) Choice {
     assert(batch.login_codes.len <= limits.outbox_batch_max);
     assert(batch.confirmations.len <= limits.outbox_batch_max);
     assert(batch.refused.len <= 2 * limits.outbox_batch_max);
     assert(sent.confirmations <= sent.all);
+    assert(options.listed.len <= limits.outbox_pace_rows_max);
     if (batch.refused.len > 0) {
         const refused = batch.refused[0];
         const reason: Reason = .{ .stored_value = refused.column };
         return .{ .set_aside = .{ .id = refused.id, .reason = reason } };
     }
     if (sent.all >= options.daily_cap) return .wait;
-    if (pick(batch.login_codes, .login_code, options.now)) |choice| return choice;
-    if (sent.confirmations >= confirmationsCap(options.daily_cap)) return .wait;
-    if (pick(batch.confirmations, .claim_confirmation, options.now)) |choice| return choice;
-    return .wait;
+    const confirmations_open = sent.confirmations < confirmationsCap(options.daily_cap);
+    const now = options.now;
+    const listed = options.listed;
+    if (ofKind(batch.login_codes, .login_code, now, listed)) |row| return chosen(row, now);
+    if (!confirmations_open) return .wait;
+    const confirmation = ofKind(batch.confirmations, .claim_confirmation, now, listed);
+    return if (confirmation) |row| chosen(row, now) else .wait;
 }
 
-fn pick(rows: []const Row, kind: state.EmailKind, now: Timestamp) ?Choice {
+/// The row of `kind` to send next: the oldest live one not in `listed`, or else the first live
+/// one in `listed`, whose last provider failure is oldest.
+fn ofKind(
+    rows: []const Row,
+    kind: state.EmailKind,
+    now: Timestamp,
+    listed: []const state.OutboxId,
+) ?Row {
+    if (oldest(rows, kind, now, listed)) |row| return row;
+    // Each pass looks for one listed row, in the list's order.
+    for (listed) |id| if (live(rows, kind, now, id)) |row| return row;
+    return null;
+}
+
+/// The live row of `kind` with the smallest id in `rows` and not in `listed`.
+fn oldest(
+    rows: []const Row,
+    kind: state.EmailKind,
+    now: Timestamp,
+    listed: []const state.OutboxId,
+) ?Row {
     var found: ?Row = null;
     for (rows) |row| {
         if (row.kind != kind or !isLive(row, now)) continue;
+        if (std.mem.findScalar(state.OutboxId, listed, row.id) != null) continue;
         if (found == null or @backingInt(row.id) < @backingInt(found.?.id)) found = row;
     }
-    const row = found orelse return null;
+    return found;
+}
+
+/// The live row of `kind` in `rows` with `id`, if there is one.
+fn live(rows: []const Row, kind: state.EmailKind, now: Timestamp, id: state.OutboxId) ?Row {
+    for (rows) |row| {
+        if (row.id == id and row.kind == kind and isLive(row, now)) return row;
+    }
+    return null;
+}
+
+/// `row`, live, sent when a guest has its address, and otherwise set aside.
+fn chosen(row: Row, now: Timestamp) Choice {
     if (!row.address_held) return .{ .set_aside = .{ .id = row.id, .reason = .address_not_held } };
     assert(isDue(row, now));
     return .{ .send = row };
@@ -207,73 +260,224 @@ pub fn claim(row: Row, now: Timestamp) Action {
 }
 
 /// The action that records what came of sending the row with `id`, claimed before, which the
-/// claim left with `attempts`. A refusal of the account gives back the attempt the claim
-/// counted, while the row's `attempts` is still `attempts`; every other failure keeps it. A
-/// worker killed between the claim and the record gives nothing back, so a send that may have
-/// reached the provider always counts.
-pub fn record(id: state.OutboxId, attempts: u32, result: Result, now: Timestamp) Action {
+/// claim left with `attempts`. A failure that `providerFailure` calls the provider's gives back
+/// the attempt the claim counted, while the row's `attempts` is still `attempts`, unless
+/// `own`, as `ownFailure` says: then it is the row's own and keeps it, as every other failure
+/// does. A worker killed between the claim and the record gives nothing back, so a
+/// send that may have reached the provider always counts.
+pub fn record(
+    id: state.OutboxId,
+    attempts: u32,
+    result: Result,
+    now: Timestamp,
+    own: bool,
+) Action {
     assert(attempts >= 1 and attempts <= limits.outbox_attempts_max);
-    return switch (result) {
-        .accepted => |provider_id| accepted: {
+    const text = switch (result) {
+        .accepted => |provider_id| {
             assert(isProviderId(provider_id));
-            break :accepted .{ .mark_email_sent = .{
-                .email = id,
-                .provider_id = provider_id,
-                .at = now,
-            } };
+            return .{ .mark_email_sent = .{ .email = id, .provider_id = provider_id, .at = now } };
         },
-        .failed => |last_error| failed: {
-            assert(last_error.len > 0);
-            assert(isLastError(last_error));
-            assert(!isSetAside(last_error));
-            assert(!isAccountRefused(last_error));
-            break :failed .{ .record_email_failure = .{ .email = id, .last_error = last_error } };
+        .failed => |text| {
+            assert(text.len > 0 and isRecordedText(text, limits.outbox_error_bytes_max));
+            return .{ .record_email_failure = .{ .email = id, .last_error = text } };
         },
-        .rejected => |rejected| rejected: {
+        .unanswered => |text| text,
+        .rejected => |rejected| text: {
             assert(rejected.status >= 100 and rejected.status <= 599);
             assert(rejected.status < 200 or rejected.status >= 300);
-            assert(rejected.text.len > 0 and rejected.text.len <= account_refused_text_bytes_max);
-            assert(isLastError(rejected.text));
-            assert(!isSetAside(rejected.text) and !isAccountRefused(rejected.text));
-            if (!isAccountRefusal(rejected.status)) break :rejected .{ .record_email_failure = .{
-                .email = id,
-                .last_error = rejected.text,
-            } };
-            break :rejected .{ .record_account_refusal = .{
-                .email = id,
-                .attempts = attempts,
-                .text = rejected.text,
-            } };
+            break :text rejected.text;
+        },
+    };
+    assert(text.len > 0 and isRecordedText(text, provider_failure_text_bytes_max));
+    const failure = providerFailure(result) orelse
+        return .{ .record_email_failure = .{ .email = id, .last_error = text } };
+    if (own) return .{ .record_email_failure = .{ .email = id, .last_error = text } };
+    return .{ .record_provider_failure = .{
+        .email = id,
+        .attempts = attempts,
+        .failure = failure,
+        .text = text,
+    } };
+}
+
+/// A failure that is the provider's and not the row's, so that every row would fail the same
+/// way. Nothing the row holds caused it, so `record` gives back the attempt the claim counted.
+pub const ProviderFailure = enum {
+    /// 401, a key missing, wrong or revoked; 403, a key not active or suspended, a `from`
+    /// domain not verified, or a sender in Resend's testing mode writing to anyone but the
+    /// account's own address; 429, Resend's rate limit or its daily or monthly quota. The owner
+    /// may have to fix the account.
+    account_refused,
+    /// A 5xx, a 408, a 409 for a request with the same key still in progress, or no HTTP answer
+    /// with a status at all: a timeout, a refused or lost connection, a TLS handshake or a DNS
+    /// lookup that failed, an answer that is not HTTP, or a failure on this machine before an
+    /// answer. Nothing to fix here; the provider answers again in time.
+    provider_unavailable,
+};
+
+/// Which provider failure `result` is, or null when it is a send or the row's own failure. A
+/// 400 may be a malformed key too, but Resend names it as it names a bad field, so it stays the
+/// row's, as do 422, a 409 that names the key reused with another body, every other 4xx and 3xx,
+/// and a `failed` answer.
+pub fn providerFailure(result: Result) ?ProviderFailure {
+    return switch (result) {
+        .accepted, .failed => null,
+        .unanswered => .provider_unavailable,
+        .rejected => |rejected| switch (rejected.status) {
+            401, 403, 429 => .account_refused,
+            408, 500...599 => .provider_unavailable,
+            // Resend still holds a request with this key, as after a timeout: the next try gets
+            // its answer.
+            409 => if (std.mem.eql(u8, rejected.name, concurrent_request_name))
+                .provider_unavailable
+            else
+                null,
+            else => null,
         },
     };
 }
 
-/// Whether a provider's answer with `status` refuses the account rather than the row, so every
-/// row would fail the same way: 401, a key missing, wrong or revoked; 403, a key not active or
-/// suspended, a `from` domain not verified, or a sender in Resend's testing mode writing to
-/// anyone but the account's own address; 429, Resend's rate limit or its daily or monthly
-/// quota. Nothing was sent, so the attempt is given back and the tick ends. A 400 may be a
-/// malformed key too, and Resend names it as it names a bad field, so it stays the row's.
-pub fn isAccountRefusal(http_status: u16) bool {
-    return http_status == 401 or http_status == 403 or http_status == 429;
+/// Resend's error name for a 409 to a request whose `Idempotency-Key` another request still holds.
+pub const concurrent_request_name = "concurrent_idempotent_requests";
+
+/// What `last_error` of a row whose last send a provider failure ended starts with.
+pub fn providerFailurePrefix(failure: ProviderFailure) []const u8 {
+    return switch (failure) {
+        .account_refused => "account refused: ",
+        .provider_unavailable => "provider unavailable: ",
+    };
 }
 
-/// What `last_error` of a row whose last send was refused for the account starts with.
-pub const account_refused_prefix = "account refused: ";
+/// Bytes of a provider failure's text, so the longest prefix and it fit `last_error`.
+pub const provider_failure_text_bytes_max = limits.outbox_error_bytes_max -
+    "provider unavailable: ".len;
 
-/// Bytes of a `Rejected.text`, so the prefix and it fit `last_error`.
-pub const account_refused_text_bytes_max = limits.outbox_error_bytes_max -
-    account_refused_prefix.len;
-
-/// The `last_error` of a row whose send was refused for the account with `text`.
-pub fn writeAccountRefusal(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    assert(text.len <= account_refused_text_bytes_max);
-    try w.print("{s}{s}", .{ account_refused_prefix, text });
+/// The `last_error` of a row whose send `failure` ended with `text`.
+pub fn writeProviderFailure(
+    w: *std.Io.Writer,
+    failure: ProviderFailure,
+    text: []const u8,
+) std.Io.Writer.Error!void {
+    assert(text.len <= provider_failure_text_bytes_max);
+    try w.print("{s}{s}", .{ providerFailurePrefix(failure), text });
 }
 
-/// Whether `last_error` says the row's last send was refused for the account.
-pub fn isAccountRefused(last_error: []const u8) bool {
-    return std.mem.startsWith(u8, last_error, account_refused_prefix);
+/// Which provider failure `last_error` says ended the row's last send, if any.
+pub fn providerFailureIn(last_error: []const u8) ?ProviderFailure {
+    inline for (comptime std.enums.values(ProviderFailure)) |failure| {
+        if (std.mem.startsWith(u8, last_error, providerFailurePrefix(failure))) return failure;
+    }
+    return null;
+}
+
+/// Text a send's result may hold: at most `bytes_max`, as `last_error` holds it, and never
+/// read back as a set-aside reason or a provider failure.
+pub fn isRecordedText(text: []const u8, bytes_max: usize) bool {
+    return text.len <= bytes_max and isLastError(text) and !isSetAside(text) and
+        providerFailureIn(text) == null;
+}
+
+/// What the worker remembers between ticks about the provider's failures, in memory only: a
+/// restart starts again from `.{}`, at the idle interval, with no row listed, and costs each
+/// row the provider is failing one more send whose attempt is given back. Core decides from
+/// it; the worker only carries it.
+///
+/// It gives one guarantee: no row can hold another of its kind, because of a kind a row that
+/// has not failed goes before every row that has, and rows that have failed take turns. Each
+/// row a provider failure came from goes to the end of `failed`, and leaves it when the
+/// provider takes it. Of each kind, `next` sends the due rows not on it first, and when only
+/// listed rows of the kind are due, the one whose last failure is oldest. Login codes still go
+/// before every confirmation, since a guest waits for one: a code that always fails holds the
+/// confirmations until it expires, 10 minutes, and an address gets at most 10 codes a day.
+/// The worker loads the rows not listed first, then the listed ones in the list's order, so a
+/// batch full of listed rows still holds every row not listed, up to its size. A row
+/// leaves the outbox by being sent, by an answer with a status that is its own, by expiring if
+/// it is a login code, or by turning a day old and using its 5 attempts (`ownFailure`).
+pub const Pace = struct {
+    /// Provider failures in a row, since the provider last accepted a send or answered for a row.
+    failures: u32 = 0,
+    /// The rows provider failures came from that the provider has not taken since, the one whose
+    /// last failure is oldest first. Only `failed[0..failed_len]` counts; the rest stays zero, so
+    /// paces compare by value. A full list drops its oldest: that row is then not listed, and
+    /// goes before the listed rows again.
+    failed: [limits.outbox_pace_rows_max]state.OutboxId = @splat(@fromBackingInt(0)),
+    failed_len: u32 = 0,
+
+    /// The listed rows, the one whose last provider failure is oldest first, for `next` and the
+    /// loader.
+    pub fn listed(pace: *const Pace) []const state.OutboxId {
+        return pace.failed[0..pace.failed_len];
+    }
+
+    /// The pace after sending the row with `id` came to `result`.
+    pub fn after(pace: Pace, id: state.OutboxId, result: Result) Pace {
+        var next_pace: Pace = pace;
+        if (providerFailure(result) != null) {
+            next_pace.failures = pace.failures +| 1;
+            next_pace.moveToEnd(id);
+            return next_pace;
+        }
+        // The provider answered: it is up.
+        next_pace.failures = 0;
+        switch (result) {
+            .accepted => next_pace.remove(id),
+            // The row's own failure: a listed row took its turn.
+            .failed, .unanswered, .rejected => if (pace.has(id)) next_pace.moveToEnd(id),
+        }
+        return next_pace;
+    }
+
+    /// Milliseconds to wait before the next tick after one that ended on a provider failure:
+    /// `idle_ms` doubled for each failure in a row, at most `limits.outbox_provider_wait_ms_max`.
+    pub fn waitMs(pace: Pace, idle_ms: u32) u32 {
+        assert(idle_ms > 0 and idle_ms <= limits.outbox_provider_wait_ms_max);
+        const doublings: u6 = @intCast(@min(pace.failures, 32));
+        const wait = @as(u64, idle_ms) << doublings;
+        return @intCast(@min(wait, limits.outbox_provider_wait_ms_max));
+    }
+
+    fn has(pace: *const Pace, id: state.OutboxId) bool {
+        return std.mem.findScalar(state.OutboxId, pace.listed(), id) != null;
+    }
+
+    /// Lists `id` last, moving it there when it is listed already, and dropping the oldest when
+    /// the list is full.
+    fn moveToEnd(pace: *Pace, id: state.OutboxId) void {
+        pace.remove(id);
+        if (pace.failed_len == pace.failed.len) pace.drop(0);
+        pace.failed[pace.failed_len] = id;
+        pace.failed_len += 1;
+    }
+
+    fn remove(pace: *Pace, id: state.OutboxId) void {
+        const at = std.mem.findScalar(state.OutboxId, pace.listed(), id) orelse return;
+        pace.drop(at);
+    }
+
+    fn drop(pace: *Pace, at: usize) void {
+        assert(at < pace.failed_len);
+        const len = pace.failed_len;
+        const rest = pace.failed[at + 1 .. len];
+        std.mem.copyForwards(state.OutboxId, pace.failed[at .. len - 1], rest);
+        pace.failed[len - 1] = @fromBackingInt(0);
+        pace.failed_len -= 1;
+    }
+};
+
+/// Whether a provider failure of `row` at `now` is the row's own, so `record` keeps the
+/// attempt: the row was made at least `limits.outbox_give_back_hours_max` hours before. So a
+/// row the provider fails every time, which no answer tells from an outage, or an outage that
+/// long, ends in `failed` after 5 tries, where `wedding retry-email` queues it again once the
+/// owner has looked, and is not tried for ever.
+pub fn ownFailure(row: Row, now: Timestamp) bool {
+    return !giveBackSince(now).before(row.created_at);
+}
+
+/// The instant after which a row must have been made for a provider failure at `now` to give
+/// its attempt back.
+pub fn giveBackSince(now: Timestamp) Timestamp {
+    return now.plus(-limits.outbox_give_back_hours_max * std.time.us_per_hour);
 }
 
 /// The action that sets a row aside, as `next` chose.
@@ -360,8 +564,11 @@ pub const Status = enum {
     /// Due, and tried at least once without success.
     failing,
     /// Due, and its last send was refused for the account, which no attempt was spent on: it
-    /// is sent once the account is fixed, as `isAccountRefusal` says.
+    /// is sent once the account is fixed, as `ProviderFailure.account_refused` says.
     account_refused,
+    /// Due, and its last send failed on the provider's side, which no attempt was spent on: it
+    /// is sent once the provider answers again, as `ProviderFailure.provider_unavailable` says.
+    provider_unavailable,
     /// Out of attempts: the worker never tries it again.
     failed,
     /// A login code past its lifetime, which the worker never sends.
@@ -371,14 +578,17 @@ pub const Status = enum {
 };
 
 /// The status of `row`, which is unsent, at `now`. The worker sends a row exactly when it is
-/// `waiting`, `failing` or `account_refused` and the day's caps allow.
+/// `waiting`, `failing`, `account_refused` or `provider_unavailable` and the day's caps allow.
 pub fn status(row: Row, now: Timestamp) Status {
     assert(!row.sent);
     if (row.set_aside) return .set_aside;
     if (row.attempts >= limits.outbox_attempts_max) return .failed;
     if (!isLive(row, now)) return .expired;
     if (!row.address_held) return .set_aside;
-    if (row.account_refused) return .account_refused;
+    if (row.provider_failure) |failure| return switch (failure) {
+        .account_refused => .account_refused,
+        .provider_unavailable => .provider_unavailable,
+    };
     return if (row.attempts == 0) .waiting else .failing;
 }
 
@@ -392,7 +602,7 @@ pub const RetryOutcome = enum {
     expired,
     /// No guest has its address now, so the worker would set it aside again.
     address_not_held,
-    /// The worker has attempts left for it: it is waiting, failing or refused for the account.
+    /// The worker has attempts left for it: it is waiting, failing, or waiting on the provider.
     still_queued,
 
     pub fn isRefusal(outcome: RetryOutcome) bool {
@@ -540,36 +750,310 @@ test "a claim counts the attempt loaded, and a record writes what came of the se
     try std.testing.expectEqual(row.id, claimed.email);
     try std.testing.expectEqual(2, claimed.attempts);
     const uuid = "4ef9a417-02e9-4d39-ad75-9611e0fcc33c";
-    const sent = record(row.id, 3, .{ .accepted = uuid }, test_now);
+    const sent = record(row.id, 3, .{ .accepted = uuid }, test_now, false);
     try std.testing.expectEqual(test_now, sent.mark_email_sent.at);
-    const failed = record(row.id, 3, .{ .failed = "resend: timeout" }, test_now);
-    try std.testing.expectEqualStrings("resend: timeout", failed.record_email_failure.last_error);
+    const failed = record(row.id, 3, .{ .failed = "resend: HttpHeadersInvalid" }, test_now, false);
+    try std.testing.expectEqualStrings(
+        "resend: HttpHeadersInvalid",
+        failed.record_email_failure.last_error,
+    );
 }
 
-test "a 401, 403 or 429 gives back the claimed attempt; a 400, 409, 422 or 5xx keeps it" {
-    for ([_]u16{ 401, 403, 429 }) |http_status| {
-        const text = "resend 401 validation_error";
-        const refused = record(@fromBackingInt(7), 3, .{ .rejected = .{
-            .status = http_status,
-            .text = text,
-        } }, test_now).record_account_refusal;
-        try std.testing.expectEqual(3, refused.attempts);
-        try std.testing.expectEqualStrings(text, refused.text);
-    }
-    for ([_]u16{ 400, 404, 409, 422, 500, 503, 302 }) |http_status| {
-        const failed = record(@fromBackingInt(7), 3, .{ .rejected = .{
-            .status = http_status,
-            .text = "resend 422 validation_error",
-        } }, test_now).record_email_failure;
-        try std.testing.expectEqualStrings("resend 422 validation_error", failed.last_error);
+test "a provider's failure gives back the claimed attempt; the row's own keeps it" {
+    const Case = struct { Result, ?ProviderFailure };
+    const cases = [_]Case{
+        .{ .{ .rejected = .{ .status = 401, .text = "resend 401 x" } }, .account_refused },
+        .{ .{ .rejected = .{ .status = 403, .text = "resend 403 x" } }, .account_refused },
+        .{ .{ .rejected = .{ .status = 429, .text = "resend 429 x" } }, .account_refused },
+        .{ .{ .rejected = .{ .status = 500, .text = "resend 500 x" } }, .provider_unavailable },
+        .{ .{ .rejected = .{ .status = 503, .text = "resend 503" } }, .provider_unavailable },
+        .{ .{ .rejected = .{ .status = 599, .text = "resend 599" } }, .provider_unavailable },
+        .{ .{ .unanswered = "resend: timeout" }, .provider_unavailable },
+        .{ .{ .unanswered = "resend: connection refused" }, .provider_unavailable },
+        .{ .{ .rejected = .{ .status = 400, .text = "resend 400 x" } }, null },
+        .{ .{ .rejected = .{ .status = 404, .text = "resend 404" } }, null },
+        .{ .{ .rejected = .{ .status = 408, .text = "resend 408" } }, .provider_unavailable },
+        .{ .{ .rejected = .{
+            .status = 409,
+            .text = "resend 409 concurrent_idempotent_requests",
+            .name = concurrent_request_name,
+        } }, .provider_unavailable },
+        // The key reused with another body is the row's, as is a 409 that names nothing.
+        .{ .{ .rejected = .{
+            .status = 409,
+            .text = "resend 409 invalid_idempotent_request",
+            .name = "invalid_idempotent_request",
+        } }, null },
+        .{ .{ .rejected = .{ .status = 409, .text = "resend 409 x" } }, null },
+        .{ .{ .rejected = .{ .status = 422, .text = "resend 422 x" } }, null },
+        .{ .{ .rejected = .{ .status = 499, .text = "resend 499" } }, null },
+        .{ .{ .rejected = .{ .status = 302, .text = "resend 302" } }, null },
+        .{ .{ .failed = "resend: HttpHeadersInvalid" }, null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case[1], providerFailure(case[0]));
+        const action = record(@fromBackingInt(7), 3, case[0], test_now, false);
+        if (case[1]) |failure| {
+            try std.testing.expectEqual(3, action.record_provider_failure.attempts);
+            try std.testing.expectEqual(failure, action.record_provider_failure.failure);
+        } else try std.testing.expect(action.record_email_failure.last_error.len > 0);
+        // A row a day old: the failure is its own.
+        const own = record(@fromBackingInt(7), 3, case[0], test_now, true);
+        try std.testing.expect(own.record_email_failure.last_error.len > 0);
     }
     var buffer: [limits.outbox_error_bytes_max]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buffer);
-    try writeAccountRefusal(&w, long_x[0..account_refused_text_bytes_max]);
-    try std.testing.expect(isLastError(w.buffered()));
-    try std.testing.expect(isAccountRefused(w.buffered()));
-    try std.testing.expect(!isSetAside(w.buffered()));
-    try std.testing.expect(!isAccountRefused("resend 401 validation_error"));
+    for (std.enums.values(ProviderFailure)) |failure| {
+        var w: std.Io.Writer = .fixed(&buffer);
+        try writeProviderFailure(&w, failure, long_x[0..provider_failure_text_bytes_max]);
+        try std.testing.expect(isLastError(w.buffered()));
+        try std.testing.expectEqual(failure, providerFailureIn(w.buffered()));
+        try std.testing.expect(!isSetAside(w.buffered()));
+        try std.testing.expect(!isRecordedText(w.buffered(), limits.outbox_error_bytes_max));
+    }
+    try std.testing.expectEqual(null, providerFailureIn("resend 401 validation_error"));
+    var row = testRow(8, .claim_confirmation, 0);
+    row.provider_failure = .provider_unavailable;
+    try std.testing.expectEqual(.provider_unavailable, status(row, test_now));
+    row.provider_failure = .account_refused;
+    try std.testing.expectEqual(.account_refused, status(row, test_now));
+}
+
+test "the wait doubles from the idle interval to its cap, and a send brings it back" {
+    const idle = limits.outbox_idle_ms;
+    var pace: Pace = .{};
+    try std.testing.expectEqual(idle, pace.waitMs(idle));
+    const down: Result = .{ .rejected = .{ .status = 503, .text = "resend 503" } };
+    const expected = [_]u32{ 6_000, 12_000, 24_000, 48_000, 60_000, 60_000 };
+    for (expected) |wait| {
+        pace = pace.after(@fromBackingInt(1), down);
+        try std.testing.expectEqual(wait, pace.waitMs(idle));
+    }
+    for (0..100) |_| pace = pace.after(@fromBackingInt(1), down);
+    try std.testing.expectEqual(limits.outbox_provider_wait_ms_max, pace.waitMs(idle));
+    pace = pace.after(@fromBackingInt(1), .{ .accepted = "" });
+    try std.testing.expectEqual(idle, pace.waitMs(idle));
+    try std.testing.expectEqual(Pace{}, pace);
+    // An answer that is the row's own also shows the provider is up.
+    pace = pace.after(@fromBackingInt(1), down).after(@fromBackingInt(2), .{ .rejected = .{
+        .status = 422,
+        .text = "resend 422",
+    } });
+    try std.testing.expectEqual(idle, pace.waitMs(idle));
+}
+
+test "codes go first; of a kind, rows not listed go first, and listed rows take turns" {
+    const codes = [_]Row{ testRow(3, .login_code, 0), testRow(4, .login_code, 0) };
+    const confirmations = [_]Row{
+        testRow(1, .claim_confirmation, 0),
+        testRow(2, .claim_confirmation, 0),
+    };
+    const both = testBatch(&codes, &confirmations);
+    var options = test_options;
+    options.listed = &.{@fromBackingInt(3)};
+    try expectSend(4, next(both, nothing_sent, options));
+    // Both codes listed: the one listed first goes, before the confirmation not listed.
+    options.listed = &.{ @fromBackingInt(3), @fromBackingInt(4), @fromBackingInt(1) };
+    try expectSend(3, next(both, nothing_sent, options));
+    try expectSend(2, next(testBatch(&.{}, &confirmations), nothing_sent, options));
+    // With every row listed, the first code in the list goes, then the first confirmation.
+    const all = [_]state.OutboxId{
+        @fromBackingInt(2), @fromBackingInt(4), @fromBackingInt(1), @fromBackingInt(3),
+    };
+    options.listed = &all;
+    try expectSend(4, next(both, nothing_sent, options));
+    try expectSend(2, next(testBatch(&.{}, &confirmations), nothing_sent, options));
+    // A code not listed still goes before a listed one, and a listed code before a confirmation
+    // not listed.
+    options.listed = all[1..2];
+    try expectSend(3, next(both, nothing_sent, options));
+    try expectSend(4, next(testBatch(codes[1..], &confirmations), nothing_sent, options));
+    options.listed = &all;
+    // The caps still hold listed confirmations back.
+    const capped: SentToday = .{ .all = 80, .confirmations = 80 };
+    try expectSend(4, next(both, capped, options));
+    try std.testing.expectEqual(.wait, next(testBatch(&.{}, &confirmations), capped, options));
+    // A provider failure lists its row last, moving it there if listed; an acceptance removes
+    // it; the row's own failure moves a listed row last and lists no other.
+    const timeout: Result = .{ .unanswered = "resend: timeout" };
+    const own: Result = .{ .rejected = .{ .status = 422, .text = "resend 422" } };
+    var pace: Pace = .{};
+    pace = pace.after(@fromBackingInt(3), timeout).after(@fromBackingInt(1), timeout);
+    try expectIds(&.{ 3, 1 }, pace.listed());
+    pace = pace.after(@fromBackingInt(3), timeout);
+    try expectIds(&.{ 1, 3 }, pace.listed());
+    pace = pace.after(@fromBackingInt(4), .{ .accepted = "" });
+    try expectIds(&.{ 1, 3 }, pace.listed());
+    pace = pace.after(@fromBackingInt(1), own).after(@fromBackingInt(5), own);
+    try expectIds(&.{ 3, 1 }, pace.listed());
+    pace = pace.after(@fromBackingInt(3), .{ .accepted = "" });
+    pace = pace.after(@fromBackingInt(1), .{ .accepted = "" });
+    try std.testing.expectEqual(Pace{}, pace);
+    // A full list drops its oldest row.
+    for (0..limits.outbox_pace_rows_max + 1) |number| {
+        pace = pace.after(@fromBackingInt(@intCast(number + 10)), timeout);
+    }
+    try std.testing.expectEqual(limits.outbox_pace_rows_max, pace.listed().len);
+    try std.testing.expectEqual(@as(state.OutboxId, @fromBackingInt(11)), pace.listed()[0]);
+}
+
+fn expectIds(expected: []const i64, ids: []const state.OutboxId) !void {
+    try std.testing.expectEqual(expected.len, ids.len);
+    for (expected, ids) |want, id| try std.testing.expectEqual(want, @backingInt(id));
+}
+
+test "a provider failure is the row's own only once the row is a day old" {
+    var row = testRow(3, .claim_confirmation, 0);
+    try std.testing.expect(!ownFailure(row, test_now));
+    row.created_at = test_now.plus(-limits.outbox_give_back_hours_max * std.time.us_per_hour + 1);
+    try std.testing.expect(!ownFailure(row, test_now));
+    row.created_at = giveBackSince(test_now);
+    try std.testing.expect(ownFailure(row, test_now));
+}
+
+/// The worker's rules over `rows`, in memory, with time: each tick loads the batches as the
+/// loader does, picks with `next`, claims, asks the provider, records and updates the pace.
+/// A send takes a second, and a tick that ends on a failure waits as the worker does.
+const Sim = struct {
+    rows: []Row,
+    pace: Pace = .{},
+    now: Timestamp = test_now,
+    /// The provider fails every send before this.
+    down_until: Timestamp = test_now,
+    /// Rows the provider answers 500 to every time.
+    poison: []const i64 = &.{},
+    /// Of every `period` sends, the first `failing` get a 503.
+    period: u32 = 0,
+    failing: u32 = 0,
+    requests: u32 = 0,
+
+    /// Runs until nothing is due, `until` passes, or `ticks` ticks.
+    fn run(sim: *Sim, until: Timestamp, ticks: usize) void {
+        for (0..ticks) |_| {
+            if (!sim.now.before(until)) return;
+            var codes: [limits.outbox_batch_max]Row = undefined;
+            var confirmations: [limits.outbox_batch_max]Row = undefined;
+            const batch = testBatch(
+                sim.loaded(.login_code, &codes),
+                sim.loaded(.claim_confirmation, &confirmations),
+            );
+            var options = test_options;
+            options.now = sim.now;
+            options.listed = sim.pace.listed();
+            const row = switch (next(batch, nothing_sent, options)) {
+                .send => |row| row,
+                .wait, .set_aside => return,
+            };
+            const found = &sim.rows[@intCast(@backingInt(row.id) - 1)];
+            found.attempts = claim(row, sim.now).claim_email.attempts + 1;
+            const result = sim.answer(row);
+            sim.now = sim.now.plus(std.time.us_per_s);
+            switch (record(row.id, found.attempts, result, sim.now, ownFailure(row, sim.now))) {
+                .mark_email_sent => found.sent = true,
+                .record_email_failure => {},
+                .record_provider_failure => found.attempts -= 1,
+                else => unreachable,
+            }
+            sim.pace = sim.pace.after(row.id, result);
+            if (result == .accepted) continue;
+            const wait: i64 = sim.pace.waitMs(limits.outbox_idle_ms);
+            sim.now = sim.now.plus(wait * std.time.us_per_ms);
+        }
+    }
+
+    /// The live rows of `kind` as the loader takes them: those not listed by id, then the
+    /// listed ones in the list's order, at most a batch.
+    fn loaded(sim: *const Sim, kind: state.EmailKind, into: []Row) []Row {
+        var count: usize = 0;
+        const listed = sim.pace.listed();
+        for (sim.rows) |row| {
+            if (count == into.len) break;
+            if (row.kind != kind or !isLive(row, sim.now) or isListed(listed, row.id)) continue;
+            into[count] = row;
+            count += 1;
+        }
+        for (listed) |id| {
+            if (count == into.len) break;
+            const row = sim.rows[@intCast(@backingInt(id) - 1)];
+            if (row.kind != kind or !isLive(row, sim.now)) continue;
+            into[count] = row;
+            count += 1;
+        }
+        return into[0..count];
+    }
+
+    fn answer(sim: *Sim, row: Row) Result {
+        sim.requests += 1;
+        const unavailable: Result = .{ .rejected = .{ .status = 503, .text = "resend 503" } };
+        if (sim.now.before(sim.down_until)) return unavailable;
+        if (sim.period > 0 and (sim.requests - 1) % sim.period < sim.failing) return unavailable;
+        if (std.mem.findScalar(i64, sim.poison, @backingInt(row.id)) != null) {
+            return .{ .rejected = .{ .status = 500, .text = "resend 500" } };
+        }
+        return .{ .accepted = "" };
+    }
+};
+
+fn simRows(rows: []Row, kind: state.EmailKind) void {
+    for (rows, 1..) |*row, id| {
+        row.* = testRow(@intCast(id), kind, 0);
+        row.created_at = test_now;
+    }
+}
+
+test "after an outage, rows that always fail hold none of the rest, and fail after a day" {
+    const hour = std.time.us_per_hour;
+    for ([_]usize{ 1, 2, 5 }) |count| {
+        var rows: [40]Row = undefined;
+        simRows(&rows, .claim_confirmation);
+        const poison = [_]i64{ 1, 2, 3, 4, 5 };
+        var sim: Sim = .{
+            .rows = &rows,
+            .down_until = test_now.plus(10 * std.time.us_per_min),
+            .poison = poison[0..count],
+        };
+        sim.run(test_now.plus(23 * hour), 100_000);
+        for (rows[count..]) |row| try std.testing.expect(row.sent);
+        for (rows[0..count]) |row| try std.testing.expectEqual(0, row.attempts);
+        sim.run(test_now.plus(48 * hour), 100_000);
+        for (rows[0..count]) |row| {
+            try std.testing.expect(!row.sent);
+            try std.testing.expectEqual(limits.outbox_attempts_max, row.attempts);
+        }
+    }
+}
+
+test "a provider that fails every other send, or two in three, fails no row within a day" {
+    for ([_][2]u32{ .{ 2, 1 }, .{ 3, 2 } }) |flap| {
+        var rows: [240]Row = undefined;
+        simRows(&rows, .claim_confirmation);
+        var sim: Sim = .{ .rows = &rows, .period = flap[0], .failing = flap[1] };
+        sim.run(test_now.plus(std.time.us_per_day), 1_000_000);
+        for (rows) |row| try std.testing.expect(row.sent);
+    }
+}
+
+test "a code that always fails holds none of the codes behind it, after 3 minutes of outage" {
+    var rows: [4]Row = undefined;
+    simRows(&rows, .login_code);
+    var sim: Sim = .{
+        .rows = &rows,
+        .down_until = test_now.plus(3 * std.time.us_per_min),
+        .poison = &.{1},
+    };
+    sim.run(test_now.plus(std.time.us_per_hour), 10_000);
+    for (rows[1..]) |row| try std.testing.expect(row.sent);
+    try std.testing.expectEqual(0, rows[0].attempts);
+}
+
+test "an outage uses no attempt" {
+    var rows: [40]Row = undefined;
+    simRows(&rows, .claim_confirmation);
+    var sim: Sim = .{ .rows = &rows, .down_until = test_now.plus(std.time.us_per_day) };
+    sim.run(test_now.plus(20 * std.time.us_per_hour), 100_000);
+    for (rows) |row| {
+        try std.testing.expect(!row.sent);
+        try std.testing.expectEqual(0, row.attempts);
+    }
 }
 
 test "retry queues a row whose attempts are spent and which the worker would send now" {
@@ -596,7 +1080,7 @@ test "retry queues a row whose attempts are spent and which the worker would sen
     try std.testing.expectEqual(.queued, decideRetry(failed, test_now).outcome);
     // The worker still has it: waiting, failing, or refused for the account.
     var refused = testRow(6, .claim_confirmation, limits.outbox_attempts_max - 1);
-    refused.account_refused = true;
+    refused.provider_failure = .account_refused;
     try std.testing.expectEqual(.still_queued, decideRetry(refused, test_now).outcome);
     try std.testing.expectEqual(.account_refused, status(refused, test_now));
     failed.sent = true;
@@ -789,24 +1273,28 @@ fn checkNext(_: void, smith: *std.testing.Smith) !void {
     const cap = smith.valueRangeAtMost(u32, 0, 120);
     const all = smith.valueRangeAtMost(u32, 0, 130);
     const sent: SentToday = .{ .all = all, .confirmations = smith.valueRangeAtMost(u32, 0, all) };
-    const choice = next(batch, sent, .{ .daily_cap = cap, .now = test_now });
+    // Now and then rows the provider failed, in an order of their own, which go after the rest.
+    var listed_buffer: [limits.outbox_pace_rows_max]state.OutboxId = undefined;
+    var listed_len: usize = 0;
+    if (smith.value(bool)) for ([_][]const Row{ login_codes, confirmations }) |rows| {
+        for (rows) |row| if (smith.value(bool)) {
+            listed_buffer[listed_len] = row.id;
+            listed_len += 1;
+        };
+    };
+    const listed = listed_buffer[0..listed_len];
+    // Each pass swaps one place with a later one.
+    for (0..listed.len) |at| {
+        std.mem.swap(state.OutboxId, &listed[at], &listed[at + smith.index(listed.len - at)]);
+    }
+    const choice = next(batch, sent, .{ .daily_cap = cap, .now = test_now, .listed = listed });
     // What may be done, worked out from the rules: a row is live when it is unsent, not set
     // aside, has attempts left, and, for a login code, was created less than 10 minutes ago.
     // The oldest live row of a kind is sent when a guest has its address, else set aside.
+    // A listed row is picked only when no row not listed would be, the first in the list's
+    // order that the caps allow.
     const lifetime_start = test_now.plus(-10 * std.time.us_per_min);
-    const oldest_code = fuzzOldest(batch.login_codes, .login_code, lifetime_start);
-    const oldest_confirmation = fuzzOldest(
-        batch.confirmations,
-        .claim_confirmation,
-        lifetime_start,
-    );
-    // Confirmations stop 20 sends short of the cap.
-    const confirmations_allowed = sent.confirmations + 20 < cap;
-    var expected: ?Row = null;
-    if (sent.all < cap) expected = oldest_code;
-    if (expected == null and sent.all < cap and confirmations_allowed) {
-        expected = oldest_confirmation;
-    }
+    const expected = fuzzExpected(batch, sent, cap, lifetime_start, listed);
     switch (choice) {
         .wait => {
             try std.testing.expectEqual(0, refused_count);
@@ -840,13 +1328,58 @@ fn expectStatuses(batch: Batch, lifetime_start: Timestamp) !void {
     };
 }
 
-/// The live row of `kind` with the smallest id in `rows`, by the rule stated in `checkNext`.
-fn fuzzOldest(rows: []const Row, kind: state.EmailKind, lifetime_start: Timestamp) ?Row {
+/// The row `checkNext` expects: of codes, then of confirmations, the oldest live row not in
+/// `listed`, or else the first live one in `listed`, within the caps.
+fn fuzzExpected(
+    batch: Batch,
+    sent: SentToday,
+    cap: u32,
+    lifetime_start: Timestamp,
+    listed: []const state.OutboxId,
+) ?Row {
+    if (sent.all >= cap) return null;
+    if (fuzzOldest(batch.login_codes, .login_code, lifetime_start, listed)) |row| return row;
+    if (fuzzFirstListed(batch.login_codes, .login_code, lifetime_start, listed)) |row| return row;
+    // Confirmations stop 20 sends short of the cap.
+    if (sent.confirmations + 20 >= cap) return null;
+    const kind = .claim_confirmation;
+    if (fuzzOldest(batch.confirmations, kind, lifetime_start, listed)) |row| return row;
+    return fuzzFirstListed(batch.confirmations, kind, lifetime_start, listed);
+}
+
+/// The live row of `kind` in `rows` that comes first in `listed`.
+fn fuzzFirstListed(
+    rows: []const Row,
+    kind: state.EmailKind,
+    lifetime_start: Timestamp,
+    listed: []const state.OutboxId,
+) ?Row {
+    for (listed) |id| for (rows) |row| {
+        if (row.id != id) continue;
+        if (fuzzOldest(&.{row}, kind, lifetime_start, &.{})) |found| return found;
+    };
+    return null;
+}
+
+/// The live row of `kind` with the smallest id in `rows` and not in `listed`, by the rule stated in
+/// `checkNext`.
+fn fuzzOldest(
+    rows: []const Row,
+    kind: state.EmailKind,
+    lifetime_start: Timestamp,
+    listed: []const state.OutboxId,
+) ?Row {
     var found: ?Row = null;
     for (rows) |row| {
+        if (isListed(listed, row.id)) continue;
         if (row.kind != kind or row.sent or row.set_aside or row.attempts >= 5) continue;
         if (kind == .login_code and !lifetime_start.before(row.created_at)) continue;
         if (found == null or @backingInt(row.id) < @backingInt(found.?.id)) found = row;
     }
     return found;
+}
+
+fn isListed(ids: []const state.OutboxId, id: state.OutboxId) bool {
+    for (ids) |each| if (each == id) return true;
+    return false;
 }

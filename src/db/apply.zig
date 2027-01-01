@@ -119,7 +119,7 @@ fn rowOf(action: *const Action) ?struct { table: []const u8, id: i64 } {
         .mark_email_sent,
         .record_email_failure,
         .set_aside_email,
-        .record_account_refusal,
+        .record_provider_failure,
         .retry_email,
         => |payload| .{ .table = "email_outbox", .id = key(payload.email) },
         .queue_email, .create_round, .create_party, .create_guest => null,
@@ -149,7 +149,7 @@ fn applyStatement(conn: *pg.Conn, action: *const Action, queue: *EmailQueue) !u3
         .mark_email_sent => |payload| try markEmailSent(conn, payload),
         .record_email_failure => |payload| try recordEmailFailure(conn, payload),
         .set_aside_email => |payload| try setAsideEmail(conn, payload),
-        .record_account_refusal => |payload| try recordAccountRefusal(conn, payload),
+        .record_provider_failure => |payload| try recordProviderFailure(conn, payload),
         .retry_email => |payload| try retryEmail(conn, payload),
         .set_answer => |payload| try one(conn, set_answer_sql, .{
             key(payload.guest),
@@ -319,7 +319,7 @@ const record_email_failure_sql =
 const set_aside_email_sql =
     \\update email_outbox set attempts = $2, last_error = $3 where id = $1 and sent_at is null
 ;
-const record_account_refusal_sql =
+const record_provider_failure_sql =
     \\update email_outbox set attempts = attempts - 1, last_error = $3
     \\where id = $1 and attempts = $2 and sent_at is null
 ;
@@ -359,18 +359,18 @@ fn setAsideEmail(conn: *pg.Conn, payload: @FieldType(Action, "set_aside_email"))
     return one(conn, set_aside_email_sql, .{ key(payload.email), attempts, w.buffered() });
 }
 
-fn recordAccountRefusal(
+fn recordProviderFailure(
     conn: *pg.Conn,
-    payload: @FieldType(Action, "record_account_refusal"),
+    payload: @FieldType(Action, "record_provider_failure"),
 ) !u32 {
     assert(payload.attempts >= 1 and payload.attempts <= limits.outbox_attempts_max);
     var buffer: [limits.outbox_error_bytes_max]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
-    // `account_refused_text_bytes_max` leaves room for the prefix.
-    outbox.writeAccountRefusal(&w, payload.text) catch unreachable;
+    // `provider_failure_text_bytes_max` leaves room for the prefix.
+    outbox.writeProviderFailure(&w, payload.failure, payload.text) catch unreachable;
     assert(outbox.isLastError(w.buffered()));
     const attempts: i32 = @intCast(payload.attempts);
-    return one(conn, record_account_refusal_sql, .{ key(payload.email), attempts, w.buffered() });
+    return one(conn, record_provider_failure_sql, .{ key(payload.email), attempts, w.buffered() });
 }
 
 fn retryEmail(conn: *pg.Conn, payload: @FieldType(Action, "retry_email")) !u32 {
@@ -578,7 +578,7 @@ const clear_sent_sql =
 ///   worker (`load.tryOutboxLock`, held across its whole tick, so no other worker changes the
 ///   row). No request changes a queued row, and only these four set `sent_at` or `attempts`.
 ///   `claim_email` finds no row also when its attempts are no longer those it loaded.
-///   `record_account_refusal` the same, the worker too.
+///   `record_provider_failure` the same, the worker too.
 /// - `retry_email`: `wedding retry-email` (`load.lockOutbox`, the outbox's lock as a
 ///   transaction lock, so no worker ticks meanwhile, and the row `for update`). It changes
 ///   only a row whose attempts are still those loaded.

@@ -1730,7 +1730,7 @@ test "outboxBatch holds the oldest due rows of each kind, and none sent, spent o
     };
     for (rows) |row| try insertOutboxRow(&conn, row);
     var buffers: load.OutboxBuffers = undefined;
-    const batch = try load.outboxBatch(&conn, &buffers, test_now);
+    const batch = try load.outboxBatch(&conn, &buffers, test_now, &.{});
     try expectOutboxIds(&.{ 1, 5 }, batch.login_codes);
     try expectOutboxIds(&.{ 6, 9 }, batch.confirmations);
     try std.testing.expectEqual(spent - 1, batch.login_codes[1].attempts);
@@ -1748,9 +1748,37 @@ test "outboxBatch holds outbox_batch_max rows of a kind at most, the oldest" {
     var buffers: load.OutboxBuffers = undefined;
     var expected: [limits.outbox_batch_max]i64 = undefined;
     for (&expected, 1..) |*id, number| id.* = @intCast(number);
-    const batch = try load.outboxBatch(&conn, &buffers, test_now);
+    const batch = try load.outboxBatch(&conn, &buffers, test_now, &.{});
     try expectOutboxIds(&expected, batch.confirmations);
     try std.testing.expectEqual(0, batch.login_codes.len);
+}
+
+test "outboxBatch takes the rows not listed first, then the listed ones in the list's order" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var conn = try test_db.open();
+    defer conn.deinit();
+    for (0..limits.outbox_batch_max + 2) |_| {
+        try insertOutboxRow(&conn, .{ .kind = .claim_confirmation, .created_at = test_now });
+    }
+    try insertOutboxRow(&conn, .{ .kind = .login_code, .created_at = test_now }); // 67
+    try insertOutboxRow(&conn, .{ .kind = .login_code, .created_at = test_now }); // 68
+    try insertOutboxRow(&conn, .{ .kind = .login_code, .created_at = test_now }); // 69
+    // 66 confirmations, 3 of them listed: 63 not listed fill the batch but one place, which
+    // the listed row that failed longest ago takes.
+    // Codes 69 and 67 listed, in that order, after code 68 not listed.
+    const listed = [_]core.state.OutboxId{
+        @fromBackingInt(69), @fromBackingInt(67), @fromBackingInt(66), @fromBackingInt(3),
+        @fromBackingInt(1),
+    };
+    var buffers: load.OutboxBuffers = undefined;
+    const batch = try load.outboxBatch(&conn, &buffers, test_now, &listed);
+    var expected: [limits.outbox_batch_max]i64 = undefined;
+    expected[0] = 2;
+    for (expected[1 .. expected.len - 1], 4..) |*id, number| id.* = @intCast(number);
+    expected[expected.len - 1] = 66;
+    try expectOutboxIds(&expected, batch.confirmations);
+    try expectOutboxIds(&.{ 68, 69, 67 }, batch.login_codes);
 }
 
 test "the worker's actions change no row that changed since its worker loaded it" {
@@ -1776,8 +1804,18 @@ test "the worker's actions change no row that changed since its worker loaded it
         .{ .record_email_failure = .{ .email = two, .last_error = "resend 500 api_error" } },
         .{ .set_aside_email = .{ .email = two, .reason = .address_not_held } },
         // Given back or queued again only at the attempts loaded, and only while unsent.
-        .{ .record_account_refusal = .{ .email = one, .attempts = 2, .text = "resend 401" } },
-        .{ .record_account_refusal = .{ .email = two, .attempts = 1, .text = "resend 401" } },
+        .{ .record_provider_failure = .{
+            .email = one,
+            .attempts = 2,
+            .failure = .account_refused,
+            .text = "resend 401",
+        } },
+        .{ .record_provider_failure = .{
+            .email = two,
+            .attempts = 1,
+            .failure = .provider_unavailable,
+            .text = "resend 503",
+        } },
         .{ .retry_email = .{ .email = one, .attempts = 0 } },
         .{ .retry_email = .{ .email = two, .attempts = 1 } },
     };
@@ -2687,7 +2725,7 @@ fn loadStored(conn: *pg.Conn, loader: StoredLoader) !void {
         .outbox_batch => {
             const buffers = try std.testing.allocator.create(load.OutboxBuffers);
             defer std.testing.allocator.destroy(buffers);
-            const batch = try load.outboxBatch(conn, buffers, test_now);
+            const batch = try load.outboxBatch(conn, buffers, test_now, &.{});
             // The batch sets a refused row aside instead of failing; the case checks the row and
             // column it names as any other loader's.
             if (batch.refused.len > 0) return db_check.invalid(.{

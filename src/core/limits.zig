@@ -146,9 +146,27 @@ pub const outbox_attempts_max = 5;
 /// Sends of `EMAIL_DAILY_CAP` that only login codes may use.
 pub const outbox_login_code_reserve = 20;
 /// Milliseconds the outbox worker sleeps when nothing could be sent: no row was due, a cap was
-/// reached, another worker held the outbox, the send failed, or the tick failed. After a send
-/// or a row set aside, it looks again at once.
+/// reached, another worker held the outbox, the send failed for the row's own reasons, or the
+/// tick failed. After a provider's failure it waits longer, up to
+/// `outbox_provider_wait_ms_max`. After a send or a row set aside, it looks again at once.
 pub const outbox_idle_ms = 3_000;
+/// Milliseconds the worker waits at most between ticks while the provider fails: the idle
+/// interval doubles with each provider failure in a row up to this. A login code lives 10
+/// minutes, so a longer wait would let codes queued as the provider came back expire unsent.
+pub const outbox_provider_wait_ms_max = 60_000;
+/// Rows a provider failure came from that the worker remembers, to send them after the others
+/// of their kind and in turns: what two batches hold. The turn order holds while no more than
+/// this many rows are each failing for themselves: each such row ahead costs a row behind it
+/// about a minute, once. Past it, a full list drops its oldest, which then goes as a row not
+/// listed, so the rows behind are never tried until the day-old rule fails the rest. An
+/// outage is not this case: an acceptance takes a row off the list.
+pub const outbox_pace_rows_max = 2 * outbox_batch_max;
+/// Hours after a row is made during which a provider failure gives its attempt back. After
+/// them each try counts, so a row the provider fails alone, or through an outage that long,
+/// shows as failed after 5 for `wedding retry-email`, and is not tried once a minute for ever.
+/// It is the 24 hours Resend keeps an `Idempotency-Key`, so no try past them gets an attempt
+/// back while a copy may go.
+pub const outbox_give_back_hours_max = 24;
 /// Ticks the worker runs one after another, each sending or setting aside a row, before it
 /// sleeps once anyway, in case something outside the code keeps putting a row back.
 pub const outbox_ticks_without_rest_max = 2 * outbox_batch_max;
@@ -404,6 +422,12 @@ comptime {
     // The worker's whole call to Resend includes its connect.
     assert(resend_connect_timeout_ms_max < resend_send_timeout_ms_max);
     assert(outbox_attempts_max <= std.math.maxInt(u8));
+    assert(outbox_idle_ms <= outbox_provider_wait_ms_max);
+    assert(outbox_pace_rows_max >= outbox_batch_max);
+    // A confirmation gets tries given back for a day, and a login code for all its 10 minutes.
+    assert(outbox_give_back_hours_max * 60 > 10);
+    // Several tries of a login code fit its 10 minutes while the provider fails.
+    assert(10 * outbox_provider_wait_ms_max <= 10 * 60 * 1000);
     // The longest key: `outbox-`, two signed 64-bit numbers and a dash between.
     assert(idempotency_key_bytes_max >= "outbox-".len + 2 * "-9223372036854775808".len + 1);
     assert(idempotency_key_bytes_max <= 256);

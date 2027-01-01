@@ -162,20 +162,41 @@ pub const Answer = struct {
         return .{ .failed = w.buffered() };
     }
 
+    /// An unanswered result whose text is `format` with `args`, cut to leave room for a
+    /// provider failure's prefix in `last_error`.
+    pub fn unanswered(answer: *Answer, comptime format: []const u8, args: anytype) outbox.Result {
+        return .{ .unanswered = answer.cut(format, args) };
+    }
+
     /// A rejected result for an answer with `status`, whose text is `format` with `args`, cut
-    /// to leave room for the account's prefix in `last_error`.
+    /// to leave room for a provider failure's prefix in `last_error`.
     pub fn rejected(
         answer: *Answer,
         status: u16,
         comptime format: []const u8,
         args: anytype,
     ) outbox.Result {
-        var w: std.Io.Writer = .fixed(answer.last_error[0..outbox.account_refused_text_bytes_max]);
+        return .{ .rejected = .{ .status = status, .text = answer.cut(format, args) } };
+    }
+
+    /// A rejected result for an answer with `status` that names Resend's error `name`, as
+    /// `isErrorName` accepts one: the text is `resend <status> <name>`, which ends in `name`.
+    pub fn rejectedNamed(answer: *Answer, status: u16, name: []const u8) outbox.Result {
+        assert(isErrorName(name));
+        const text = answer.cut("resend {d} {s}", .{ status, name });
+        // `isErrorName` bounds the name, so the text is never cut.
+        assert(std.mem.endsWith(u8, text, name));
+        const named = text[text.len - name.len ..];
+        return .{ .rejected = .{ .status = status, .text = text, .name = named } };
+    }
+
+    fn cut(answer: *Answer, comptime format: []const u8, args: anytype) []const u8 {
+        var w: std.Io.Writer = .fixed(answer.last_error[0..outbox.provider_failure_text_bytes_max]);
         w.print(format, args) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         assert(w.buffered().len > 0);
-        return .{ .rejected = .{ .status = status, .text = w.buffered() } };
+        return w.buffered();
     }
 };
 
@@ -245,6 +266,12 @@ pub const LogMailer = struct {
 comptime {
     // A body all line breaks writes the prefix and a newline for each byte.
     assert(LogMailer.line_prefix.len <= 16);
+}
+
+comptime {
+    // `rejectedNamed` never cuts a name: the longest text it writes fits a provider failure.
+    assert("resend 599 ".len + limits.resend_error_name_bytes_max <=
+        outbox.provider_failure_text_bytes_max);
 }
 
 test "MAILER=log writes the recipient and the text body, each line marked" {
@@ -426,15 +453,17 @@ const Call = struct {
         var finished: [3]Finished = undefined;
         var select = std.Io.Select(Finished).init(io, &finished);
         select.concurrent(.sent, attempt, .{call}) catch
-            return call.answer.failed("resend: no thread for the call", .{});
+            return call.answer.unanswered("resend: no thread for the call", .{});
         select.concurrent(.connect_deadline, sleep, .{ io, resend.connect_timeout_ms }) catch
-            return call.end(&select, "resend: no thread for the deadline");
+            return call.end(&select, .unanswered, "resend: no thread for the deadline");
         select.concurrent(.deadline, sleep, .{ io, resend.send_timeout_ms }) catch
-            return call.end(&select, "resend: no thread for the deadline");
+            return call.end(&select, .unanswered, "resend: no thread for the deadline");
         // Each pass takes one task that finished; the call's ends the race.
         for (0..finished.len) |_| {
             const first = select.await() catch |err| switch (err) {
-                error.Canceled => return call.end(&select, "resend: the worker was canceled"),
+                error.Canceled => {
+                    return call.end(&select, .failed, "resend: the worker was canceled");
+                },
             };
             switch (first) {
                 .sent => |result| {
@@ -442,20 +471,28 @@ const Call = struct {
                     return result;
                 },
                 .connect_deadline => if (!call.connected.load(.acquire)) {
-                    return call.end(&select, "resend: connect timeout");
+                    return call.end(&select, .unanswered, "resend: connect timeout");
                 },
-                .deadline => return call.end(&select, "resend: timeout"),
+                .deadline => return call.end(&select, .unanswered, "resend: timeout"),
             }
         }
         // The call's task finishes once, and its pass returns.
         unreachable;
     }
 
-    /// Ends the race for `reason`, after the tasks still running stop. When the call's task
-    /// took the email meanwhile, that wins, since Resend has it.
-    fn end(call: *Call, select: *std.Io.Select(Finished), reason: []const u8) outbox.Result {
+    /// Ends the race for `reason`, a result tagged `how`, after the tasks still running stop.
+    /// When the call's task took the email meanwhile, that wins, since Resend has it.
+    fn end(
+        call: *Call,
+        select: *std.Io.Select(Finished),
+        how: enum { failed, unanswered },
+        reason: []const u8,
+    ) outbox.Result {
         if (drain(select)) |result| if (result == .accepted) return result;
-        return call.answer.failed("{s}", .{reason});
+        return switch (how) {
+            .failed => call.answer.failed("{s}", .{reason}),
+            .unanswered => call.answer.unanswered("{s}", .{reason}),
+        };
     }
 
     /// Cancels the tasks still running, waits for them, and returns the call's result if it
@@ -549,7 +586,7 @@ pub fn interpret(
         return .{ .accepted = answer.provider_id[0..id.len] };
     }
     const name = fields.name orelse "";
-    if (isErrorName(name)) return answer.rejected(status, "resend {d} {s}", .{ status, name });
+    if (isErrorName(name)) return answer.rejectedNamed(status, name);
     return answer.rejected(status, "resend {d}", .{status});
 }
 
@@ -563,18 +600,29 @@ fn isErrorName(text: []const u8) bool {
     return true;
 }
 
-/// What stopped a call before Resend answered, named by its error, which holds no key,
-/// address or body.
+/// What stopped a call before Resend answered with a status, named by its error, which holds no
+/// key, address or body. Every such error is unanswered, which `outbox.providerFailure` calls
+/// the provider's: nothing the row holds reaches the connection, the lookup, the handshake or
+/// the head Resend sends back, so only an answer with a status can be the row's own. That takes
+/// in an answer that is not HTTP, or a head over its limit: a proxy or Resend's edge in
+/// trouble would send those to every row alike, and a row that does get one every time is
+/// counted by the pace's list or after a day, as any other.
 fn failedFor(answer: *Answer, err: anyerror) outbox.Result {
     return switch (err) {
-        error.ConnectionRefused => answer.failed("resend: connection refused", .{}),
+        error.ConnectionRefused => answer.unanswered("resend: connection refused", .{}),
         error.UnknownHostName,
         error.NameServerFailure,
-        error.TemporaryNameServerFailure,
-        => answer.failed("resend: DNS lookup failed: {t}", .{err}),
-        error.TlsInitializationFailed => answer.failed("resend: TLS failed", .{}),
-        error.HttpHeadersOversize => answer.failed("resend: response head too long", .{}),
-        else => answer.failed("resend: {t}", .{err}),
+        => answer.unanswered("resend: DNS lookup failed: {t}", .{err}),
+        error.TlsInitializationFailed => answer.unanswered("resend: TLS failed", .{}),
+        // The connection ended before an answer: reset, closed, or a read or write on it failed.
+        error.ConnectionResetByPeer,
+        error.BrokenPipe,
+        error.HttpConnectionClosing,
+        error.ReadFailed,
+        error.WriteFailed,
+        => answer.unanswered("resend: connection lost: {t}", .{err}),
+        error.HttpHeadersOversize => answer.unanswered("resend: response head too long", .{}),
+        else => answer.unanswered("resend: {t}", .{err}),
     };
 }
 
@@ -584,8 +632,11 @@ fn failedFor(answer: *Answer, err: anyerror) outbox.Result {
 pub const Tick = enum {
     /// It sent a row, or set one aside: there may be more.
     again,
-    /// Nothing could be sent now: no row is due, a cap is reached, or the send failed.
+    /// Nothing could be sent now: no row is due, a cap is reached, or the send failed for the
+    /// row's own reasons.
     idle,
+    /// The provider failed the send: the worker waits `outbox.Pace.waitMs` before the next.
+    backoff,
     /// Another worker, in this process or another, holds the outbox.
     busy,
 };
@@ -601,17 +652,23 @@ const Pending = struct {
     tag: std.meta.Tag(outbox.Result),
     /// A rejected result's status.
     status: u16,
+    /// Whether a provider failure is the row's own, as `outbox.ownFailure` said at the send.
+    own: bool,
     answer: Answer,
     text_len: usize,
+    /// Bytes at the end of a rejected result's text that are Resend's error name.
+    name_len: usize,
 
     fn result(pending: *const Pending) outbox.Result {
         const len = pending.text_len;
         return switch (pending.tag) {
             .accepted => .{ .accepted = pending.answer.provider_id[0..len] },
             .failed => .{ .failed = pending.answer.last_error[0..len] },
+            .unanswered => .{ .unanswered = pending.answer.last_error[0..len] },
             .rejected => .{ .rejected = .{
                 .status = pending.status,
                 .text = pending.answer.last_error[0..len],
+                .name = pending.answer.last_error[len - pending.name_len .. len],
             } },
         };
     }
@@ -632,6 +689,8 @@ pub const Worker = struct {
     log_sink: ?*std.Io.Writer,
     memory: *Memory,
     pending: ?Pending = null,
+    /// What the worker remembers of the provider's failures, which core decides from.
+    pace: outbox.Pace = .{},
     stopping: std.atomic.Value(bool) = .init(false),
     wake: std.Io.Event = .unset,
     thread: ?std.Thread = null,
@@ -703,13 +762,19 @@ pub const Worker = struct {
             // as a hand edit, put a row back each time.
             if (next == .again and without_rest < limits.outbox_ticks_without_rest_max) continue;
             without_rest = 0;
-            worker.sleep();
+            worker.sleep(if (next == .backoff) worker.backoffMs() else worker.idle_ms);
         }
     }
 
-    fn sleep(worker: *Worker) void {
+    /// Milliseconds the worker waits after a tick that ended on a provider failure, which
+    /// grows with each one in a row, as `outbox.Pace.waitMs` says. The tests read it.
+    pub fn backoffMs(worker: *const Worker) u32 {
+        return worker.pace.waitMs(worker.idle_ms);
+    }
+
+    fn sleep(worker: *Worker, ms: u32) void {
         const timeout: std.Io.Timeout = .{ .duration = .{
-            .raw = .fromMilliseconds(worker.idle_ms),
+            .raw = .fromMilliseconds(ms),
             .clock = .awake,
         } };
         worker.wake.waitTimeout(worker.io, timeout) catch |err| switch (err) {
@@ -743,11 +808,15 @@ pub const Worker = struct {
         if (worker.pending != null) try worker.recordPending(conn);
         const now = try worker.clock();
         const memory = worker.memory;
+        const options: outbox.Options = .{
+            .daily_cap = worker.daily_cap,
+            .now = now,
+            .listed = worker.pace.listed(),
+        };
         const choice = try db.connect.readTransaction(conn, decide, .{
             conn,
             &memory.batch,
-            now,
-            worker.daily_cap,
+            options,
         });
         switch (choice) {
             .wait => return .idle,
@@ -762,12 +831,11 @@ pub const Worker = struct {
     fn decide(
         conn: *pg.Conn,
         buffers: *load.OutboxBuffers,
-        now: Timestamp,
-        daily_cap: u32,
+        options: outbox.Options,
     ) !outbox.Choice {
-        const batch = try load.outboxBatch(conn, buffers, now);
-        const sent = try load.sentToday(conn, now);
-        return outbox.next(batch, sent, .{ .daily_cap = daily_cap, .now = now });
+        const batch = try load.outboxBatch(conn, buffers, options.now, options.listed);
+        const sent = try load.sentToday(conn, options.now);
+        return outbox.next(batch, sent, options);
     }
 
     /// Loads the row's text, claims its attempt, sends it and records what came of it. Only the
@@ -794,47 +862,68 @@ pub const Worker = struct {
         };
         const result = checked(worker.sender.send(worker.sender.context, &email, &memory.answer));
         const attempt = row.attempts + 1;
-        worker.logSend(row, attempt, result);
-        worker.pending = pendingFor(row.id, attempt, worker.clock() catch now, result);
+        const own = outbox.ownFailure(row, now);
+        worker.pace = worker.pace.after(row.id, result);
+        worker.logSend(row, attempt, result, own);
+        const at = worker.clock() catch now;
+        worker.pending = pendingFor(row.id, attempt, at, result, own);
         try worker.recordPending(conn);
-        // A failure, the account's included, ends the tick: the worker sleeps before the next
-        // send, so a refused account costs one request per idle interval.
-        return if (result == .accepted) .again else .idle;
+        // A failure ends the tick, so the worker waits before the next send: the idle interval
+        // after the row's own, and longer for each provider failure in a row.
+        if (result == .accepted) return .again;
+        return if (worker.pace.failures > 0) .backoff else .idle;
     }
 
-    fn logSend(worker: *Worker, row: outbox.Row, attempt: u32, result: outbox.Result) void {
+    /// The send's line. A provider failure names its class and the wait before the next tick,
+    /// and never the key or the address; the worker's pace is already the one after this send.
+    fn logSend(
+        worker: *Worker,
+        row: outbox.Row,
+        attempt: u32,
+        result: outbox.Result,
+        own: bool,
+    ) void {
         const id = @backingInt(row.id);
-        switch (result) {
-            .accepted => worker.logLine(.info, "id={d} kind={t} attempt={d} result=sent", .{
+        const text = switch (result) {
+            .accepted => return worker.logLine(.info, "id={d} kind={t} attempt={d} result=sent", .{
                 id,
                 row.kind,
                 attempt,
             }),
-            .failed => |text| worker.logLine(
-                .err,
-                "id={d} kind={t} attempt={d} result=failed error={s}",
-                .{ id, row.kind, attempt, text },
-            ),
-            .rejected => |rejected| if (outbox.isAccountRefusal(rejected.status)) {
-                worker.logLine(.err, "id={d} kind={t} result=account_refused status={d} " ++
-                    "error={s} reason=the provider refuses the account; no attempt used", .{
-                    id,
-                    row.kind,
-                    rejected.status,
-                    rejected.text,
-                });
-            } else worker.logLine(
-                .err,
-                "id={d} kind={t} attempt={d} result=failed error={s}",
-                .{ id, row.kind, attempt, rejected.text },
-            ),
+            .failed, .unanswered => |text| text,
+            .rejected => |rejected| rejected.text,
+        };
+        const failure = outbox.providerFailure(result) orelse return worker.logLine(
+            .err,
+            "id={d} kind={t} attempt={d} result=failed error={s}",
+            .{ id, row.kind, attempt, text },
+        );
+        if (own) {
+            const line = "id={d} kind={t} attempt={d} result=failed error={s} next_try_ms={d} " ++
+                "reason=the email is a day old, so the provider's failure uses an attempt";
+            const wait = worker.backoffMs();
+            return worker.logLine(.err, line, .{ id, row.kind, attempt, text, wait });
         }
+        worker.logLine(.err, "id={d} kind={t} result={t} error={s} next_try_ms={d} " ++
+            "reason=the provider failed, not the email; no attempt used", .{
+            id,
+            row.kind,
+            failure,
+            text,
+            worker.backoffMs(),
+        });
     }
 
     /// Records the send the last tick could not, or the one just made.
     fn recordPending(worker: *Worker, conn: *pg.Conn) !void {
         const pending = if (worker.pending) |*found| found else return;
-        const recorded = outbox.record(pending.id, pending.attempts, pending.result(), pending.at);
+        const recorded = outbox.record(
+            pending.id,
+            pending.attempts,
+            pending.result(),
+            pending.at,
+            pending.own,
+        );
         applyOne(conn, recorded) catch |err|
             switch (err) {
                 error.StoredRowInvalid => worker.logLine(.warn, "id={d} result=not_recorded " ++
@@ -916,10 +1005,15 @@ fn checked(result: outbox.Result) outbox.Result {
             result
         else
             unrecordable,
+        .unanswered => |text| if (isRecordable(text, outbox.provider_failure_text_bytes_max))
+            result
+        else
+            unrecordable,
         .rejected => |rejected| {
             const status = rejected.status;
             const fine = status >= 100 and status <= 599 and (status < 200 or status >= 300) and
-                isRecordable(rejected.text, outbox.account_refused_text_bytes_max);
+                isRecordable(rejected.text, outbox.provider_failure_text_bytes_max) and
+                std.mem.endsWith(u8, rejected.text, rejected.name);
             return if (fine) result else unrecordable;
         },
     };
@@ -928,32 +1022,40 @@ fn checked(result: outbox.Result) outbox.Result {
 const unrecordable: outbox.Result = .{ .failed = "the sender gave an error it cannot record" };
 
 fn isRecordable(text: []const u8, bytes_max: usize) bool {
-    return text.len > 0 and text.len <= bytes_max and outbox.isLastError(text) and
-        !outbox.isSetAside(text) and !outbox.isAccountRefused(text);
+    return text.len > 0 and outbox.isRecordedText(text, bytes_max);
 }
 
-fn pendingFor(id: state.OutboxId, attempts: u32, at: Timestamp, result: outbox.Result) Pending {
+fn pendingFor(
+    id: state.OutboxId,
+    attempts: u32,
+    at: Timestamp,
+    result: outbox.Result,
+    own: bool,
+) Pending {
     var pending: Pending = .{
         .id = id,
         .attempts = attempts,
         .at = at,
         .tag = result,
         .status = 0,
+        .own = own,
         .answer = .{},
         .text_len = 0,
+        .name_len = 0,
     };
     switch (result) {
         .accepted => |provider_id| {
             @memcpy(pending.answer.provider_id[0..provider_id.len], provider_id);
             pending.text_len = provider_id.len;
         },
-        .failed => |text| {
+        .failed, .unanswered => |text| {
             @memcpy(pending.answer.last_error[0..text.len], text);
             pending.text_len = text.len;
         },
         .rejected => |rejected| {
             @memcpy(pending.answer.last_error[0..rejected.text.len], rejected.text);
             pending.text_len = rejected.text.len;
+            pending.name_len = rejected.name.len;
             pending.status = rejected.status;
         },
     }
@@ -1159,7 +1261,7 @@ fn sendForTest(call: TestCall, answer: *Answer) !outbox.Result {
     // Nothing a call writes for an operator holds the key, the address or the body.
     const text = switch (result) {
         .accepted => |id| id,
-        .failed => |text| text,
+        .failed, .unanswered => |text| text,
         .rejected => |rejected| rejected.text,
     };
     try std.testing.expect(outbox.isLastError(text));
@@ -1172,11 +1274,17 @@ fn sendForTest(call: TestCall, answer: *Answer) !outbox.Result {
 /// A failed or rejected result with `expected` as its text.
 fn expectFailed(expected: []const u8, result: outbox.Result) !void {
     const text = switch (result) {
-        .accepted => return error.TestExpectedFailure,
+        .accepted, .unanswered => return error.TestExpectedFailure,
         .failed => |text| text,
         .rejected => |rejected| rejected.text,
     };
     try std.testing.expectEqualStrings(expected, text);
+}
+
+/// `result` is Resend giving no answer, with `expected` as its text.
+fn expectUnanswered(expected: []const u8, result: outbox.Result) !void {
+    if (result != .unanswered) return error.TestExpectedUnanswered;
+    try std.testing.expectEqualStrings(expected, result.unanswered);
 }
 
 /// An HTTP response with `status` and `body`, its length counted.
@@ -1276,13 +1384,36 @@ test "a 2xx with a body that is not the JSON expected, or too long to read, is s
     try std.testing.expectEqualStrings("", (try answerFor(over, &answer)).accepted);
 }
 
-test "an answer that is not HTTP, or whose head is too long, fails naming what went wrong" {
+test "an answer with no status, cut off, not HTTP or with a head too long, is unanswered" {
     var answer: Answer = .{};
-    try expectFailed("resend: HttpHeadersInvalid", try answerFor("HELLO\r\n\r\n", &answer));
-    try expectFailed("resend: HttpConnectionClosing", try answerFor("", &answer));
+    try expectUnanswered("resend: HttpHeadersInvalid", try answerFor("HELLO\r\n\r\n", &answer));
+    const closed = try answerFor("", &answer);
+    try expectUnanswered("resend: connection lost: HttpConnectionClosing", closed);
+    const cut = try answerFor("HTTP/1.1 200 OK\r\nContent-Le", &answer);
+    try expectUnanswered("resend: HttpRequestTruncated", cut);
     const filler: [limits.resend_head_bytes_max]u8 = @splat('x');
     const long_head = "HTTP/1.1 200 OK\r\nX-Filler: " ++ filler ++ "\r\n\r\n";
-    try expectFailed("resend: response head too long", try answerFor(long_head, &answer));
+    try expectUnanswered("resend: response head too long", try answerFor(long_head, &answer));
+    // Errors that need a network this machine may not have, such as no route to the host.
+    const no_route = failedFor(&answer, error.NetworkUnreachable);
+    try expectUnanswered("resend: NetworkUnreachable", no_route);
+    try expectUnanswered("resend: OutOfMemory", failedFor(&answer, error.OutOfMemory));
+}
+
+test "a 408 and a 409 for a key still in use are the provider's; a 409 for a key reused is not" {
+    var answer: Answer = .{};
+    const timeout = try answerFor(httpResponse("408 Request Timeout", ""), &answer);
+    try std.testing.expectEqual(.provider_unavailable, outbox.providerFailure(timeout));
+    const busy_body = "{\"name\":\"concurrent_idempotent_requests\"}";
+    const busy = try answerFor(httpResponse("409 Conflict", busy_body), &answer);
+    const busy_text = "resend 409 concurrent_idempotent_requests";
+    try std.testing.expectEqualStrings(busy_text, busy.rejected.text);
+    try std.testing.expectEqual(.provider_unavailable, outbox.providerFailure(busy));
+    const reused_body = "{\"name\":\"invalid_idempotent_request\"}";
+    const reused = try answerFor(httpResponse("409 Conflict", reused_body), &answer);
+    try std.testing.expectEqual(null, outbox.providerFailure(reused));
+    const unnamed = try answerFor(httpResponse("409 Conflict", ""), &answer);
+    try std.testing.expectEqual(null, outbox.providerFailure(unnamed));
 }
 
 test "a server that never answers ends the call at its deadline, and one never connecting earlier" {
@@ -1297,7 +1428,7 @@ test "a server that never answers ends the call at its deadline, and one never c
             .connect_timeout_ms = 100,
             .send_timeout_ms = 300,
         }, &answer);
-        try expectFailed("resend: timeout", result);
+        try expectUnanswered("resend: timeout", result);
         const took = started.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
         try std.testing.expect(took >= 300 and took < 1_500);
     }
@@ -1312,7 +1443,7 @@ test "a server that never answers ends the call at its deadline, and one never c
             .connect_timeout_ms = 100,
             .send_timeout_ms = 1_000,
         }, &answer);
-        try expectFailed("resend: connect timeout", result);
+        try expectUnanswered("resend: connect timeout", result);
         const took = started.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
         try std.testing.expect(took >= 100 and took < 900);
     }
@@ -1324,7 +1455,7 @@ test "a refused connection fails at once, saying so" {
     const port = listener.socket.address.getPort();
     listener.deinit(std.testing.io);
     var answer: Answer = .{};
-    try expectFailed("resend: connection refused", try sendForTest(.{ .port = port }, &answer));
+    try expectUnanswered("resend: connection refused", try sendForTest(.{ .port = port }, &answer));
 }
 
 test "a connection whose write failed is closed, and the next send opens another and goes" {

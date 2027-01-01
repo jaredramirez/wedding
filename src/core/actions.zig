@@ -79,10 +79,16 @@ pub const Action = union(enum) {
     /// Gives the row its last attempt, so the worker never tries it again, and a `last_error`
     /// saying why, as `outbox.writeSetAside` writes it.
     set_aside_email: struct { email: state.OutboxId, reason: outbox.Reason },
-    /// Gives back the attempt the claim counted, after a send the provider refused for the
-    /// account, and sets `last_error` as `outbox.writeAccountRefusal` writes it from `text`.
-    /// It changes the row only while its `attempts` is still `attempts`, the claim's count.
-    record_account_refusal: struct { email: state.OutboxId, attempts: u32, text: []const u8 },
+    /// Gives back the attempt the claim counted, after a send a failure of the provider's
+    /// ended, and sets `last_error` as `outbox.writeProviderFailure` writes it from `failure`
+    /// and `text`. It changes the row only while its `attempts` is still `attempts`, the
+    /// claim's count.
+    record_provider_failure: struct {
+        email: state.OutboxId,
+        attempts: u32,
+        failure: outbox.ProviderFailure,
+        text: []const u8,
+    },
 
     // `wedding retry-email`.
 

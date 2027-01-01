@@ -1080,7 +1080,7 @@ fn expectNoDeletes(taken: []const Action) !void {
         .mark_email_sent,
         .record_email_failure,
         .set_aside_email,
-        .record_account_refusal,
+        .record_provider_failure,
         .retry_email,
         => return error.TestUnexpectedAction,
     };

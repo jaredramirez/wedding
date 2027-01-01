@@ -420,7 +420,7 @@ fn readOutboxRow(row: pg.Row) !OutboxRow {
             .created_at = try load.timestamp(row, 3, at, "created_at"),
             .address_held = try row.get(bool, 6),
             .set_aside = core.outbox.isSetAside(last_error),
-            .account_refused = core.outbox.isAccountRefused(last_error),
+            .provider_failure = core.outbox.providerFailureIn(last_error),
         },
         .to_email = try text(row, 4, check.isEmail, at, "to_email"),
         .last_error = last_error,

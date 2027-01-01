@@ -790,46 +790,70 @@ fn importGuests(conn: *pg.Conn, scratch: std.mem.Allocator, guests: []import_pla
 
 // The outbox worker.
 
-// Each batch is the oldest due rows of its kind, so this limit chooses rows rather than
-// guarding against too many. `exists` reads a guest's row without locking it, so a request that
-// holds the guest waits for nothing the worker does.
+/// Which `outbox.ProviderFailure` the row's `last_error` names: 0 for none, and otherwise 1 more
+/// than its place in the enum, as `providerFailureAt` reads it.
+const provider_failure_column = std.fmt.comptimePrint(
+    "case when starts_with(last_error, '{s}') then 1 " ++
+        "when starts_with(last_error, '{s}') then 2 else 0 end",
+    .{
+        outbox.providerFailurePrefix(.account_refused),
+        outbox.providerFailurePrefix(.provider_unavailable),
+    },
+);
+
+// Each batch is the due rows of its kind that no provider failure listed, the oldest first,
+// then the listed ones in the list's order, so this limit chooses rows rather than guarding
+// against too many, and listed rows cannot keep a row not listed out of the batch. The unsent
+// rows are few, and the partial index holds only them, so the sort is cheap. `exists` reads a
+// guest's row without locking it, so a request that holds the guest waits for nothing the
+// worker does.
 const outbox_login_codes_sql = std.fmt.comptimePrint(
     \\select id, kind, attempts, sent_at is not null, created_at,
     \\  exists (select 1 from guests g where g.email = o.to_email),
-    \\  starts_with(last_error, '{s}')
+    \\  {s}
     \\from email_outbox o
     \\where kind = 'login_code' and sent_at is null and attempts < {d} and created_at > $1
-    \\order by id
+    \\order by array_position($2::bigint[], id) nulls first, id
     \\limit {d}
-, .{ outbox.account_refused_prefix, limits.outbox_attempts_max, limits.outbox_batch_max });
+, .{ provider_failure_column, limits.outbox_attempts_max, limits.outbox_batch_max });
 const outbox_confirmations_sql = std.fmt.comptimePrint(
     \\select id, kind, attempts, sent_at is not null, created_at,
     \\  exists (select 1 from guests g where g.email = o.to_email),
-    \\  starts_with(last_error, '{s}')
+    \\  {s}
     \\from email_outbox o
     \\where kind = 'claim_confirmation' and sent_at is null and attempts < {d}
-    \\order by id
+    \\order by array_position($1::bigint[], id) nulls first, id
     \\limit {d}
-, .{ outbox.account_refused_prefix, limits.outbox_attempts_max, limits.outbox_batch_max });
+, .{ provider_failure_column, limits.outbox_attempts_max, limits.outbox_batch_max });
 
 /// Memory `outboxBatch` writes into.
 pub const OutboxBuffers = outbox.Buffers;
 
-/// The two batches `outbox.Batch` describes. A row whose stored values core refuses, such as
-/// a negative `attempts`, goes to `refused` with its column, and the rest load: one bad row
-/// must not stop every email. It locks nothing.
-pub fn outboxBatch(conn: *pg.Conn, buffers: *OutboxBuffers, now: Timestamp) !outbox.Batch {
+/// The two batches `outbox.Batch` describes, each taking the rows not in `listed` first and
+/// then those in it in its order, as `outbox.Pace.listed` gives them. A row whose stored values
+/// core refuses, such as a negative `attempts`, goes to `refused` with its column, and the rest
+/// load: one bad row must not stop every email. It locks nothing.
+pub fn outboxBatch(
+    conn: *pg.Conn,
+    buffers: *OutboxBuffers,
+    now: Timestamp,
+    listed: []const state.OutboxId,
+) !outbox.Batch {
+    assert(listed.len <= limits.outbox_pace_rows_max);
+    var ids_buffer: [limits.outbox_pace_rows_max]i64 = undefined;
+    for (ids_buffer[0..listed.len], listed) |*number, each| number.* = key(each);
+    const ids: []const i64 = ids_buffer[0..listed.len];
     var refused: std.ArrayList(outbox.Refused) = .initBuffer(&buffers.refused);
     const since = us(outbox.loginCodesSince(now));
     const login_codes = try outboxRows(conn, .{
         .sql = outbox_login_codes_sql,
-        .args = .{since},
+        .args = .{ since, ids },
         .rows = &buffers.login_codes,
         .refused = &refused,
     });
     const confirmations = try outboxRows(conn, .{
         .sql = outbox_confirmations_sql,
-        .args = .{},
+        .args = .{ids},
         .rows = &buffers.confirmations,
         .refused = &refused,
     });
@@ -878,8 +902,16 @@ fn outboxRow(row: pg.Row) !outbox.Row {
         .address_held = try row.get(bool, 5),
         // The queries take rows with attempts left, and setting a row aside spends them.
         .set_aside = false,
-        .account_refused = try row.get(bool, 6),
+        .provider_failure = try providerFailureAt(row, 6),
     };
+}
+
+fn providerFailureAt(row: pg.Row, column: usize) !?outbox.ProviderFailure {
+    const found = try row.get(i32, column);
+    const failures = comptime std.enums.values(outbox.ProviderFailure);
+    // The query's `case` gives 0 to the count of failures whatever is stored.
+    assert(found >= 0 and found <= failures.len);
+    return if (found == 0) null else failures[@intCast(found - 1)];
 }
 
 /// Memory `outboxEmail` copies one row's text into.
@@ -1022,9 +1054,9 @@ pub fn lockOutbox(conn: *pg.Conn) !void {
 const retry_columns = std.fmt.comptimePrint(
     \\select id, kind, attempts, sent_at is not null, created_at,
     \\  exists (select 1 from guests g where g.email = o.to_email),
-    \\  starts_with(last_error, '{s}'), last_error, to_email, subject, body_text, body_html
+    \\  {s}, last_error, to_email, subject, body_text, body_html
     \\from email_outbox o
-, .{outbox.account_refused_prefix});
+, .{provider_failure_column});
 const retry_row_sql: Lockable = .init(retry_columns ++ "\nwhere id = $1", "for update of o");
 const failed_rows_sql: Lockable = .init(std.fmt.comptimePrint(retry_columns ++
     \\
