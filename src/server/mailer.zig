@@ -675,10 +675,11 @@ const Pending = struct {
 };
 
 /// The outbox worker. `start` runs it on a thread of its own, with its own connection from the
-/// server's pool, which has one for it; `stop` ends it, for the tests. The server never stops
-/// it: SIGTERM ends the process, and being killed at any instant, mid-send included, is safe,
-/// since each row's attempt is claimed before the request goes out and every retry sends the
-/// same `Idempotency-Key`.
+/// server's pool, which has one for it; `stop` ends it between sends, or after the send in
+/// flight is recorded, and ends a wait at once. The server calls it at shutdown, once the
+/// requests in flight have finished. Being killed at any instant, mid-send included, stays
+/// safe, since each row's attempt is claimed before the request goes out and every retry sends
+/// the same `Idempotency-Key`.
 pub const Worker = struct {
     pool: *pg.Pool,
     io: std.Io,

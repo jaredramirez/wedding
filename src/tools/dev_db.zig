@@ -3,15 +3,16 @@
 //! and accepts no connection without TLS, as RDS is run in production.
 //!
 //! - `wedding dev-db` creates the cluster when there is none, starts it on the port in
-//!   `DATABASE_URL`, creates the URL's database when it is missing, and applies pending
+//!   `DATABASE_OWNER_URL`, creates the URL's database when it is missing, and applies pending
 //!   migrations. A database it created is seeded: `sample/guests.csv` goes through the import
 //!   plan and `db/apply.zig`, and its first round opens at the start of today.
 //! - `wedding dev-db stop` stops the cluster.
 //! - `wedding dev-db reset` stops it, deletes `.dev/postgres/` and starts again from nothing.
 //!
-//! Every path is relative to the directory it runs in, and the port comes from `DATABASE_URL`,
-//! so a second checkout runs its own cluster beside this one. The authority's key never leaves
-//! `.dev/postgres/`, and the server's certificate covers `localhost` and nothing else.
+//! Every path is relative to the directory it runs in, and the port comes from
+//! `DATABASE_OWNER_URL`, so a second checkout runs its own cluster beside this one. The
+//! authority's key never leaves `.dev/postgres/`, and the server's certificate covers
+//! `localhost` and nothing else.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -47,7 +48,7 @@ const sample_path = "sample/guests.csv";
 const host_name = "localhost";
 
 const postgresql_conf =
-    \\# Written by `wedding dev-db`. The port comes from DATABASE_URL each time it starts.
+    \\# Written by `wedding dev-db`. The port comes from DATABASE_OWNER_URL each time it starts.
     \\listen_addresses = 'localhost'
     \\unix_socket_directories = ''
     \\ssl = on
@@ -61,14 +62,22 @@ const postgresql_conf =
     \\synchronous_commit = off
     \\
 ;
-// Every connection needs TLS: there is no `host` or `hostnossl` line.
-const pg_hba_conf =
+// Every connection needs TLS: there is no `host` or `hostnossl` line. The two login roles must
+// give their passwords, so the server, the operator commands and the tests log in through the
+// SCRAM verifiers `db.migrate.ensureRoles` made, as production's do. The schema's owner, the
+// cluster's superuser, gets in with none. Postgres takes the first line that
+// matches, so those come first. Written at every start, so a cluster made before keeps up.
+const pg_hba_conf = std.fmt.comptimePrint(
     \\# Written by `wedding dev-db`. Only TLS connections from this machine get in.
-    \\# TYPE  DATABASE  USER  ADDRESS       METHOD
-    \\hostssl all       all   127.0.0.1/32  trust
-    \\hostssl all       all   ::1/128       trust
+    \\# TYPE  DATABASE  USER           ADDRESS       METHOD
+    \\hostssl all       {[app]s}    127.0.0.1/32  scram-sha-256
+    \\hostssl all       {[app]s}    ::1/128       scram-sha-256
+    \\hostssl all       {[query]s}  127.0.0.1/32  scram-sha-256
+    \\hostssl all       {[query]s}  ::1/128       scram-sha-256
+    \\hostssl all       all            127.0.0.1/32  trust
+    \\hostssl all       all            ::1/128       trust
     \\
-;
+, .{ .app = db.migrate.app_role, .query = db.migrate.query_role });
 
 pub const Context = struct {
     io: std.Io,
@@ -136,13 +145,44 @@ pub fn run(
         return false;
     }
     var problem: config_module.Problem = undefined;
-    const config = config_module.parse(context.environ_map, &problem) catch {
+    // The server's settings are checked, as the server would, though dev-db connects as the
+    // schema's owner.
+    const server_config = config_module.parse(context.environ_map, &problem) catch {
+        try context.w.print("dev-db: {s} {s}\n", .{ problem.variable, problem.reason });
+        return false;
+    };
+    const config = config_module.parseForOwner(context.environ_map, &problem) catch {
+        try context.w.print("dev-db: {s} {s}\n", .{ problem.variable, problem.reason });
+        return false;
+    };
+    const app_password = config_module.appPassword(context.environ_map, &problem) orelse {
+        try context.w.print("dev-db: {s} {s}\n", .{ problem.variable, problem.reason });
+        return false;
+    };
+    const query_password = config_module.queryPassword(context.environ_map, &problem) orelse {
         try context.w.print("dev-db: {s} {s}\n", .{ problem.variable, problem.reason });
         return false;
     };
     var storage: db.connect.Storage = undefined;
     const target = try checkTarget(context, &config, &storage) orelse return false;
-    const session: Session = .{ .context = context, .target = target };
+    var server_storage: db.connect.Storage = undefined;
+    var url_problem: db.connect.Problem = undefined;
+    const server_target: db.connect.Target = .{ .config = &server_config, .program = .wedding };
+    const server_options = db.connect.options(server_target, &server_storage, &url_problem) catch {
+        try context.w.print("dev-db: {s}\n", .{url_problem.message()});
+        return false;
+    };
+    if (!sameDatabase(&config, server_options)) {
+        try context.w.writeAll("dev-db: DATABASE_URL must name the host, port and database " ++
+            "DATABASE_OWNER_URL does\n");
+        return false;
+    }
+    const session: Session = .{
+        .context = context,
+        .target = target,
+        .app_password = app_password,
+        .query_password = query_password,
+    };
     return switch (command) {
         .start => start(gpa, scratch, session, buffers),
         .stop => stop(gpa, session),
@@ -154,9 +194,13 @@ pub fn run(
 const Session = struct {
     context: Context,
     target: Target,
+    /// `DATABASE_APP_PASSWORD` and `DATABASE_QUERY_PASSWORD`, which the two login roles are
+    /// given.
+    app_password: []const u8,
+    query_password: []const u8,
 };
 
-/// Where `DATABASE_URL` points, once it is checked to point at a cluster this can run.
+/// Where `DATABASE_OWNER_URL` points, once it is checked to point at a cluster this can run.
 const Target = struct {
     options: db.connect.Options,
     port: u16,
@@ -175,8 +219,8 @@ fn checkTarget(
         return null;
     };
     if (!std.mem.eql(u8, options.connect.host.?, host_name)) {
-        try context.w.writeAll("dev-db: DATABASE_URL must connect to localhost, the one host " ++
-            "name the development certificate covers\n");
+        try context.w.writeAll("dev-db: DATABASE_OWNER_URL must connect to localhost, the one " ++
+            "host name the development certificate covers\n");
         return null;
     }
     if (options.connect.tls == .verify_full and !try isClusterCa(context, config)) {
@@ -187,11 +231,24 @@ fn checkTarget(
     const database = options.auth.database.?;
     for (database) |c| {
         if (std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '_') continue;
-        try context.w.writeAll("dev-db: the database's name in DATABASE_URL may hold only " ++
+        try context.w.writeAll("dev-db: the database's name in DATABASE_OWNER_URL may hold only " ++
             "lowercase letters, digits and underscores\n");
         return null;
     }
     return .{ .options = options, .port = options.connect.port.?, .database = database };
+}
+
+/// Whether `app` names the host, port and database the owner's URL does. `isThisCluster`
+/// checks the owner's URL, since only a superuser may ask which cluster answers, so a command
+/// that then connects with `DATABASE_URL` checks this too, or it could reach another database.
+pub fn sameDatabase(owner: *const config_module.Config, app: db.connect.Options) bool {
+    var storage: db.connect.Storage = undefined;
+    var problem: db.connect.Problem = undefined;
+    const target: db.connect.Target = .{ .config = owner, .program = .wedding };
+    const options = db.connect.options(target, &storage, &problem) catch return false;
+    return std.mem.eql(u8, options.connect.host.?, app.connect.host.?) and
+        options.connect.port.? == app.connect.port.? and
+        std.mem.eql(u8, options.auth.database.?, app.auth.database.?);
 }
 
 /// Whether `DATABASE_CA_FILE` names the authority this cluster's certificate comes from.
@@ -219,11 +276,14 @@ fn start(
         if (!try removeIncomplete(context)) return false;
         try createCluster(context, target.options.auth.username);
     }
+    const hba_rewritten = try writeHba(context);
     switch (try running(gpa, session)) {
-        .this_cluster => try context.w.print(
-            "dev-db: the cluster in {s} is already running\n",
-            .{cluster_path},
-        ),
+        .this_cluster => {
+            try context.w.print("dev-db: the cluster in {s} is already running\n", .{
+                cluster_path,
+            });
+            if (hba_rewritten) try reloadConfiguration(context);
+        },
         .another_server => return false,
         .nothing => {
             var port_buffer: [16]u8 = undefined;
@@ -247,6 +307,17 @@ fn start(
     defer conn.deinit();
     const now = currentTime(context.io);
     _ = try db.migrate.migrate(&conn, now, context.w);
+    var salts: [2][db.migrate.scram_salt_bytes]u8 = undefined;
+    context.io.randomSecure(std.mem.asBytes(&salts)) catch |err| {
+        try context.w.print("dev-db: no random bytes for the roles' salts: {t}\n", .{err});
+        return err;
+    };
+    try db.migrate.ensureRoles(&conn, .{
+        .app = session.app_password,
+        .query = session.query_password,
+        .app_salt = &salts[0],
+        .query_salt = &salts[1],
+    }, context.w);
     if (created) try seed(context, &conn, scratch, buffers, now);
     try context.w.print("dev-db: running on {s}:{d} with TLS; database {s}\n", .{
         host_name,
@@ -337,9 +408,9 @@ fn reset(
     return start(gpa, scratch, session, buffers);
 }
 
-/// Whether `DATABASE_URL` reaches this checkout's development cluster, and it is running, which
-/// `wedding smoke` requires before it claims a guest. Says why not to `context.w`, except when
-/// nothing answers.
+/// Whether `DATABASE_OWNER_URL` reaches this checkout's development cluster, and it is running,
+/// which `wedding smoke` requires before it claims a guest. Says why not to `context.w`, except
+/// when nothing answers.
 pub fn isThisCluster(
     gpa: std.mem.Allocator,
     context: Context,
@@ -347,7 +418,13 @@ pub fn isThisCluster(
 ) !bool {
     var storage: db.connect.Storage = undefined;
     const target = try checkTarget(context, config, &storage) orelse return false;
-    return try running(gpa, .{ .context = context, .target = target }) == .this_cluster;
+    const session: Session = .{
+        .context = context,
+        .target = target,
+        .app_password = "",
+        .query_password = "",
+    };
+    return try running(gpa, session) == .this_cluster;
 }
 
 const Running = enum { nothing, this_cluster, another_server };
@@ -454,12 +531,36 @@ fn createCluster(context: Context, user: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     const conf_path = data_path ++ "/postgresql.conf";
     try cwd.writeFile(io, .{ .sub_path = conf_path, .data = postgresql_conf });
-    try cwd.writeFile(io, .{ .sub_path = data_path ++ "/pg_hba.conf", .data = pg_hba_conf });
+    _ = try writeHba(context);
     try cwd.writeFile(io, .{ .sub_path = complete_path, .data = "" });
     try context.w.print("dev-db: created a cluster in {s}, its certificate authority in {s}\n", .{
         data_path,
         ca_cert_path,
     });
+}
+
+const hba_path = data_path ++ "/pg_hba.conf";
+
+/// Writes `pg_hba_conf` unless the cluster's file already holds it. Returns whether it wrote.
+fn writeHba(context: Context) !bool {
+    // One byte longer than ours, so a longer file, which fills it, is not ours.
+    var buffer: [pg_hba_conf.len + 1]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.readFile(context.io, hba_path, &buffer)) |current| {
+        if (std.mem.eql(u8, current, pg_hba_conf)) return false;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    try cwd.writeFile(context.io, .{ .sub_path = hba_path, .data = pg_hba_conf });
+    try context.w.print("dev-db: wrote {s}\n", .{hba_path});
+    return true;
+}
+
+/// Has the running cluster read `pg_hba.conf` again. `running` found it answering from this
+/// checkout's data directory, so the postmaster `pg_ctl` signals is this cluster's.
+fn reloadConfiguration(context: Context) !void {
+    try runProgram(context, &.{ "pg_ctl", "reload", "--pgdata", data_path, "--silent" });
 }
 
 /// Creates the URL's database unless it exists. Returns whether it did.

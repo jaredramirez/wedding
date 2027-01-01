@@ -12,6 +12,8 @@ const import_list = @import("import.zig");
 pub const send_invites = @import("send_invites.zig");
 const core = @import("core");
 const db = @import("db");
+const config_module = @import("config");
+const aws = @import("aws");
 const limits = core.limits;
 
 const usage =
@@ -41,10 +43,13 @@ const usage =
     \\  set-rsvp <env> <party> <name> <yes|no|pending> [--apply]
     \\  plus-one <env> <party> <add|remove> <name> [--dietary <need>] [--apply]
     \\  retry-email <env> <id>|failed [--apply]   send a failed email again, or every one
+    \\  tunnel prod                           hold a tunnel to the production database open
     \\
 ;
 
 pub fn main(init: std.process.Init) !void {
+    config_module.requireStandardDescriptors("wedding", 1);
+    aws.defaultChildSignal();
     const gpa = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -202,6 +207,7 @@ const operators = [_]struct { []const u8, Operator }{
     .{ "set-rsvp", changes.setRsvp },
     .{ "plus-one", changes.plusOne },
     .{ "retry-email", changes.retryEmail },
+    .{ "tunnel", env.holdTunnel },
 };
 
 pub const operator_names = names: {
@@ -267,10 +273,21 @@ fn runOperator(
 pub const Memory = struct {
     buffers: env.Buffers,
     scratch: std.heap.FixedBufferAllocator,
+    /// Over `buffers.aws_memory`, for each call to the `aws` CLI.
+    aws: std.heap.FixedBufferAllocator,
 
+    /// `memory` must stay where it is until `deinit`: the buffers point back into it.
     pub fn init(memory: *Memory, gpa: std.mem.Allocator) !void {
         memory.buffers = try .init(gpa);
         memory.scratch = .init(memory.buffers.scratch);
+        memory.aws = .init(&memory.buffers.aws_memory.bytes);
+        memory.buffers.aws_scratch = .{ .context = memory, .reset = freshAws };
+    }
+
+    fn freshAws(context: *anyopaque) std.mem.Allocator {
+        const memory: *Memory = @ptrCast(@alignCast(context));
+        memory.aws.reset();
+        return memory.aws.allocator();
     }
 
     /// The scratch allocator, emptied, for the next command.

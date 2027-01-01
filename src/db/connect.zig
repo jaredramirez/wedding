@@ -69,6 +69,14 @@ pub const Target = struct {
     /// Connects to this database on the same server instead of the URL's, as the tests and
     /// `wedding dev-db` do.
     database: ?[]const u8 = null,
+    /// Logs in as this role instead of the URL's user, as `wedding query` does.
+    login: ?Credentials = null,
+};
+
+/// A role and its password, when the server asks for one.
+pub const Credentials = struct {
+    user: []const u8,
+    password: ?[]const u8,
 };
 
 /// The options for `target`. On `error.InvalidDatabaseUrl`, `problem` says what is wrong.
@@ -87,8 +95,13 @@ pub fn options(
     // Each decoded part is no longer than the URL, so they all fit in `storage`.
     var w: std.Io.Writer = .fixed(&storage.bytes);
     const host = try part(&w, uri.host, problem, .no_host);
-    const user = try part(&w, uri.user, problem, .no_user);
-    const password = if (uri.password) |found| try part(&w, found, problem, .no_user) else null;
+    const url_user = try part(&w, uri.user, problem, .no_user);
+    const url_password = if (uri.password) |found|
+        try part(&w, found, problem, .no_user)
+    else
+        null;
+    const user = if (target.login) |login| login.user else url_user;
+    const password = if (target.login) |login| login.password else url_password;
     const path = try part(&w, uri.path, problem, .no_database);
     const database = target.database orelse std.mem.trimStart(u8, path, "/");
     if (database.len == 0 or database.len > limits.database_name_bytes_max) {
@@ -133,10 +146,44 @@ pub fn open(
     connection: Options,
     refusal: *Refusal,
 ) !pg.Conn {
+    return openIn(io, gpa, connection, null, refusal);
+}
+
+/// `open`, over TLS that `ca` checks: the server's certificate must chain to `ca`'s bundle,
+/// and name the host `ca.requireHost` was given, whatever address the connection goes to. The
+/// tunnel to production connects this way. `connection` asks for `.require`, which makes
+/// pg.zig set no host check of its own and leave `ca`'s verify mode, store and parameters as
+/// they are (`Stream.connect` in `src/stream.zig` at e3e9bed61e), so the check is `ca`'s
+/// alone. A certificate the bundle did not sign, or that names another host, fails the TLS
+/// handshake, before the login's first byte is sent, with
+/// `error.SSLCertificationVerificationError`. `ca` must
+/// outlive the connection: pg.zig does not free a context it was handed.
+pub fn openVerifiedByCa(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    connection: Options,
+    ca: *const CaContext,
+    refusal: *Refusal,
+) !pg.Conn {
+    assert(connection.connect.tls == .require);
+    return openIn(io, gpa, connection, ca.ctx, refusal);
+}
+
+fn openIn(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    connection: Options,
+    ssl_ctx: SslCtxPointer,
+    refusal: *Refusal,
+) !pg.Conn {
     refusal.message_len = 0;
     var parameters = try sessionParameters(gpa, connection.program);
     defer parameters.deinit();
-    var conn = pg.Conn.open(io, gpa, connection.connect) catch |err| {
+    const opened = if (ssl_ctx) |ctx|
+        pg.Conn.openWithContext(io, gpa, connection.connect, ctx)
+    else
+        pg.Conn.open(io, gpa, connection.connect);
+    var conn = opened catch |err| {
         refusal.err = err;
         return err;
     };
@@ -444,6 +491,8 @@ const Login = struct {
     password: ?[]const u8,
     database: []const u8,
     program: Program,
+    /// Whether a server that asks for no password is refused.
+    password_required: bool = false,
 };
 
 fn authOptions(login: Login) pg.Conn.AuthOpts {
@@ -456,7 +505,12 @@ fn authOptions(login: Login) pg.Conn.AuthOpts {
         .startup_parameters = null,
         // RDS asks for SCRAM, and the development cluster trusts local TLS connections. A
         // server that asks for the password in the clear, or as MD5, is refused.
-        .auth_methods = .{ .none = true, .password = false, .md5 = false, .scram_sha_256 = true },
+        .auth_methods = .{
+            .none = !login.password_required,
+            .password = false,
+            .md5 = false,
+            .scram_sha_256 = true,
+        },
         .max_scram_iterations = limits.database_scram_iterations_max,
     };
 }
@@ -509,6 +563,134 @@ fn fail(problem: *Problem, found: Problem) error{InvalidDatabaseUrl} {
     problem.* = found;
     return error.InvalidDatabaseUrl;
 }
+
+/// Where a connection goes that no `DATABASE_URL` names, as the tunnel's does: a TLS
+/// connection that `openVerifiedByCa` checks.
+pub const Direct = struct {
+    host: []const u8,
+    port: u16,
+    database: []const u8,
+    login: Credentials,
+    program: Program,
+};
+
+/// The options for `direct`. Its strings must outlive them.
+pub fn directOptions(direct: Direct) Options {
+    assert(direct.database.len > 0 and direct.database.len <= limits.database_name_bytes_max);
+    return .{
+        .connect = connectOptions(direct.host, direct.port, .require),
+        .program = direct.program,
+        .auth = authOptions(.{
+            .user = direct.login.user,
+            .password = direct.login.password,
+            .database = direct.database,
+            .program = direct.program,
+            // RDS always asks for SCRAM; a server on the far end that asks for nothing is not it.
+            .password_required = true,
+        }),
+    };
+}
+
+/// pg.zig's pointer to an OpenSSL `SSL_CTX`, the type `Conn.openWithContext` takes, so the
+/// declarations below hand it the same type its own translation of `openssl/ssl.h` has.
+const SslCtxPointer = @typeInfo(@TypeOf(pg.Conn.openWithContext)).@"fn".param_types[3].?;
+const SslMethod = opaque {};
+
+// The OpenSSL calls `CaContext` makes, in the `libssl` pg.zig links.
+// `SSL_CTX_set_min_proto_version` and `SSL_CTX_set_mode` are macros over `SSL_CTX_ctrl`, with
+// these values from OpenSSL 3's `ssl.h` and `prov_ssl.h`.
+extern "ssl" fn TLS_client_method() ?*const SslMethod;
+extern "ssl" fn SSL_CTX_new(method: ?*const SslMethod) SslCtxPointer;
+extern "ssl" fn SSL_CTX_free(ctx: SslCtxPointer) void;
+extern "ssl" fn SSL_CTX_ctrl(
+    ctx: SslCtxPointer,
+    cmd: c_int,
+    larg: c_long,
+    parg: ?*anyopaque,
+) c_long;
+extern "ssl" fn SSL_CTX_load_verify_locations(
+    ctx: SslCtxPointer,
+    ca_file: ?[*:0]const u8,
+    ca_path: ?[*:0]const u8,
+) c_int;
+extern "ssl" fn SSL_CTX_set_verify(
+    ctx: SslCtxPointer,
+    mode: c_int,
+    callback: ?*const anyopaque,
+) void;
+const ssl_ctrl_mode = 33;
+const ssl_ctrl_set_min_proto_version = 123;
+const ssl_mode_auto_retry = 0x4;
+const tls1_2_version = 0x0303;
+const ssl_verify_peer = 0x1;
+
+/// A TLS client context that trusts the certificate authorities in one bundle, and, once
+/// `requireHost` names one, checks the certificate's host name against that name rather than
+/// the address the connection goes to. pg.zig has no such mode, since its `verify_full` checks
+/// the host it connects to, and a tunnel's local address is never the name on the database's
+/// certificate. So through the tunnel the check is libpq's `verify-full` with `hostaddr`: a
+/// server that is not the database, such as another program on the tunnel's port, a
+/// development cluster or another RDS instance, fails the handshake. It takes TLS 1.2 or later
+/// and retries reads as pg.zig's own contexts do.
+pub const CaContext = struct {
+    ctx: SslCtxPointer,
+
+    pub const Error = error{ TlsContextFailed, CaFileUnreadable, CaFileTooLong };
+
+    /// Loads the bundle at `ca_file`. A file that is missing, unreadable or holds no
+    /// certificate is refused with `error.CaFileUnreadable`.
+    pub fn init(ca_file: []const u8) Error!CaContext {
+        var path: [limits.database_ca_file_bytes_max + 1]u8 = undefined;
+        if (ca_file.len == 0 or ca_file.len > limits.database_ca_file_bytes_max) {
+            return error.CaFileTooLong;
+        }
+        @memcpy(path[0..ca_file.len], ca_file);
+        path[ca_file.len] = 0;
+        const ctx = SSL_CTX_new(TLS_client_method() orelse return error.TlsContextFailed) orelse
+            return error.TlsContextFailed;
+        errdefer SSL_CTX_free(ctx);
+        if (SSL_CTX_ctrl(ctx, ssl_ctrl_set_min_proto_version, tls1_2_version, null) != 1) {
+            return error.TlsContextFailed;
+        }
+        // Returns the new mode, which holds the bit just set.
+        _ = SSL_CTX_ctrl(ctx, ssl_ctrl_mode, ssl_mode_auto_retry, null);
+        const ca_path: [*:0]const u8 = path[0..ca_file.len :0];
+        if (SSL_CTX_load_verify_locations(ctx, ca_path, null) != 1) {
+            return error.CaFileUnreadable;
+        }
+        SSL_CTX_set_verify(ctx, ssl_verify_peer, null);
+        return .{ .ctx = ctx };
+    }
+
+    /// Has every handshake on this context also require that the certificate name `host`, a
+    /// name or a wildcard matching a whole label of it, as libpq's `verify-full` does, whatever
+    /// address the connection goes to: through the tunnel, the RDS endpoint's name that
+    /// Parameter Store holds. So a certificate the bundle signed for another RDS instance is
+    /// refused too.
+    pub fn requireHost(ca: *CaContext, host: []const u8) error{TlsContextFailed}!void {
+        assert(host.len > 0);
+        const param = SSL_CTX_get0_param(ca.ctx) orelse return error.TlsContextFailed;
+        X509_VERIFY_PARAM_set_hostflags(param, x509_check_flag_no_partial_wildcards);
+        if (X509_VERIFY_PARAM_set1_host(param, host.ptr, host.len) != 1) {
+            return error.TlsContextFailed;
+        }
+    }
+
+    pub fn deinit(ca: *CaContext) void {
+        SSL_CTX_free(ca.ctx);
+        ca.* = undefined;
+    }
+};
+
+const X509VerifyParam = opaque {};
+extern "ssl" fn SSL_CTX_get0_param(ctx: SslCtxPointer) ?*X509VerifyParam;
+extern "crypto" fn X509_VERIFY_PARAM_set1_host(
+    param: *X509VerifyParam,
+    name: [*]const u8,
+    name_len: usize,
+) c_int;
+extern "crypto" fn X509_VERIFY_PARAM_set_hostflags(param: *X509VerifyParam, flags: c_uint) void;
+const x509_check_flag_no_partial_wildcards = 0x4;
 
 fn testConfig(database_url: []const u8, ca_file: ?[]const u8) Config {
     return .{

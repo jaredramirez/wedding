@@ -40,6 +40,12 @@ pub const request_timeout_seconds_max = 10;
 pub const keepalive_timeout_seconds_max = 30;
 pub const write_timeout_seconds_max = 10;
 pub const requests_per_connection_max = 128;
+/// Seconds the server gives the requests in flight and the outbox worker's send to finish once
+/// SIGTERM or SIGINT arrives. After it the process exits anyway, saying so. It covers the
+/// longest a send takes, Resend's whole call and the database write that records it, so a
+/// worker cut short at the limit is one stuck where no timeout reaches, such as a DNS lookup.
+/// systemd's `TimeoutStopSec` for the service must be longer than this.
+pub const shutdown_seconds_max = 30;
 
 /// Bytes of one log line. A longer line is cut short.
 pub const log_line_bytes_max = 1024;
@@ -209,6 +215,11 @@ pub const resend_request_bytes_max = 128 +
 pub const mailer_log_bytes_max = 512 + email_text_bytes_max * (16 + 1);
 /// Bytes of the outbox worker thread's stack. Its buffers are on the heap, from `init`.
 pub const outbox_worker_stack_bytes = 8 * 1024 * 1024;
+/// Bytes of the stack of the server's thread that waits for SIGTERM, SIGINT and SIGHUP, which
+/// holds a log line and little else. glibc carves each thread's static TLS, about 256 KiB in the
+/// server (`readelf -l`, the TLS segment), out of its stack, and refuses a stack that cannot
+/// hold it.
+pub const signal_thread_stack_bytes = 1024 * 1024;
 
 // Time.
 
@@ -305,6 +316,65 @@ pub const migration_version_bytes_max = 64;
 pub const invite_template_bytes_max = 1024;
 /// Bytes of `BASE_URL`, such as `https://wedding.jaredramirez.omg.lol`.
 pub const base_url_bytes_max = 128;
+
+// The deploy and the tunnel to production, which call the `aws` CLI.
+
+/// Arguments of one call to the CLI, its program's words included.
+pub const aws_args_max = 24;
+/// Seconds one call to the CLI may take. It starts Python and may refresh credentials, so a
+/// few seconds are usual; past this it is stopped and the command fails.
+pub const aws_call_seconds_max = 60;
+/// Bytes of the CLI's standard output that a command reads: a handful of parameters as JSON.
+pub const aws_output_bytes_max = 64 * 1024;
+/// Bytes of its standard error that a command reads, of which the first line is printed.
+pub const aws_error_bytes_max = 16 * 1024;
+/// Bytes of that first line a failure quotes.
+pub const aws_error_line_bytes_max = 240;
+/// Bytes of one call's memory: both streams as they grow, or what the JSON parses into.
+pub const aws_memory_bytes_max = 4 * (aws_output_bytes_max + aws_error_bytes_max);
+/// Bytes of the line that says why a call failed.
+pub const aws_failure_bytes_max = 512;
+/// Bytes of one parameter's value. The longest is `EMAIL_FROM`, at most `email_from_bytes_max`.
+pub const aws_parameter_bytes_max = 1024;
+/// Bytes of a database password the deploy or the tunnel takes.
+pub const password_bytes_min = 16;
+pub const password_bytes_max = 128;
+/// Bytes of the env file `wedding-release --env-file` reads and `sync-env` writes: eleven
+/// variables, the longest `DATABASE_URL` and `EMAIL_FROM`.
+pub const env_file_bytes_max = 8 * 1024;
+/// Lines of it, blank lines and comments included.
+pub const env_file_lines_max = 64;
+/// Bytes of a path `wedding-release` takes as an argument, such as the env file's.
+pub const release_path_bytes_max = 1024;
+/// Seconds `activate` waits for the restarted service's `/healthz` to answer 200.
+pub const activate_health_seconds_max = 30;
+/// Seconds it keeps asking once `/healthz` answered 200, so a release that answers and then
+/// dies, or that systemd restarts in a loop, fails the check. Every answer in them must be 200.
+pub const activate_settle_seconds = 10;
+/// Milliseconds between two of its requests to `/healthz`.
+pub const activate_poll_ms = 500;
+/// Seconds one request to `/healthz` may take, connect to last byte, before it counts as no
+/// answer.
+pub const activate_request_seconds_max = 5;
+/// Seconds one `systemctl restart` may take. systemd's own stop timeout for the service,
+/// `TimeoutStopSec`, is within it, so a restart that does not return in it is a failure.
+pub const activate_restart_seconds_max = 120;
+/// Bytes of the health check's answer that `activate` reads: the status line and a little.
+pub const activate_response_bytes_max = 1024;
+/// Seconds the tunnel's port may take to accept a connection once its session starts, which
+/// is the CLI and the Session Manager plugin starting and AWS opening the session.
+pub const tunnel_open_seconds_max = 60;
+/// Milliseconds between two tries at the tunnel's port while it opens.
+pub const tunnel_poll_ms = 200;
+/// Seconds the tunnel's session gets to end after SIGINT, which has the Session Manager plugin
+/// tell AWS the session is over, a request to AWS; then it gets SIGTERM.
+pub const tunnel_interrupt_seconds_max = 5;
+/// Seconds the tunnel's session gets to end after SIGTERM, after which it gets SIGKILL.
+pub const tunnel_close_seconds_max = 2;
+/// Seconds the TLS handshake and the login through an open tunnel may take, a few round trips
+/// through AWS, before the command closes the tunnel and stops. pg.zig's connect has no bound
+/// of its own, so a far end that accepts and says nothing would hold it forever.
+pub const tunnel_login_seconds_max = 20;
 
 // The model. Unlike the database, the model holds every session, code and email in memory,
 // so its tests bound how many steps a sequence takes.
@@ -421,6 +491,11 @@ comptime {
     assert(database_connections_max <= std.math.maxInt(u16));
     // The worker's whole call to Resend includes its connect.
     assert(resend_connect_timeout_ms_max < resend_send_timeout_ms_max);
+    // A send in flight and the claim and record around it finish before the shutdown's limit.
+    assert(resend_send_timeout_ms_max + 2 * database_socket_timeout_ms_max <
+        shutdown_seconds_max * 1000);
+    // So does a handler's response held up by a client that reads slowly.
+    assert(write_timeout_seconds_max < shutdown_seconds_max);
     assert(outbox_attempts_max <= std.math.maxInt(u8));
     assert(outbox_idle_ms <= outbox_provider_wait_ms_max);
     assert(outbox_pace_rows_max >= outbox_batch_max);

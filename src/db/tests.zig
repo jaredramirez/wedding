@@ -45,9 +45,15 @@ const admin_database = "postgres";
 /// A database of the test's own, on the cluster `DATABASE_URL` names.
 pub const TestDb = struct {
     env: std.process.Environ.Map,
+    /// The app role's, from `DATABASE_URL`, which `open` connects with, as the server does.
     config: config_module.Config,
     storage: connect.Storage,
     options: connect.Options,
+    /// The schema owner's, from `DATABASE_OWNER_URL`, which makes, migrates and drops the
+    /// database, and `openOwner` connects with.
+    owner_config: config_module.Config,
+    owner_storage: connect.Storage,
+    owner_options: connect.Options,
     name_buffer: NameBuffer,
 
     /// Creates the database, with every migration applied when `migrated` is set.
@@ -68,6 +74,16 @@ pub const TestDb = struct {
             std.debug.print("test-db: {s}\n", .{url_problem.message()});
             return err;
         };
+        test_db.owner_config = config_module.parseForOwner(&test_db.env, &problem) catch |err| {
+            std.debug.print("test-db: {s} {s}\n", .{ problem.variable, problem.reason });
+            return err;
+        };
+        const owner: connect.Target = .{ .config = &test_db.owner_config, .program = .wedding };
+        const storage = &test_db.owner_storage;
+        test_db.owner_options = connect.options(owner, storage, &url_problem) catch |err| {
+            std.debug.print("test-db: {s}\n", .{url_problem.message()});
+            return err;
+        };
         const now_seconds = secondsNow();
         _ = testDatabaseName(&test_db.name_buffer, now_seconds);
 
@@ -79,11 +95,19 @@ pub const TestDb = struct {
         }
         try execName(&admin, "create database \"{s}\"", test_db.name());
         if (options.migrated) {
-            var conn = try test_db.open();
+            var conn = try test_db.openOwner();
             defer conn.deinit();
-            var output: [256]u8 = undefined;
+            var output: [512]u8 = undefined;
             var w: std.Io.Writer = .fixed(&output);
             _ = try migrate.migrate(&conn, test_now, &w);
+            // The roles are the cluster's, made by `wedding dev-db`; the grants are this
+            // database's.
+            migrate.grantRoles(&conn, &w) catch |err| {
+                std.debug.print("test-db: {s}run wedding dev-db, which makes the roles\n", .{
+                    w.buffered(),
+                });
+                return err;
+            };
         }
         return test_db;
     }
@@ -92,18 +116,32 @@ pub const TestDb = struct {
         return &test_db.name_buffer;
     }
 
-    /// A new connection to the test's database.
+    /// A new connection to the test's database as the app's role, with production's
+    /// privileges, so a grant missing from `migrate.app_grants` fails here.
     pub fn open(test_db: *const TestDb) !pg.Conn {
-        return test_db.openDatabase(test_db.name());
-    }
-
-    fn openDatabase(test_db: *const TestDb, database: []const u8) !pg.Conn {
         var auth = test_db.options.auth;
-        auth.database = database;
+        auth.database = test_db.name();
         return pg.Conn.openAndAuth(
             std.testing.io,
             std.testing.allocator,
             test_db.options.connect,
+            auth,
+        );
+    }
+
+    /// A new connection as the schema's owner, for set-up and observation the app may not
+    /// do: DDL, the migrations, reading other sessions, ending one.
+    pub fn openOwner(test_db: *const TestDb) !pg.Conn {
+        return test_db.openDatabase(test_db.name());
+    }
+
+    fn openDatabase(test_db: *const TestDb, database: []const u8) !pg.Conn {
+        var auth = test_db.owner_options.auth;
+        auth.database = database;
+        return pg.Conn.openAndAuth(
+            std.testing.io,
+            std.testing.allocator,
+            test_db.owner_options.connect,
             auth,
         );
     }
@@ -259,7 +297,7 @@ const TestScratch = struct {
 test "migrate applies 0001 once, a second run applies nothing, and status changes nothing" {
     const test_db = try TestDb.create(.{ .migrated = false });
     defer test_db.destroy();
-    var conn = try test_db.open();
+    var conn = try test_db.openOwner();
     defer conn.deinit();
     var output: [512]u8 = undefined;
 
@@ -338,7 +376,7 @@ test "a run drops the test databases a stopped run left, and none a running one 
 test "migrate and status write each failure as one line and return it" {
     const test_db = try TestDb.create(.{ .migrated = false });
     defer test_db.destroy();
-    var conn = try test_db.open();
+    var conn = try test_db.openOwner();
     defer conn.deinit();
     var output: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&output);
@@ -372,7 +410,7 @@ test "migrate and status write each failure as one line and return it" {
 test "a migrate whose read outlasts its socket timeout sends no unlock and logs no error" {
     const test_db = try TestDb.create(.{ .migrated = true });
     defer test_db.destroy();
-    var holder = try test_db.open();
+    var holder = try test_db.openOwner();
     defer holder.deinit();
     try holder.begin();
     _ = try holder.exec("lock table schema_migrations in access exclusive mode", .{});
@@ -403,15 +441,18 @@ test "the server may start with every migration or more, and not with one missin
     defer test_db.destroy();
     var conn = try test_db.open();
     defer conn.deinit();
+    // The server reads as the app's role; the migrations the owner's.
+    var owner = try test_db.openOwner();
+    defer owner.deinit();
     var applied: migrate.Applied = undefined;
 
     try std.testing.expect((try migrate.pending(&conn, &applied)).mayStart());
     // A release whose migration this binary has never seen has run against the database.
     const ahead_sql = "insert into schema_migrations values ('0002_later.sql', $1)";
-    _ = try conn.exec(ahead_sql, .{test_now.microseconds()});
+    _ = try owner.exec(ahead_sql, .{test_now.microseconds()});
     try std.testing.expect((try migrate.pending(&conn, &applied)).mayStart());
 
-    _ = try conn.exec("delete from schema_migrations where version = '0001_init.sql'", .{});
+    _ = try owner.exec("delete from schema_migrations where version = '0001_init.sql'", .{});
     const missing = try migrate.pending(&conn, &applied);
     try std.testing.expect(!missing.mayStart());
     try std.testing.expectEqual(1, missing.pending_count);
@@ -571,13 +612,16 @@ test "agreement: after every step of every generated sequence, Postgres holds wh
     defer test_db.destroy();
     var conn = try test_db.open();
     defer conn.deinit();
+    // Emptying the tables between sequences is the test's, and `truncate` the owner's.
+    var owner = try test_db.openOwner();
+    defer owner.deinit();
 
     var prng: std.Random.DefaultPrng = .init(agreement_seed);
     const random = prng.random();
     var seen: std.EnumSet(std.meta.Tag(Action)) = .empty;
     var loader_runs: usize = 0;
     for (0..agreement_sequences_count) |_| {
-        _ = try conn.exec(truncate_sql, .{});
+        _ = try owner.exec(truncate_sql, .{});
         var input: [agreement_input_bytes]u8 = undefined;
         try writeSequence(random, &input);
         var smith: std.testing.Smith = .{ .in = &input };
@@ -1179,10 +1223,12 @@ fn applyQueuedEmail(conn: *pg.Conn) !void {
 test "an insert a trigger drops is an error that rolls back, not a crash" {
     const test_db = try TestDb.create(.{ .migrated = true });
     defer test_db.destroy();
+    var owner = try test_db.openOwner();
+    defer owner.deinit();
     var conn = try test_db.open();
     defer conn.deinit();
     // Something outside the code: a trigger, in this test's own database, that drops the row.
-    _ = try conn.exec(
+    _ = try owner.exec(
         \\create function drop_row() returns trigger language plpgsql as $$
         \\begin return null; end $$;
         \\create trigger drop_outbox before insert on email_outbox
@@ -1200,6 +1246,9 @@ test "importCurrent loads the most rounds, parties and guests, and one more of a
     defer shared_scratch.reset();
     var conn = try test_db.open();
     defer conn.deinit();
+    // Filling and emptying the tables is the test's set-up, the owner's.
+    var owner = try test_db.openOwner();
+    defer owner.deinit();
     const fill_sql = std.fmt.comptimePrint(
         \\insert into invite_rounds (name) select 'Round ' || n from generate_series(1, {d}) n;
         \\insert into parties (label, round_id, max_plus_ones)
@@ -1218,7 +1267,7 @@ test "importCurrent loads the most rounds, parties and guests, and one more of a
         limits.parties_max,
         limits.guests_max - limits.listed_guests_max,
     });
-    _ = try conn.exec(fill_sql, .{});
+    _ = try owner.exec(fill_sql, .{});
 
     var buffers: load.ImportBuffers = undefined;
     const current = try load.importCurrent(&conn, shared_scratch.scratch(), &buffers, .read);
@@ -1243,18 +1292,18 @@ test "importCurrent loads the most rounds, parties and guests, and one more of a
     };
     for (one_more) |extra| {
         shared_scratch.reset();
-        _ = try conn.exec(extra.add, .{});
+        _ = try owner.exec(extra.add, .{});
         const scratch = shared_scratch.scratch();
         const loaded = load.importCurrent(&conn, scratch, &buffers, .read);
         try std.testing.expectError(error.TooManyRows, loaded);
-        _ = try conn.exec(extra.remove, .{});
+        _ = try owner.exec(extra.remove, .{});
     }
 }
 
 test "migrate reads the most applied versions, and one more is too many" {
     const test_db = try TestDb.create(.{ .migrated = true });
     defer test_db.destroy();
-    var conn = try test_db.open();
+    var conn = try test_db.openOwner();
     defer conn.deinit();
     // Versions a later binary applied, which this one does not know.
     const fill_sql = std.fmt.comptimePrint(
@@ -1339,15 +1388,15 @@ const Migrate = struct {
 test "two migrations started at once on an empty database apply each file once" {
     const test_db = try TestDb.create(.{ .migrated = false });
     defer test_db.destroy();
-    var holder = try test_db.open();
+    var holder = try test_db.openOwner();
     defer holder.deinit();
-    var observer = try test_db.open();
+    var observer = try test_db.openOwner();
     defer observer.deinit();
     const lock_sql = "select pg_advisory_lock($1)";
     _ = try holder.exec(lock_sql, .{migrate.advisory_lock_key});
 
     var waiters: [2]Waiter(Migrate) = undefined;
-    for (&waiters) |*waiter| waiter.* = .{ .conn = try test_db.open(), .body = .{} };
+    for (&waiters) |*waiter| waiter.* = .{ .conn = try test_db.openOwner(), .body = .{} };
     defer for (&waiters) |*waiter| waiter.conn.deinit();
     for (&waiters) |*waiter| try waiter.start();
     // Both wait for the lock `holder` has, so both start together once it lets go.
@@ -1670,16 +1719,19 @@ test "a loader waiting on a row that is moved meanwhile answers with the row as 
 
 const test_key: token.SecretKey = .{ .bytes = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" };
 
-/// Sets the database `DATABASE_URL` in `environ` names to `database`, as a command run against
-/// a test's database is given: the URL is `postgresql://.../<database>?...`.
+/// Sets the database `DATABASE_URL` and `DATABASE_OWNER_URL` in `environ` name to `database`, as
+/// a command run against a test's database is given: the URL is `postgresql://.../<database>?...`.
 pub fn pointAt(environ: *std.process.Environ.Map, database: []const u8) !void {
-    const url = environ.get("DATABASE_URL").?;
-    const query_start = std.mem.findScalar(u8, url, '?') orelse url.len;
-    const path_start = std.mem.findScalarLast(u8, url[0..query_start], '/').? + 1;
-    var buffer: [limits.database_url_bytes_max]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buffer);
-    try w.print("{s}{s}{s}", .{ url[0..path_start], database, url[query_start..] });
-    try environ.put("DATABASE_URL", w.buffered());
+    // Both, so `dev`'s check that they name one database holds, as it does in the dev shell.
+    for ([_][]const u8{ "DATABASE_URL", "DATABASE_OWNER_URL" }) |variable| {
+        const url = environ.get(variable) orelse continue;
+        const query_start = std.mem.findScalar(u8, url, '?') orelse url.len;
+        const path_start = std.mem.findScalarLast(u8, url[0..query_start], '/').? + 1;
+        var buffer: [limits.database_url_bytes_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try w.print("{s}{s}{s}", .{ url[0..path_start], database, url[query_start..] });
+        try environ.put(variable, w.buffered());
+    }
 }
 
 pub fn countRows(conn: *pg.Conn, sql: []const u8) !i64 {
@@ -2231,7 +2283,9 @@ fn socketTimeoutsMs(conn: *pg.Conn) ![2]u64 {
 }
 
 fn openAs(test_db: *const TestDb, program: connect.Program) !pg.Conn {
-    var options = test_db.options;
+    // Each program as the role it logs in as in production: `wedding-release` as the schema's
+    // owner, the others as the app's.
+    var options = if (program == .@"wedding-release") test_db.owner_options else test_db.options;
     options.program = program;
     options.auth.application_name = @tagName(program);
     options.auth.database = test_db.name();
@@ -2535,7 +2589,8 @@ const failing_setup_sql = std.fmt.comptimePrint(
     \\insert into guests (party_id, name, invited_by)
     \\  select 2, 'Guest ' || n, 'groom' from generate_series(1, {d}) n;
     \\create table deferred_ids (id integer unique deferrable initially deferred);
-, .{limits.party_guests_max + 1});
+    \\grant select, insert on deferred_ids to {s};
+, .{ limits.party_guests_max + 1, migrate.app_role });
 
 fn failOwn(conn: *pg.Conn) !void {
     _ = try conn.exec(inserted_party_sql, .{});
@@ -2594,7 +2649,7 @@ test "a transaction whose body or commit fails ends, frees its locks, and the po
     const test_db = try TestDb.create(.{ .migrated = true });
     defer test_db.destroy();
     defer shared_scratch.reset();
-    var setup = try test_db.open();
+    var setup = try test_db.openOwner();
     defer setup.deinit();
     _ = try setup.exec(open_round_sql, .{test_now.microseconds()});
     _ = try setup.exec(one_place_left_sql, .{});
@@ -3287,4 +3342,450 @@ fn outboxText(comptime column: []const u8, sql: []const u8) StoredCase {
         .id = 1,
         .column = column,
     });
+}
+
+// The query role `wedding query` logs in as, and the TLS check the tunnel connects with.
+
+/// A connection to `test_db`'s database as `user`, with `password`.
+fn openAsRole(test_db: *const TestDb, user: []const u8, password: ?[]const u8) !pg.Conn {
+    var auth = test_db.options.auth;
+    auth.database = test_db.name();
+    auth.username = user;
+    auth.password = password;
+    return pg.Conn.openAndAuth(
+        std.testing.io,
+        std.testing.allocator,
+        test_db.options.connect,
+        auth,
+    );
+}
+
+/// Runs `sql`, which Postgres must refuse with a message that holds `message`.
+fn expectDenied(conn: *pg.Conn, sql: []const u8, message: []const u8) !void {
+    std.testing.expectError(error.PG, conn.exec(sql, .{})) catch |err| {
+        std.debug.print("{s} was not refused\n", .{sql});
+        return err;
+    };
+    const found = conn.err.?.message;
+    if (std.mem.find(u8, found, message) == null) {
+        std.debug.print("{s}: expected \"{s}\", got \"{s}\"\n", .{ sql, message, found });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn ensureRole(conn: *pg.Conn, role: []const u8, password: []const u8, w: *std.Io.Writer) !void {
+    var salt: [migrate.scram_salt_bytes]u8 = undefined;
+    std.testing.io.random(&salt);
+    return migrate.ensureRole(conn, .{
+        .role = role,
+        .kind = .query,
+        .password = password,
+        .salt = &salt,
+    }, w);
+}
+
+test "the query role reads every app table, writes none, and may call no superuser function" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var admin = try test_db.openOwner();
+    defer admin.deinit();
+    var problem: config_module.Problem = undefined;
+    const password = config_module.queryPassword(&test_db.env, &problem).?;
+    // As `wedding dev-db` left it, which other tests log in as at the same time, so this test
+    // changes nothing of the role's.
+    try std.testing.expectError(
+        error.PG,
+        openAsRole(test_db, migrate.query_role, "not-the-password-at-all"),
+    );
+    var conn = try openAsRole(test_db, migrate.query_role, password);
+    defer conn.deinit();
+    {
+        var row = (try conn.row("show default_transaction_read_only", .{})).?;
+        defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
+        try std.testing.expectEqualStrings("on", try row.get([]const u8, 0));
+    }
+
+    // Every table the migrations made, each read in full.
+    var tables_buffer: [64][64]u8 = undefined;
+    var tables_count: usize = 0;
+    {
+        var result = try conn.query(
+            "select tablename from pg_tables where schemaname = 'public' order by tablename",
+            .{},
+        );
+        defer result.deinit();
+        while (try result.next()) |row| {
+            const table = try row.get([]const u8, 0);
+            @memcpy(tables_buffer[tables_count][0..table.len], table);
+            tables_buffer[tables_count][table.len] = 0;
+            tables_count += 1;
+        }
+    }
+    try std.testing.expect(tables_count >= 6);
+    for (tables_buffer[0..tables_count]) |*table_bytes| {
+        const table = std.mem.sliceTo(table_bytes, 0);
+        var sql_buffer: [128]u8 = undefined;
+        const sql = try std.fmt.bufPrint(&sql_buffer, "select count(*) from \"{s}\"", .{table});
+        _ = try countRows(&conn, sql);
+    }
+
+    // Not the password verifiers, as `pg_read_all_data` would let it.
+    try expectDenied(
+        &conn,
+        "select rolpassword from pg_authid",
+        "permission denied for table pg_authid",
+    );
+    try std.testing.expectEqual(0, try countRows(
+        &conn,
+        "select count(*) from pg_auth_members m join pg_roles r on r.oid = m.member " ++
+            "where r.rolname = current_user",
+    ));
+    try expectDenied(&conn, "delete from guests", "read-only transaction");
+    // A session that asks to write is still refused, by the role's privileges.
+    _ = try conn.exec("set session characteristics as transaction read write", .{});
+    try expectDenied(&conn, "delete from guests", "permission denied for table guests");
+    try expectDenied(
+        &conn,
+        "insert into schema_migrations (version, applied_at) values ('x', now())",
+        "permission denied",
+    );
+    try expectDenied(&conn, "create table probe (a int)", "permission denied for schema public");
+    try expectDenied(
+        &conn,
+        "select pg_reload_conf()",
+        "permission denied for function pg_reload_conf",
+    );
+    try expectDenied(
+        &conn,
+        "select pg_read_file('postgresql.conf')",
+        "permission denied for function pg_read_file",
+    );
+    try expectDenied(
+        &conn,
+        "select pg_stat_reset()",
+        "permission denied for function pg_stat_reset",
+    );
+    try expectDenied(
+        &conn,
+        "select pg_replication_origin_create('probe')",
+        "permission denied for function pg_replication_origin_create",
+    );
+    var pid_row = (try admin.row("select pg_backend_pid()", .{})).?;
+    const admin_pid = try pid_row.get(i32, 0);
+    try pid_row.deinit();
+    var sql_buffer: [64]u8 = undefined;
+    const terminate = try std.fmt.bufPrint(
+        &sql_buffer,
+        "select pg_terminate_backend({d})",
+        .{admin_pid},
+    );
+    try expectDenied(&conn, terminate, "permission denied to terminate process");
+    // The superuser's session lives on.
+    try std.testing.expectEqual(1, try countRows(&admin, "select 1::bigint"));
+}
+
+test "ensureRole makes the query role twice over, repairs what it sets, and refuses more" {
+    const test_db = try TestDb.create(.{ .migrated = false });
+    defer test_db.destroy();
+    var admin = try test_db.openOwner();
+    defer admin.deinit();
+    const probe = "wedding_query_probe";
+    _ = try admin.exec("drop role if exists " ++ probe, .{});
+    defer _ = admin.exec("drop role if exists " ++ probe, .{}) catch |err|
+        std.debug.print("cannot drop {s}: {t}\n", .{ probe, err });
+    var output: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&output);
+    const verifier_sql = "select rolpassword from pg_authid where rolname = '" ++ probe ++ "'";
+    try ensureRole(&admin, probe, "first-password-of-probe", &w);
+    var first: [migrate.scram_verifier_bytes]u8 = undefined;
+    {
+        var row = (try admin.row(verifier_sql, .{})).?;
+        defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
+        @memcpy(&first, (try row.get([]const u8, 0))[0..first.len]);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, &first, "SCRAM-SHA-256$4096:"));
+    // Again with another password: a new verifier, and nothing else changes.
+    try ensureRole(&admin, probe, "second-password-of-probe", &w);
+    {
+        var row = (try admin.row(verifier_sql, .{})).?;
+        defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
+        try std.testing.expect(!std.mem.eql(u8, &first, (try row.get([]const u8, 0))));
+    }
+    const settings_sql = "select count(*) from pg_db_role_setting s join pg_roles r on " ++
+        "r.oid = s.setrole where r.rolname = '" ++ probe ++ "' and " ++
+        "'default_transaction_read_only=on' = any(s.setconfig)";
+    try std.testing.expectEqual(1, try countRows(&admin, settings_sql));
+
+    // What it sets, broken by hand, it sets back, and a setting it does not make, such as one
+    // the role set on itself, it takes away.
+    _ = try admin.exec("alter role " ++ probe ++ " nologin valid until '2000-01-01'", .{});
+    _ = try admin.exec("alter role " ++ probe ++ " reset default_transaction_read_only", .{});
+    _ = try admin.exec("alter role " ++ probe ++ " set statement_timeout = 1", .{});
+    try ensureRole(&admin, probe, "second-password-of-probe", &w);
+    const sound_sql = "select count(*) from pg_roles where rolname = '" ++ probe ++ "' and " ++
+        "rolcanlogin and rolvaliduntil = 'infinity'";
+    try std.testing.expectEqual(1, try countRows(&admin, sound_sql));
+    const only_sql = "select count(*) from pg_db_role_setting s join pg_roles r on " ++
+        "r.oid = s.setrole where r.rolname = '" ++ probe ++ "' and " ++
+        "s.setconfig = '{default_transaction_read_only=on}'";
+    try std.testing.expectEqual(1, try countRows(&admin, only_sql));
+
+    // What it does not give, it refuses to leave in place, naming it.
+    const extras = [_]struct { grant: []const u8, revoke: []const u8, named: []const u8 }{
+        .{
+            .grant = "alter role " ++ probe ++ " createdb",
+            .revoke = "alter role " ++ probe ++ " nocreatedb",
+            .named = "createdb",
+        },
+        .{
+            .grant = "alter role " ++ probe ++ " bypassrls",
+            .revoke = "alter role " ++ probe ++ " nobypassrls",
+            .named = "bypassrls",
+        },
+        .{
+            .grant = "grant pg_read_all_data to " ++ probe,
+            .revoke = "revoke pg_read_all_data from " ++ probe,
+            .named = "pg_read_all_data",
+        },
+        .{
+            .grant = "grant pg_write_all_data to " ++ probe,
+            .revoke = "revoke pg_write_all_data from " ++ probe,
+            .named = "pg_write_all_data",
+        },
+    };
+    for (extras) |extra| {
+        _ = try admin.exec(extra.grant, .{});
+        w = .fixed(&output);
+        try std.testing.expectError(
+            error.RoleHoldsMore,
+            ensureRole(&admin, probe, "second-password-of-probe", &w),
+        );
+        try std.testing.expect(std.mem.find(u8, w.buffered(), extra.named) != null);
+        _ = try admin.exec(extra.revoke, .{});
+    }
+    w = .fixed(&output);
+    try ensureRole(&admin, probe, "second-password-of-probe", &w);
+    try std.testing.expectEqualStrings(
+        "roles: " ++ probe ++ " is made: it reads the app's tables and writes none\n",
+        w.buffered(),
+    );
+}
+
+test "the tunnel's TLS check wants the authority and the name, at an address the name is not" {
+    const test_db = try TestDb.create(.{ .migrated = false });
+    defer test_db.destroy();
+    const options = connect.directOptions(.{
+        // The certificate names localhost alone.
+        .host = "127.0.0.1",
+        .port = test_db.options.connect.port.?,
+        .database = test_db.name(),
+        .login = .{
+            .user = test_db.options.auth.username,
+            .password = test_db.options.auth.password,
+        },
+        .program = .wedding,
+    });
+    var refusal: connect.Refusal = undefined;
+    {
+        var ca = try connect.CaContext.init(test_db.config.database_ca_file.?);
+        defer ca.deinit();
+        try ca.requireHost("localhost");
+        var conn = try connect.openVerifiedByCa(
+            std.testing.io,
+            std.testing.allocator,
+            options,
+            &ca,
+            &refusal,
+        );
+        defer conn.deinit();
+        try std.testing.expectEqual(1, try countRows(&conn, "select 1::bigint"));
+        // A second connection on the same context, as `send-invites` makes when it reconnects.
+        var again = try connect.openVerifiedByCa(
+            std.testing.io,
+            std.testing.allocator,
+            options,
+            &ca,
+            &refusal,
+        );
+        again.deinit();
+    }
+    {
+        // The right authority's certificate for another name, as another RDS instance has.
+        var ca = try connect.CaContext.init(test_db.config.database_ca_file.?);
+        defer ca.deinit();
+        try ca.requireHost("wedding.abc123example.us-east-1.rds.amazonaws.com");
+        try std.testing.expectError(
+            error.SSLCertificationVerificationError,
+            connect.openVerifiedByCa(std.testing.io, std.testing.allocator, options, &ca, &refusal),
+        );
+    }
+    {
+        // A far end that asks for no password, as the cluster does of its owner, is not RDS.
+        var ca = try connect.CaContext.init(test_db.config.database_ca_file.?);
+        defer ca.deinit();
+        try ca.requireHost("localhost");
+        var trusted = options;
+        trusted.auth.username = test_db.owner_options.auth.username;
+        trusted.auth.password = null;
+        try std.testing.expectError(
+            error.AuthMethodNotAllowed,
+            connect.openVerifiedByCa(std.testing.io, std.testing.allocator, trusted, &ca, &refusal),
+        );
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(std.testing.io, &path_buffer);
+    const tmp_path = path_buffer[0..tmp_len];
+    var other_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buffer, "{s}/other.pem", .{tmp_path});
+    var key_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const key = try std.fmt.bufPrint(&key_buffer, "{s}/other.key", .{tmp_path});
+    const made = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{
+        "openssl",
+        "req",
+        "-x509",
+        "-noenc",
+        "-days",
+        "1",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-keyout",
+        key,
+        "-out",
+        other,
+        "-subj",
+        "/CN=another authority",
+    } });
+    std.testing.allocator.free(made.stdout);
+    std.testing.allocator.free(made.stderr);
+    try std.testing.expect(made.term.success());
+    {
+        // Another authority's bundle: the handshake fails, so no login is sent.
+        var ca = try connect.CaContext.init(other);
+        defer ca.deinit();
+        try std.testing.expectError(
+            error.SSLCertificationVerificationError,
+            connect.openVerifiedByCa(std.testing.io, std.testing.allocator, options, &ca, &refusal),
+        );
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty.pem", .data = "" });
+    var empty_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const empty = try std.fmt.bufPrint(&empty_buffer, "{s}/empty.pem", .{tmp_path});
+    try std.testing.expectError(error.CaFileUnreadable, connect.CaContext.init(empty));
+    var missing_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const missing = try std.fmt.bufPrint(&missing_buffer, "{s}/missing.pem", .{tmp_path});
+    try std.testing.expectError(error.CaFileUnreadable, connect.CaContext.init(missing));
+}
+
+test "the app's role reads and writes the app's rows, and nothing else" {
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var conn = try test_db.open();
+    defer conn.deinit();
+    {
+        var row = (try conn.row("select current_user", .{})).?;
+        defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
+        try std.testing.expectEqualStrings(migrate.app_role, try row.get([]const u8, 0));
+    }
+    // What the code does.
+    _ = try conn.exec("insert into invite_rounds (name) values ('Probe round')", .{});
+    _ = try conn.exec("update invite_rounds set name = 'Probe round 2'", .{});
+    try std.testing.expectEqual(1, try countRows(&conn, "select count(*) from invite_rounds"));
+    _ = try conn.exec("select pg_advisory_lock(1), pg_advisory_unlock(1)", .{});
+    // What it never does.
+    const refused = [_]struct { sql: []const u8, message: []const u8 }{
+        .{ .sql = "create table probe (a int)", .message = "permission denied for schema public" },
+        .{
+            .sql = "alter table guests add column probe int",
+            .message = "must be owner of table guests",
+        },
+        .{ .sql = "drop table email_outbox", .message = "must be owner of table email_outbox" },
+        .{ .sql = "truncate guests", .message = "permission denied for table guests" },
+        .{
+            .sql = "delete from invite_rounds",
+            .message = "permission denied for table invite_rounds",
+        },
+        .{
+            .sql = "delete from schema_migrations",
+            .message = "permission denied for table schema_migrations",
+        },
+        .{
+            .sql = "insert into schema_migrations (version, applied_at) values ('x', now())",
+            .message = "permission denied for table schema_migrations",
+        },
+        .{ .sql = "create role probe_role", .message = "permission denied to create role" },
+        .{
+            .sql = "alter role " ++ migrate.app_role ++ " createdb",
+            .message = "permission denied to alter role",
+        },
+        .{
+            .sql = "select rolpassword from pg_authid",
+            .message = "permission denied for table pg_authid",
+        },
+        .{
+            .sql = "copy (select 1) to program 'true'",
+            .message = "permission denied to COPY to or from an external program",
+        },
+        .{
+            .sql = "select pg_read_file('postgresql.conf')",
+            .message = "permission denied for function pg_read_file",
+        },
+        .{
+            .sql = "select pg_reload_conf()",
+            .message = "permission denied for function pg_reload_conf",
+        },
+        .{ .sql = "create database probe", .message = "permission denied to create database" },
+    };
+    for (refused) |case| try expectDenied(&conn, case.sql, case.message);
+    // It is a member of no role, so it reaches no other role's privileges.
+    try std.testing.expectEqual(0, try countRows(&conn, "select count(*) from pg_auth_members m " ++
+        "join pg_roles r on r.oid = m.member where r.rolname = current_user"));
+}
+
+test "grantRoles twice changes nothing the second time, and puts back what a hand edit took" {
+    // Grants belong to this test's database, so this changes nothing another test's sessions
+    // see; the roles themselves, which are the cluster's, it leaves alone.
+    const test_db = try TestDb.create(.{ .migrated = true });
+    defer test_db.destroy();
+    var owner = try test_db.openOwner();
+    defer owner.deinit();
+    var output: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&output);
+    try std.testing.expectEqual(0, try migrate.migrate(&owner, test_now, &w));
+    const grants_sql = "select string_agg(grantee || ':' || table_name || ':' || " ++
+        "privilege_type, ',' order by grantee, table_name, privilege_type) from " ++
+        "information_schema.role_table_grants where grantee in ('" ++ migrate.app_role ++
+        "', '" ++ migrate.query_role ++ "')";
+    var before_buffer: [4096]u8 = undefined;
+    const before = try readOne(&owner, grants_sql, &before_buffer);
+    try migrate.grantRoles(&owner, &w);
+    var after_buffer: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(before, try readOne(&owner, grants_sql, &after_buffer));
+    // No code run as the app deletes an email; only `smoke`, as the owner, does.
+    try std.testing.expect(std.mem.find(u8, before, "email_outbox:DELETE") == null);
+    // Taken by hand, and extra given by hand: both put back to the list.
+    _ = try owner.exec("revoke update on guests from " ++ migrate.app_role, .{});
+    _ = try owner.exec("grant delete, truncate on parties to " ++ migrate.app_role, .{});
+    _ = try owner.exec("revoke select on login_codes from " ++ migrate.query_role, .{});
+    _ = try owner.exec("grant insert on guests to " ++ migrate.query_role, .{});
+    w = .fixed(&output);
+    try migrate.grantRoles(&owner, &w);
+    try std.testing.expectEqualStrings(before, try readOne(&owner, grants_sql, &after_buffer));
+    // A table a migration made and the list does not name stops it, naming the table.
+    _ = try owner.exec("create table probe_table (a int)", .{});
+    w = .fixed(&output);
+    try std.testing.expectError(error.TableWithoutGrants, migrate.grantRoles(&owner, &w));
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "probe_table") != null);
+}
+
+/// The one text column of the one row `sql` returns, copied into `buffer`.
+fn readOne(conn: *pg.Conn, sql: []const u8, buffer: []u8) ![]const u8 {
+    var row = (try conn.row(sql, .{})).?;
+    defer row.deinit() catch |err| std.debug.print("row: {t}\n", .{err});
+    const text = try row.get([]const u8, 0);
+    @memcpy(buffer[0..text.len], text);
+    return buffer[0..text.len];
 }

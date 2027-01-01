@@ -453,7 +453,11 @@ pub fn query(context: env.Context, args: []const []const u8) !bool {
         },
     };
     var session: env.Session = undefined;
-    if (!try env.open(changes.openContext(context), parsed.environment, &session)) return false;
+    // As the role that reads the app's tables and writes none, and may call no function only a
+    // superuser may.
+    var open_context = changes.openContext(context);
+    open_context.role = .query;
+    if (!try env.open(open_context, parsed.environment, &session)) return false;
     defer session.close();
     const outputs: Outputs = .{ .out = context.out, .err = context.err };
     return runQuery(&session, outputs, statement);

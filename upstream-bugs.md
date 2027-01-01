@@ -67,7 +67,17 @@ Each entry says how it was found. **Reproduced** means a test or an attack set i
 - **Reproduced.** On Linux it returns no error when it finds no bundle file (`Certificate/Bundle.zig:96-136`), so a client starts and then fails every TLS handshake.
 - Here: the server refuses to start when the bundle is empty.
 
+### A socket read timeout panics in a Debug build
+
+- **Reproduced.** `netReadPosix` (`Io/Threaded.zig`, near line 13078) maps the `EAGAIN` of `recvmsg` to `errnoBug`, which panics in Debug (`programmer bug caused syscall error: AGAIN`) and returns `error.Unexpected` otherwise. A blocking socket with `SO_RCVTIMEO` set returns `EAGAIN` when the timeout passes, which Linux documents. Connect a `std.Io.net.Stream`, set `SO_RCVTIMEO` to 1 second, and read from a peer that sends nothing.
+- Here: `wedding-release activate` reads its health check with `poll` against one deadline and sets no socket timeout.
+
+### `Child.kill` sends SIGTERM and then waits with no bound
+
+- **Reproduced.** `childKillPosix` (`Io/Threaded.zig`, near line 15854) sends `SIGTERM` and calls `wait4` with no timeout, so a child that ignores `SIGTERM`, or is stopped, holds its parent for good. `std.process.run`'s timeout ends in the same call. Its name and `run`'s timeout read as a bound; whether this is a bug or the intended meaning is upstream's to say.
+- Here: `aws.runBounded` polls `waitpid` against one deadline, sends `SIGKILL` at it, and never calls `Child.kill`.
+
 ### The compiler has crashed at random on the development machine
 
-- **Seen, cause unknown.** SEGV or a heap-corruption abort inside `zig` a few times in several hundred builds, and once a cached `translate-c` binary that died with `Illegal instruction` until `.zig-cache` was removed. CI has never shown either, and the machine may have a memory fault, so this may not be Zig's.
+- **Seen, cause unknown.** SEGV or a heap-corruption abort inside `zig` a few times in several hundred builds, and once a cached `translate-c` binary that died with `Illegal instruction` until `.zig-cache` was removed. On one day four of five ReleaseSafe builds from an empty cache crashed, each in a different step, and the kernel log held 22 `zig` segfaults in six days across at least 10 CPUs; five more such builds an hour later all passed. CI has never shown either, and the machine may have a memory fault, so this may not be Zig's.
 - Here: run the build again; clear `.zig-cache` if it repeats.

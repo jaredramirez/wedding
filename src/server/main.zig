@@ -28,23 +28,31 @@ pub const std_options: std.Options = .{ .logFn = logToStdout };
 /// The directory, relative to the working directory, whose files the server serves.
 const static_directory = "static";
 
+const Server = httpz.Server(*App);
+
 pub fn main(init: std.process.Init) !void {
+    config_module.requireStandardDescriptors("wedding-server", 1);
+    const signals = blockShutdownSignals();
+    // Started first, so a signal stops the start-up too, which can wait on the database for
+    // as long as it lets it. It ends the process itself at need, so nothing joins it.
+    const watcher = try std.Thread.spawn(.{
+        .stack_size = limits.signal_thread_stack_bytes,
+    }, awaitSignals, .{signals});
+    watcher.detach();
+    try serve(init);
+    log.info("shutdown: done", .{});
+}
+
+/// Serves until SIGTERM, SIGINT or SIGHUP, then returns once the requests in flight have
+/// finished and the outbox worker has stopped, every resource it took given back.
+fn serve(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
     const config = readConfig(init.environ_map);
 
-    // Files are read per request; opening the directory here stops a server without one.
-    const cwd = std.Io.Dir.cwd();
-    var static_dir = cwd.openDir(io, static_directory, .{}) catch |err| {
-        log.err("static files: cannot open the directory '{s}' in the working directory: {t}", .{
-            static_directory,
-            err,
-        });
-        std.process.exit(1);
-    };
+    var static_dir = openStatic(io);
     defer static_dir.close(io);
-    log.info("static files: serving the directory '{s}'", .{static_directory});
 
     const pool = openDatabase(io, gpa, &config);
     defer pool.deinit();
@@ -86,15 +94,167 @@ pub fn main(init: std.process.Init) !void {
         .secret_key = .{ .bytes = secret_key },
         .scratches = &scratches,
     };
-    var server = try httpz.Server(*App).init(io, gpa, serverConfig(config.listen_port), &app);
+    var server = try Server.init(io, gpa, serverConfig(config.listen_port), &app);
     defer server.deinit();
-    defer server.stop();
 
     try routes.register(try server.router(.{}));
 
+    try serveUntilSignal(&server, io, &config);
+    log.info("shutdown: the requests in flight finished; stopping the outbox worker", .{});
+    worker.stop();
+}
+
+/// Files are read per request; opening the directory here stops a server without one.
+fn openStatic(io: std.Io) std.Io.Dir {
+    const cwd = std.Io.Dir.cwd();
+    const static_dir = cwd.openDir(io, static_directory, .{}) catch |err| {
+        log.err("static files: cannot open the directory '{s}' in the working directory: {t}", .{
+            static_directory,
+            err,
+        });
+        std.process.exit(1);
+    };
+    log.info("static files: serving the directory '{s}'", .{static_directory});
+    return static_dir;
+}
+
+/// Serves until the first shutdown signal, and returns once the server has stopped and every
+/// request its handlers took has finished.
+fn serveUntilSignal(server: *Server, io: std.Io, config: *const config_module.Config) !void {
+    const listening = try startListening(server, io, config.listen_port);
     // The address forms work at: `BASE_URL`, which the origin check compares with `Origin`.
     log.info("listening on 127.0.0.1:{d} for {s}", .{ config.listen_port, config.base_url });
-    try server.listen();
+    // `stop` needs a server that has set `_listener`, as this one now has.
+    serving.store(server, .release);
+    listening.join();
+}
+
+/// The server once it listens, for `awaitSignals`, which stops it; null while it starts.
+var serving: std.atomic.Value(?*Server) = .init(null);
+
+/// SIGTERM, which systemd's stop and restart send; SIGINT, Ctrl-C's; and SIGHUP, a closed
+/// terminal's, which stops the server as the other two do rather than killing it.
+const shutdown_signals = [_]std.posix.SIG{ .TERM, .INT, .HUP };
+
+/// Blocks the shutdown signals in the calling thread, and returns them. `main` calls it before
+/// any thread starts, so every thread the server starts has them blocked too, and they wait
+/// for `awaitSignals` to take them with `sigwait`: no signal handler runs, so nothing runs
+/// that is unsafe in one. It leaves SIGIO and SIGPIPE alone, which `std.Io.Threaded` handles.
+/// SIGALRM is blocked too and never waited for: nothing here uses it, and a stray one, whose
+/// default ends the process, stays pending and does nothing.
+fn blockShutdownSignals() std.posix.sigset_t {
+    var set = std.posix.sigemptyset();
+    for (shutdown_signals) |signal| std.posix.sigaddset(&set, signal);
+    var blocked = set;
+    std.posix.sigaddset(&blocked, .ALRM);
+    std.posix.sigprocmask(std.posix.SIG.BLOCK, &blocked, null);
+    return set;
+}
+
+/// Waits for the first shutdown signal. One that comes while the server starts ends the
+/// process at once, with one line and exit status 1: nothing has been served, and the start-up
+/// may be waiting on a database that does not answer. Once it serves, the first stops the
+/// server: it accepts no new connection and finishes every request its handlers have taken,
+/// whose responses go out whole; once the last has finished it closes the idle keep-alive
+/// connections and, by a reset, those whose request has not fully arrived; then `serve` stops
+/// the outbox worker, which finishes and records a send in flight. A second signal, or
+/// `limits.shutdown_seconds_max` passing, ends the process at once, with one line and exit
+/// status 1. Being ended at any instant is safe:
+/// each send is claimed before it goes out, and the database rolls back what a request left
+/// open.
+fn awaitSignals(signals: std.posix.sigset_t) void {
+    const first = waitSignal(&signals, null) orelse unreachable;
+    const server = serving.load(.acquire) orelse {
+        log.err("shutdown: SIG{t} while starting; exiting", .{first});
+        std.c._exit(1);
+    };
+    log.info("shutdown: SIG{t}: refusing new connections and finishing the requests in " ++
+        "flight and the outbox worker's send, for at most {d} seconds", .{
+        first,
+        limits.shutdown_seconds_max,
+    });
+    server.stop();
+    if (waitSignal(&signals, limits.shutdown_seconds_max)) |second| {
+        log.err("shutdown: a second signal, SIG{t}; exiting at once", .{second});
+    } else {
+        log.err("shutdown: still not finished after {d} seconds; exiting anyway", .{
+            limits.shutdown_seconds_max,
+        });
+    }
+    // Not `exit`, whose handlers, OpenSSL's among them, would run while other threads use it.
+    std.c._exit(1);
+}
+
+extern "c" fn sigtimedwait(
+    set: *const std.posix.sigset_t,
+    info: ?*std.c.siginfo_t,
+    timeout: *const std.c.timespec,
+) c_int;
+
+/// The next of `set`'s signals, taken off the process's pending ones, or null when `seconds`
+/// pass first. Null `seconds` waits for as long as it takes.
+fn waitSignal(set: *const std.posix.sigset_t, seconds: ?u32) ?std.posix.SIG {
+    const limit = seconds orelse {
+        var number: c_int = 0;
+        const rc = std.c.sigwait(@constCast(set), &number);
+        // POSIX names only EINVAL, for a set holding a signal that cannot be waited for.
+        if (rc != 0) cannotWait(rc);
+        return @fromBackingInt(@as(u32, @intCast(number)));
+    };
+    const deadline = monotonicNs() + @as(i128, limit) * std.time.ns_per_s;
+    while (true) {
+        const left = deadline - monotonicNs();
+        if (left <= 0) return null;
+        const timeout: std.c.timespec = .{
+            .sec = @intCast(@divFloor(left, std.time.ns_per_s)),
+            .nsec = @intCast(@mod(left, std.time.ns_per_s)),
+        };
+        const rc = sigtimedwait(set, null, &timeout);
+        if (rc > 0) return @fromBackingInt(@as(u32, @intCast(rc)));
+        switch (std.posix.errno(rc)) {
+            .AGAIN => return null,
+            // A handler of `std.Io.Threaded`'s ran on this thread; the time left is less.
+            .INTR => continue,
+            else => |err| cannotWait(@backingInt(err)),
+        }
+    }
+}
+
+/// A server that cannot take its signals could not be stopped.
+fn cannotWait(errno: c_int) noreturn {
+    log.err("shutdown: cannot wait for signals: errno {d}; exiting", .{errno});
+    std.c._exit(1);
+}
+
+fn monotonicNs() i128 {
+    var now: std.c.timespec = undefined;
+    const rc = std.c.clock_gettime(.MONOTONIC, &now);
+    // Linux always has CLOCK_MONOTONIC, and `now` is writable.
+    assert(rc == 0);
+    return @as(i128, now.sec) * std.time.ns_per_s + now.nsec;
+}
+
+/// Starts `server` listening on a thread of its own, and returns that thread once it listens.
+/// http.zig's `listenInNewThread` does the same, but a `listen` that fails there, as on a port
+/// already taken, goes to the thread's default handler, which prints a trace and lets `main`
+/// wait for a server that never listens. This waits on the same `_mut` and `_cond` it does,
+/// as at a62b4fcc57, and `listenOrExit` exits with one line instead. `stop` needs a server that
+/// has set `_listener`, so `awaitSignals` is handed the server only after this returns.
+fn startListening(server: *Server, io: std.Io, port: u16) !std.Thread {
+    server._mut.lockUncancelable(io);
+    defer server._mut.unlock(io);
+    const thread = try std.Thread.spawn(.{}, listenOrExit, .{ server, port });
+    // `listen` sets `_listener` and then signals; a wake-up before it waits again. Each pass
+    // is one wake-up, and a failed `listen` ends the process.
+    while (server._listener == null) server._cond.waitUncancelable(io, &server._mut);
+    return thread;
+}
+
+fn listenOrExit(server: *Server, port: u16) void {
+    server.listen() catch |err| {
+        log.err("cannot listen on 127.0.0.1:{d}: {t}", .{ port, err });
+        std.process.exit(1);
+    };
 }
 
 /// The configuration, or an exit saying what is wrong with it.

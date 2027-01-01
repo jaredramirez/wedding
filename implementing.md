@@ -40,7 +40,7 @@ All memory is sized from `core/limits.zig` and acquired when the process starts.
 
 Memory comes from exactly three places:
 
-1. **Start-up.** `main` in each binary takes the general allocator from `std.process.Init` as `const gpa = init.gpa;` and passes it to `init` functions. A `main.zig` is the only place `std.heap` may appear, and none needs it today.
+1. **Start-up.** `main` in each binary takes the general allocator from `std.process.Init` as `const gpa = init.gpa;` and passes it to `init` functions. A `main.zig` is the only place `std.heap` may appear: the server's request scratch pool and `wedding-release`'s buffers are fixed-buffer allocators made there, and the tool's `main` makes the one `env.zig` hands each `aws` call.
 2. **`init`.** A struct that owns memory acquires all of it in `init(gpa, ...)` and releases it in `deinit`. No other method takes an allocator, and no struct keeps one in a field.
 3. **Request scratch.** `dispatch` hands each request a `scratch: std.mem.Allocator` backed by a fixed buffer of `limits.request_scratch_bytes_max`, and resets it when the request ends. Only handlers and `db/load.zig` use it. When it runs out, the request fails with a 500 and a log line. It never falls back to the heap.
 
@@ -165,6 +165,7 @@ The design is a functional core with an imperative shell, written in plain Zig. 
 - Test through the public function, and assert on outcomes and actions. Do not assert on private helpers or call order.
 - Test both sides of every limit: at the maximum it succeeds, one above it is refused.
 - Database code is tested against the real local Postgres. Do not write a fake database.
+- A program the code runs as a child, such as `aws` or `systemctl`, is tested against `wedding-stub` (`src/tools/stub.zig`), put first on `PATH` or passed in, and the test reads what it was asked from the stub's `calls.log`. No test reaches AWS, Resend or the machine's services.
 - A bug fix comes with one test that fails without the fix.
 
 ## The edit loop

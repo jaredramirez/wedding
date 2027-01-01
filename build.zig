@@ -15,6 +15,49 @@ pub fn build(b: *std.Build) void {
         "build-id",
         "Commit the binaries are built from, added to static URLs (default: dev)",
     ) orelse "dev";
+    const m = addModules(b, t, build_id);
+    const release = addModule(b, t, "src/release/main.zig", m.commands);
+    const tools = addModule(b, t, "src/tools/main.zig", m.commands);
+
+    const exes = addExecutables(b, t, build_id, .{
+        .server = m.server,
+        .release = release,
+        .tools = tools,
+    });
+
+    addTestStep(b, &.{
+        .{ .name = "core", .module = m.core },
+        .{ .name = "views", .module = m.views },
+        .{ .name = "config", .module = m.config },
+        .{ .name = "aws", .module = m.aws },
+        .{ .name = "server", .module = m.server },
+        .{ .name = "release", .module = release },
+        .{ .name = "tools", .module = tools },
+    });
+    addTestDbStep(b, t, .{
+        .db = m.db,
+        .server = m.server_imports,
+        .tools = m.commands,
+        .tool = tools,
+        .exes = exes,
+    });
+    addLintStep(b, exes.tools);
+}
+
+/// The modules the binaries and tests are made of.
+const Modules = struct {
+    core: *std.Build.Module,
+    views: *std.Build.Module,
+    config: *std.Build.Module,
+    aws: *std.Build.Module,
+    db: *std.Build.Module,
+    server: *std.Build.Module,
+    server_imports: []const std.Build.Module.Import,
+    /// What the two command-line binaries, `wedding-release` and `wedding`, import.
+    commands: []const std.Build.Module.Import,
+};
+
+fn addModules(b: *std.Build, t: Target, build_id: []const u8) Modules {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "build_id", build_id);
 
@@ -22,6 +65,7 @@ pub fn build(b: *std.Build) void {
     const core = addModule(b, t, "src/core/root.zig", &.{});
     const views = addModule(b, t, "src/views/root.zig", &.{.{ .name = "core", .module = core }});
     const config = addModule(b, t, "src/config.zig", &.{.{ .name = "core", .module = core }});
+    const aws = addModule(b, t, "src/aws.zig", &.{.{ .name = "core", .module = core }});
 
     const httpz = b.dependency("httpz", .{ .target = t.target, .optimize = t.optimize });
     const pg = b.dependency("pg", .{
@@ -38,7 +82,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "migrations", .module = addMigrations(b) },
     });
 
-    const server_imports: []const std.Build.Module.Import = &.{
+    const server_imports = b.allocator.dupe(std.Build.Module.Import, &.{
         .{ .name = "core", .module = core },
         .{ .name = "views", .module = views },
         .{ .name = "config", .module = config },
@@ -46,34 +90,32 @@ pub fn build(b: *std.Build) void {
         .{ .name = "httpz", .module = httpz.module("httpz") },
         .{ .name = "pg", .module = pg.module("pg") },
         .{ .name = "build_options", .module = build_options.createModule() },
-    };
-    const server = addModule(b, t, "src/server/main.zig", server_imports);
-    // The two command-line binaries import the same modules.
-    const commands: []const std.Build.Module.Import = &.{
+    }) catch @panic("out of memory");
+    const commands = b.allocator.dupe(std.Build.Module.Import, &.{
         .{ .name = "core", .module = core },
         .{ .name = "config", .module = config },
         .{ .name = "db", .module = db },
         .{ .name = "pg", .module = pg.module("pg") },
+        .{ .name = "aws", .module = aws },
+    }) catch @panic("out of memory");
+    return .{
+        .core = core,
+        .views = views,
+        .config = config,
+        .aws = aws,
+        .db = db,
+        .server = addModule(b, t, "src/server/main.zig", server_imports),
+        .server_imports = server_imports,
+        .commands = commands,
     };
-    const release = addModule(b, t, "src/release/main.zig", commands);
-    const tools = addModule(b, t, "src/tools/main.zig", commands);
-
-    const tools_exe = addExecutables(b, t, build_id, .{
-        .server = server,
-        .release = release,
-        .tools = tools,
-    });
-
-    addTestStep(b, &.{
-        .{ .name = "core", .module = core },
-        .{ .name = "views", .module = views },
-        .{ .name = "config", .module = config },
-        .{ .name = "server", .module = server },
-        .{ .name = "tools", .module = tools },
-    });
-    addTestDbStep(b, t, .{ .db = db, .server = server_imports, .tools = commands, .tool = tools });
-    addLintStep(b, tools_exe);
 }
+
+/// The three installed binaries.
+const Executables = struct {
+    server: *std.Build.Step.Compile,
+    release: *std.Build.Step.Compile,
+    tools: *std.Build.Step.Compile,
+};
 
 /// The three binaries, installed, and `zig build run`. Returns the `wedding` tool, which the
 /// lint step runs.
@@ -86,7 +128,7 @@ fn addExecutables(
         release: *std.Build.Module,
         tools: *std.Build.Module,
     },
-) *std.Build.Step.Compile {
+) Executables {
     const server_exe = b.addExecutable(.{ .name = "wedding-server", .root_module = roots.server });
     const release_exe = b.addExecutable(.{
         .name = "wedding-release",
@@ -105,7 +147,7 @@ fn addExecutables(
     run_server.setCwd(b.path("."));
     run_server.addPassthruArgs();
     b.step("run", "Run wedding-server on LISTEN_PORT, default 8080").dependOn(&run_server.step);
-    return tools_exe;
+    return .{ .server = server_exe, .release = release_exe, .tools = tools_exe };
 }
 
 /// The database tests need the cluster `wedding dev-db` starts, so they are their own step:
@@ -123,19 +165,30 @@ fn addTestDbStep(
         /// The tool's main, which the handler tests run `send-invites` from, to show a
         /// guest's requests go through while it hands a text to Messages.
         tool: *std.Build.Module,
+        /// The binaries `wedding-release activate` and the tunnel's tests run.
+        exes: Executables,
     },
 ) void {
     const server_tests = addModule(b, t, "src/server/tests.zig", roots.server);
     server_tests.addImport("tools", roots.tool);
+    // Stands in for `aws` and `systemctl`. Built for these tests only: never installed, so it
+    // is never in `zig-out/bin/` or a release, which a test checks.
+    const stub_module = addModule(b, t, "src/tools/stub.zig", &.{});
+    stub_module.link_libc = true;
+    const stub = b.addExecutable(.{ .name = "wedding-stub", .root_module = stub_module });
+    const programs = b.addOptions();
+    programs.addOptionPath("stub", stub.getEmittedBin());
+    programs.addOptionPath("server", roots.exes.server.getEmittedBin());
+    programs.addOptionPath("release", roots.exes.release.getEmittedBin());
+    programs.addOptionPath("wedding", roots.exes.tools.getEmittedBin());
+    const tools_tests = addModule(b, t, "src/tools/tests.zig", roots.tools);
+    tools_tests.addImport("programs", programs.createModule());
     const modules = [_]std.Build.Module.Import{
         .{ .name = "db", .module = roots.db },
         // The handler tests are rooted beside the server's main, with the same imports.
         .{ .name = "server-db", .module = server_tests },
         // The operator commands' tests are rooted beside the tool's main, with its imports.
-        .{
-            .name = "tools-db",
-            .module = addModule(b, t, "src/tools/tests.zig", roots.tools),
-        },
+        .{ .name = "tools-db", .module = tools_tests },
     };
     // `-Dtest-filter=plus-one` runs only the tests whose names hold that text.
     const filters = b.option([]const []const u8, "test-filter", "Run only matching test-db tests");

@@ -572,6 +572,8 @@ pub fn openContext(context: env.Context) env.OpenContext {
         .environ_map = context.environ_map,
         .err = context.err,
         .failure = &context.buffers.failure,
+        .buffers = context.buffers,
+        .prod = context.prod,
     };
 }
 

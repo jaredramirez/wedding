@@ -68,7 +68,7 @@ const Harness = struct {
         errdefer gpa.destroy(harness);
         harness.test_db = try TestDb.create(.{ .migrated = true });
         errdefer harness.test_db.destroy();
-        harness.conn = try harness.test_db.open();
+        harness.conn = try harness.test_db.openOwner();
         errdefer harness.conn.deinit();
         _ = try harness.conn.exec(seed_sql, .{});
         harness.pool = try db.testing.openServerPool(harness.test_db);
@@ -407,7 +407,7 @@ test "two guests claiming one address at once: the second sees email_taken, not 
 
     var racing: RacingClaim = .{ .harness = harness };
     const thread = try std.Thread.spawn(.{}, RacingClaim.run, .{&racing});
-    var observer = try harness.test_db.open();
+    var observer = try harness.test_db.openOwner();
     defer observer.deinit();
     const waited = db.testing.waitUntilBlockedOrDone(&observer, &racing.done);
     try holder.commit();
@@ -1723,7 +1723,7 @@ test "a plus-one added while another is being added waits for it, and is refused
         .request = postForm(&routes.plus_one_add, rivera.luis, "name=Jo&dietary=none"),
     };
     const thread = try std.Thread.spawn(.{}, Racing.run, .{&racing});
-    var observer = try harness.test_db.open();
+    var observer = try harness.test_db.openOwner();
     defer observer.deinit();
     const waited = db.testing.waitUntilBlockedOrDone(&observer, &racing.done);
     try holder.commit();
@@ -1752,7 +1752,7 @@ fn raceAgainst(harness: *Harness, holder_sql: []const []const u8, request: Reque
     for (holder_sql) |sql| _ = try holder.exec(sql, .{});
     var racing: Racing = .{ .harness = harness, .request = request };
     const thread = try std.Thread.spawn(.{}, Racing.run, .{&racing});
-    var observer = try harness.test_db.open();
+    var observer = try harness.test_db.openOwner();
     defer observer.deinit();
     const waited = db.testing.waitUntilBlockedOrDone(&observer, &racing.done);
     const still_running = !racing.done.load(.acquire);
@@ -2152,7 +2152,7 @@ test "two members setting one address on two guests at once: the second sees it 
 
     var racing: RacingEmail = .{ .harness = harness, .cookie = ana };
     const thread = try std.Thread.spawn(.{}, RacingEmail.run, .{&racing});
-    var observer = try harness.test_db.open();
+    var observer = try harness.test_db.openOwner();
     defer observer.deinit();
     const waited = db.testing.waitUntilBlockedOrDone(&observer, &racing.done);
     try holder.commit();

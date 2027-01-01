@@ -18,6 +18,9 @@ const changes = @import("changes.zig");
 const reports = @import("reports.zig");
 const import_list = @import("import.zig");
 const send_invites = @import("send_invites.zig");
+const config_module = @import("config");
+const programs = @import("programs");
+const aws = @import("aws");
 
 const limits = core.limits;
 const Timestamp = core.time.Timestamp;
@@ -40,13 +43,17 @@ const Harness = struct {
     err: std.Io.Writer.Allocating,
     in: std.Io.Reader,
     now: Timestamp,
+    /// How `prod` is reached: the real defaults, which a tunnel test points at a stub.
+    prod: env.Prod = .{},
 
     fn create() !*Harness {
         const harness = try gpa.create(Harness);
         errdefer gpa.destroy(harness);
         harness.test_db = try TestDb.create(.{ .migrated = true });
         errdefer harness.test_db.destroy();
-        harness.conn = try harness.test_db.open();
+        // The test's own, for setting rows up and breaking them as a hand edit would; the
+        // commands connect as the app's role, through DATABASE_URL.
+        harness.conn = try harness.test_db.openOwner();
         errdefer harness.conn.deinit();
         harness.environ = try std.testing.environ.createMap(gpa);
         errdefer harness.environ.deinit();
@@ -56,6 +63,7 @@ const Harness = struct {
         harness.out = .init(gpa);
         harness.err = .init(gpa);
         harness.in = .fixed("");
+        harness.prod = .{};
         harness.now = .fromMicroseconds(
             std.Io.Timestamp.now(std.testing.io, .real).toMicroseconds(),
         );
@@ -86,6 +94,7 @@ const Harness = struct {
             .in = &harness.in,
             .buffers = &harness.memory.buffers,
             .now = harness.now,
+            .prod = harness.prod,
         };
     }
 
@@ -907,7 +916,6 @@ test "a change against an environment that confirms applies only when its name i
         .name = .prod,
         .base_url = "http://localhost:8080",
         .confirms_apply = true,
-        .this_cluster_only = false,
     };
     var session: env.Session = .{ .environment = prod_like, .conn = try harness.test_db.open() };
     defer session.close();
@@ -976,7 +984,6 @@ test "a confirmed change refuses when the data changed after the dry run that wa
         .name = .prod,
         .base_url = "http://localhost:8080",
         .confirms_apply = true,
-        .this_cluster_only = false,
     };
     var session: env.Session = .{ .environment = prod_like, .conn = try harness.test_db.open() };
     defer session.close();
@@ -1051,11 +1058,11 @@ const prod_runs = [_]struct { name: []const u8, command: Command, args: []const 
     .{ .name = "outbox", .command = reports.outbox, .args = &.{"prod"} },
     .{ .name = "query", .command = reports.query, .args = &.{ "prod", "select 1 as one" } },
     .{ .name = "export", .command = reports.exportGuests, .args = &.{"prod"} },
-    // A file that does not exist, so a command that read it before refusing would say so.
+    // The sample list: planned against the database, then not applied, since nobody types prod.
     .{
         .name = "import",
         .command = import_list.run,
-        .args = &.{ "prod", "data/no-such-list.csv", "--apply" },
+        .args = &.{ "prod", sample, "--apply" },
     },
     .{
         .name = "send-invites",
@@ -1097,9 +1104,152 @@ const prod_runs = [_]struct { name: []const u8, command: Command, args: []const 
         .command = changes.retryEmail,
         .args = &.{ "prod", "failed", "--apply" },
     },
+    .{ .name = "tunnel", .command = env.holdTunnel, .args = &.{"prod"} },
 };
 
-test "every command given prod refuses before it reads, writes, creates or connects" {
+/// A temporary directory holding `wedding-stub` as `aws` and `systemctl`, and the stub's state.
+const StubDir = struct {
+    tmp: std.testing.TmpDir,
+    path_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+    aws_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    aws_len: usize = 0,
+    /// The CLI as `aws.Cli` takes it.
+    argv: [1][]const u8 = undefined,
+
+    fn create() !*StubDir {
+        const io = std.testing.io;
+        const stub = try gpa.create(StubDir);
+        errdefer gpa.destroy(stub);
+        stub.* = .{ .tmp = std.testing.tmpDir(.{}) };
+        errdefer stub.tmp.cleanup();
+        stub.path_len = try stub.tmp.dir.realPath(io, &stub.path_buffer);
+        var program_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const program_len = try std.Io.Dir.cwd().realPathFile(io, programs.stub, &program_buffer);
+        const program = program_buffer[0..program_len];
+        try stub.tmp.dir.symLink(io, program, "aws", .{});
+        try stub.tmp.dir.symLink(io, program, "systemctl", .{});
+        try stub.tmp.dir.symLink(io, program, "ignore-sigchld", .{});
+        try stub.tmp.dir.symLink(io, program, "block-sigalrm", .{});
+        const aws_path = try std.fmt.bufPrint(&stub.aws_buffer, "{s}/aws", .{stub.path()});
+        stub.aws_len = aws_path.len;
+        stub.argv = .{stub.aws()};
+        return stub;
+    }
+
+    fn destroy(stub: *StubDir) void {
+        stub.tmp.cleanup();
+        gpa.destroy(stub);
+    }
+
+    fn path(stub: *const StubDir) []const u8 {
+        return stub.path_buffer[0..stub.path_len];
+    }
+
+    fn aws(stub: *const StubDir) []const u8 {
+        return stub.aws_buffer[0..stub.aws_len];
+    }
+
+    fn write(stub: *StubDir, name: []const u8, data: []const u8) !void {
+        try stub.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = data });
+    }
+
+    fn remove(stub: *StubDir, name: []const u8) void {
+        stub.tmp.dir.deleteFile(std.testing.io, name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.debug.print("stub: cannot delete {s}: {t}\n", .{ name, err }),
+        };
+    }
+
+    /// The file's contents, or "" when there is none.
+    fn read(stub: *StubDir, name: []const u8, buffer: []u8) []const u8 {
+        return stub.tmp.dir.readFile(std.testing.io, name, buffer) catch "";
+    }
+
+    /// How many sessions started and how many ended, by `sessions.log`.
+    fn sessions(stub: *StubDir) !struct { started: u32, ended: u32 } {
+        var buffer: [16 * 1024]u8 = undefined;
+        const text = stub.read("sessions.log", &buffer);
+        return .{
+            .started = @intCast(std.mem.count(u8, text, "start ")),
+            .ended = @intCast(std.mem.count(u8, text, "end ")),
+        };
+    }
+};
+
+/// SIGKILL to `child`'s process group, or to it alone when it leads none, and the wait for it,
+/// which SIGKILL bounds. Every test that starts a program ends it so, as `Child.kill` sends
+/// SIGTERM and then waits with no bound, so a program that ignored SIGTERM would hang the test.
+fn endProgram(child: *std.process.Child) void {
+    const pid = child.id orelse return;
+    if (std.c.kill(-pid, .KILL) != 0) _ = std.c.kill(pid, .KILL);
+    _ = child.wait(std.testing.io) catch |err| std.debug.print("end: {t}\n", .{err});
+}
+
+/// How `child` ended, waited for at most `seconds`. Past them it is ended with `endProgram`
+/// and this fails, so a program that does not exit fails its test instead of hanging it.
+fn waitWithin(child: *std.process.Child, seconds: u32) !std.process.Child.Term {
+    const io = std.testing.io;
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
+        .raw = .fromSeconds(seconds),
+        .clock = .awake,
+    });
+    const term = try aws.reapBy(io, child.id.?, deadline) orelse {
+        endProgram(child);
+        return error.ProgramDidNotExit;
+    };
+    // Reaped, so what `Child.wait` would do after.
+    for ([_]*?std.Io.File{ &child.stdin, &child.stdout, &child.stderr }) |file| {
+        if (file.*) |open| open.close(io);
+        file.* = null;
+    }
+    child.id = null;
+    return term;
+}
+
+/// The parameters production's settings come from, as `aws ssm get-parameters` prints them,
+/// the database on this machine's cluster.
+fn parametersJson(buffer: []u8, passwords: [3][]const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer,
+        \\{{"Parameters": [
+        \\ {{"Name": "/wedding/prod/database-host", "Type": "String", "Value": "localhost"}},
+        \\ {{"Name": "/wedding/prod/owner-password", "Type": "SecureString", "Value": "{s}"}},
+        \\ {{"Name": "/wedding/prod/app-password", "Type": "SecureString", "Value": "{s}"}},
+        \\ {{"Name": "/wedding/prod/query-password", "Type": "SecureString", "Value": "{s}"}},
+        \\ {{"Name": "/wedding/prod/secret-key", "Type": "SecureString", "Value": "{s}"}},
+        \\ {{"Name": "/wedding/prod/resend-api-key", "Type": "SecureString", "Value": "{s}"}},
+        \\ {{"Name": "/wedding/prod/email-from", "Type": "String",
+        \\   "Value": "Ana and Sam <hi@wedding.example>"}},
+        \\ {{"Name": "/wedding/prod/email-daily-cap", "Type": "String", "Value": "100"}}
+        \\], "InvalidParameters": []}}
+    , .{ passwords[0], passwords[1], passwords[2], test_secret_key, test_resend_key });
+}
+
+/// The owner's, which no operator command reads.
+const test_password = "owner-password-only-a-stub-sees";
+const test_secret_key = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
+const test_resend_key = "re_key-only-a-stub-sees";
+
+/// Points `harness`'s `prod` at the stub, whose tunnel forwards to the test's database.
+fn stubProd(harness: *Harness, stub: *StubDir) !void {
+    var problem: config_module.Problem = undefined;
+    const app_password = config_module.appPassword(&harness.environ, &problem).?;
+    const query_password = config_module.queryPassword(&harness.environ, &problem).?;
+    var json_buffer: [2048]u8 = undefined;
+    const passwords = .{ test_password, app_password, query_password };
+    try stub.write("parameters.json", try parametersJson(&json_buffer, passwords));
+    try stub.write("instances.json", "[\"i-0123456789abcdef0\"]\n");
+    var port_buffer: [8]u8 = undefined;
+    const port = harness.test_db.options.connect.port.?;
+    try stub.write("forward-port", try std.fmt.bufPrint(&port_buffer, "{d}", .{port}));
+    harness.prod = .{
+        .cli = .{ .argv = &stub.argv, .seconds_max = 5 },
+        .ca_file = harness.environ.get("DATABASE_CA_FILE").?,
+        .database = harness.test_db.name(),
+    };
+}
+
+test "every command given prod goes through one tunnel, and closes it" {
     comptime {
         assert(prod_runs.len == main.operator_names.len);
         for (prod_runs, main.operator_names) |prod_run, name| {
@@ -1108,29 +1258,1430 @@ test "every command given prod refuses before it reads, writes, creates or conne
     }
     const harness = try Harness.create();
     defer harness.destroy();
-    // A command that reads it or connects says so, not that prod is not set up.
-    const watched = [_][]const u8{ ".", "data", "data/exports" };
-    var before: [watched.len]?u32 = undefined;
-    for (watched, &before) |path, *count| count.* = try entriesCount(path);
+    const stub = try StubDir.create();
+    defer stub.destroy();
+    try stubProd(harness, stub);
+    var exports: ExportNames = .{};
+    try exports.record();
+    defer exports.deleteNew();
+    // Nothing reaches the database through `DATABASE_URL`: prod never reads it.
     try std.testing.expect(harness.environ.swapRemove("DATABASE_URL"));
-    for (prod_runs) |prod_run| {
-        std.testing.expect(!try harness.run(prod_run.command, prod_run.args)) catch |err| {
-            std.debug.print("{s} did not refuse\n", .{prod_run.name});
+    const before = try harness.hash();
+    for (prod_runs, 1..) |prod_run, count| {
+        _ = try harness.run(prod_run.command, prod_run.args);
+        const sessions = try stub.sessions();
+        std.testing.expectEqual(count, sessions.started) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ prod_run.name, harness.err.written() });
             return err;
         };
-        try std.testing.expectEqualStrings("", harness.out.written());
-        try std.testing.expectEqualStrings(
-            "wedding: prod is not set up yet; it reaches the " ++
-                "production database through the AWS tunnel, which the deploy adds\n",
-            harness.err.written(),
-        );
-        for (watched, before) |path, count| {
-            std.testing.expectEqual(count, try entriesCount(path)) catch |err| {
-                std.debug.print("{s} changed {s}\n", .{ prod_run.name, path });
-                return err;
-            };
+        try std.testing.expectEqual(count, sessions.ended);
+        // Each `--apply` waited for `prod`, read the end of the input, and applied nothing.
+        if (std.mem.endsWith(u8, prod_run.args[prod_run.args.len - 1], "--apply")) {
+            const refused = harness.err.written();
+            const waited = std.mem.find(u8, refused, "not applied") != null or
+                std.mem.find(u8, refused, "wedding ") != null;
+            try std.testing.expect(waited);
         }
     }
+    try std.testing.expectEqualSlices(u8, &before, &(try harness.hash()));
+    // The passwords went to the database in the login, and into no argument of any call, and
+    // the owner's was never asked for.
+    var calls_buffer: [64 * 1024]u8 = undefined;
+    const calls = stub.read("calls.log", &calls_buffer);
+    try std.testing.expect(std.mem.find(u8, calls, "password-not-a-secret") == null);
+    try std.testing.expect(std.mem.find(u8, calls, "owner-password") == null);
+    try expectContains(calls, "ssm start-session --region us-east-1 --target i-0123456789abcdef0");
+}
+
+test "a prod change goes through the tunnel once prod is typed, with no transaction open" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try harness.seed();
+    const stub = try StubDir.create();
+    defer stub.destroy();
+    try stubProd(harness, stub);
+    const args = [_][]const u8{ "prod", "Rivera household", "Ana Rivera", "yes", "--apply" };
+    // Typed only once no session on the database has a transaction open, so the dry run the
+    // operator confirms holds no transaction, and no lock, across the wait.
+    const no_open_transaction =
+        \\do $$ begin if exists (select 1 from pg_stat_activity where datname =
+        \\current_database() and state like 'idle in transaction%') then
+        \\raise exception 'a transaction is open across the wait'; end if; end $$
+    ;
+    var typed_buffer: [16]u8 = undefined;
+    var typing: TypedAfterChange = .init(&harness.conn, no_open_transaction, &typed_buffer);
+    var context = harness.context();
+    context.in = &typing.reader;
+    try std.testing.expect(try changes.setRsvp(context, &args));
+    try std.testing.expect(typing.typed);
+    try expectContains(harness.out.written(), "Type prod to apply this to prod: ");
+    try std.testing.expectEqual(1, try harness.count("select count(*) from guests where " ++
+        "name = 'Ana Rivera' and rsvp = 'yes'"));
+    const sessions = try stub.sessions();
+    try std.testing.expectEqual(1, sessions.started);
+    try std.testing.expectEqual(1, sessions.ended);
+}
+
+test "a tunnel that cannot open or connect closes, and says why in one line" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    const stub = try StubDir.create();
+    defer stub.destroy();
+    try stubProd(harness, stub);
+    const report = [_][]const u8{"prod"};
+    const Case = struct { setup: []const u8, value: []const u8, said: []const u8, started: u32 };
+    const cases = [_]Case{
+        .{ .setup = "aws-mode", .value = "fail", .said = "exited 254: An error occurred " ++
+            "(AccessDeniedException)", .started = 0 },
+        .{
+            .setup = "aws-mode",
+            .value = "silent",
+            .said = "exited 0 and printed nothing",
+            .started = 0,
+        },
+        .{ .setup = "aws-mode", .value = "signal", .said = "ended by SIGKILL", .started = 0 },
+        .{ .setup = "aws-mode", .value = "realtime", .said = "ended by signal 40", .started = 0 },
+        .{
+            .setup = "aws-mode",
+            .value = "flood",
+            .said = "printed more than 65536 bytes",
+            .started = 0,
+        },
+        .{ .setup = "instances.json", .value = "[]", .said = "no running server is named " ++
+            "wedding-server in us-east-1", .started = 0 },
+        .{
+            .setup = "instances.json",
+            .value = "[\"i-0123456789abcdef0\", \"i-0123456789abcdef1\"]",
+            .said = "2 running servers are named wedding-server",
+            .started = 0,
+        },
+        .{ .setup = "session-mode", .value = "die", .said = "the tunnel's session ended " ++
+            "before it opened, exit 1", .started = 1 },
+        // A comma would add parameters to the session's.
+        .{ .setup = "parameters.json", .value =
+        \\{"Parameters": [
+        \\ {"Name": "/wedding/prod/database-host", "Type": "String",
+        \\  "Value": "localhost,portNumber=1"},
+        \\ {"Name": "/wedding/prod/app-password", "Type": "SecureString", "Value": "x"}
+        \\], "InvalidParameters": []}
+        , .said = "parameter /wedding/prod/database-host: not a host name", .started = 0 },
+    };
+    for (cases) |case| {
+        stub.remove("sessions.log");
+        try stub.write(case.setup, case.value);
+        try std.testing.expect(!try harness.run(reports.report, &report));
+        try expectContains(harness.err.written(), case.said);
+        try std.testing.expectEqual(1, std.mem.count(u8, harness.err.written(), "\n"));
+        try std.testing.expectEqual(case.started, (try stub.sessions()).started);
+        stub.remove(case.setup);
+        try stubProd(harness, stub);
+    }
+    // A session that started and then could not reach the database is ended.
+    stub.remove("sessions.log");
+    harness.prod.database = "wedding_no_such_database";
+    try std.testing.expect(!try harness.run(reports.report, &report));
+    try expectContains(harness.err.written(), "cannot connect through the tunnel");
+    const sessions = try stub.sessions();
+    try std.testing.expectEqual(1, sessions.started);
+    try std.testing.expectEqual(1, sessions.ended);
+    // No bundle: refused before any call.
+    stub.remove("calls.log");
+    harness.prod.ca_file = "data/no-such-bundle.pem";
+    try std.testing.expect(!try harness.run(reports.report, &report));
+    try expectContains(harness.err.written(), "CaFileUnreadable");
+    var calls_buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("", stub.read("calls.log", &calls_buffer));
+}
+
+test "wedding query prod logs in as the read-only role through the tunnel" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    const stub = try StubDir.create();
+    defer stub.destroy();
+    try stubProd(harness, stub);
+    const who = [_][]const u8{ "prod", "select current_user as who" };
+    try std.testing.expectEqualStrings(
+        "{\"who\":\"wedding_query\"}\n",
+        try harness.expectRun(reports.query, &who),
+    );
+    const reload = [_][]const u8{ "prod", "select pg_reload_conf() as r" };
+    try std.testing.expect(!try harness.run(reports.query, &reload));
+    try expectContains(harness.err.written(), "permission denied for function pg_reload_conf");
+    // dev too.
+    const dev_who = [_][]const u8{ "dev", "select current_user as who" };
+    try std.testing.expectEqualStrings(
+        "{\"who\":\"wedding_query\"}\n",
+        try harness.expectRun(reports.query, &dev_who),
+    );
+    const sessions = try stub.sessions();
+    try std.testing.expectEqual(2, sessions.started);
+    try std.testing.expectEqual(2, sessions.ended);
+}
+
+test "a signal to wedding ends the tunnel's whole session, the CLI and its plugin, and says so" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    for ([_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT }) |signal| {
+        expectTunnelEndedBy(harness, signal) catch |err| {
+            std.debug.print("SIG{t}\n", .{signal});
+            return err;
+        };
+    }
+}
+
+/// Runs `wedding tunnel prod` as the operator does, the stub as `aws` on `PATH`, from a
+/// directory that passes for the repository's root, and sends it `signal` once the session
+/// listens.
+fn expectTunnelEndedBy(harness: *Harness, signal: std.posix.SIG) !void {
+    const stub = try StubDir.create();
+    defer stub.destroy();
+    try stubProd(harness, stub);
+    var child = try startWedding(harness, stub, &.{ "tunnel", "prod" }, .direct);
+    defer endProgram(&child);
+    const pids = try waitForSession(stub);
+    // The session leads a group of its own, which `endProgram` does not reach.
+    defer _ = std.c.kill(-pids.cli, .KILL);
+    _ = std.c.kill(child.id.?, signal);
+    const term = try waitWithin(&child, 30);
+    // Both ended and were reaped before `wedding` exited. One left open is ended here.
+    for ([_]std.posix.pid_t{ pids.cli, pids.plugin }) |pid| {
+        if (std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0) continue;
+        _ = std.c.kill(pid, .KILL);
+        return error.SessionLeftOpen;
+    }
+    var log_buffer: [4096]u8 = undefined;
+    const said = stub.read("wedding.log", &log_buffer);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 130 }, term);
+    var line_buffer: [96]u8 = undefined;
+    try expectContains(said, try std.fmt.bufPrint(&line_buffer, "wedding: SIG{t}: closed the " ++
+        "tunnel to prod and stopped\n", .{signal}));
+    // The plugin was sent SIGINT, which has the real one end the session in AWS, and the CLI,
+    // which ignores it, ended when the plugin did.
+    var sessions_buffer: [1024]u8 = undefined;
+    const sessions = stub.read("sessions.log", &sessions_buffer);
+    try expectContains(sessions, try std.fmt.bufPrint(&line_buffer, "end {d} SIGINT\n", .{
+        pids.plugin,
+    }));
+}
+
+test "a signal to a prod command before its session starts ends it, exit 130, with no line" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    for ([_]std.posix.SIG{ .INT, .TERM, .HUP, .QUIT }) |signal| {
+        const stub = try StubDir.create();
+        defer stub.destroy();
+        try stubProd(harness, stub);
+        try stub.write("aws-mode", "hang");
+        var child = try startWedding(harness, stub, &.{ "report", "prod" }, .direct);
+        defer endProgram(&child);
+        // `wedding` waits on `aws ec2 describe-instances`, with no session yet.
+        var pid_buffer: [16]u8 = undefined;
+        const hung = for (0..200) |_| {
+            const text = stub.read("hang.pid", &pid_buffer);
+            if (text.len > 0) break try std.fmt.parseInt(std.posix.pid_t, text, 10);
+            try std.testing.io.sleep(.fromMilliseconds(50), .awake);
+        } else return error.StubNeverCalled;
+        defer _ = std.c.kill(hung, .KILL);
+        _ = std.c.kill(child.id.?, signal);
+        const term = try waitWithin(&child, 10);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 130 }, term);
+        var log_buffer: [4096]u8 = undefined;
+        try std.testing.expectEqualStrings("", stub.read("wedding.log", &log_buffer));
+        try std.testing.expectEqual(0, (try stub.sessions()).started);
+    }
+}
+
+test "a login through a tunnel whose far end says nothing is cut at its bound, tunnel closed" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    // Started with SIGALRM blocked too, as a parent can hand it down.
+    for ([_]Start{ .direct, .sigalrm_blocked }) |start| {
+        expectLoginCut(harness, start) catch |err| {
+            std.debug.print("started {t}\n", .{start});
+            return err;
+        };
+    }
+}
+
+fn expectLoginCut(harness: *Harness, start: Start) !void {
+    const stub = try StubDir.create();
+    defer stub.destroy();
+    try stubProd(harness, stub);
+    try stub.write("session-mode", "mute");
+    var child = try startWedding(harness, stub, &.{ "report", "prod" }, start);
+    defer endProgram(&child);
+    const pids = try waitForSession(stub);
+    defer _ = std.c.kill(-pids.cli, .KILL);
+    const term = try waitWithin(&child, limits.tunnel_login_seconds_max + 15);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
+    var log_buffer: [4096]u8 = undefined;
+    const said = stub.read("wedding.log", &log_buffer);
+    try expectContains(said, "wedding: prod: no login through the tunnel in 20 seconds");
+    try std.testing.expectEqual(1, std.mem.count(u8, said, "\n"));
+    for ([_]std.posix.pid_t{ pids.cli, pids.plugin }) |pid| {
+        if (std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0) continue;
+        _ = std.c.kill(pid, .KILL);
+        return error.SessionLeftOpen;
+    }
+    var sessions_buffer: [1024]u8 = undefined;
+    var line_buffer: [64]u8 = undefined;
+    try expectContains(stub.read("sessions.log", &sessions_buffer), try std.fmt.bufPrint(
+        &line_buffer,
+        "end {d} SIGINT\n",
+        .{pids.plugin},
+    ));
+}
+
+test "a signal while the login's timeout closes the session ends the command, 130, its line alone" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    const stub = try StubDir.create();
+    defer stub.destroy();
+    try stubProd(harness, stub);
+    // Its plugin ignores SIGINT, so the timeout's close waits
+    // `limits.tunnel_interrupt_seconds_max` before SIGTERM ends it.
+    try stub.write("session-mode", "mute-stubborn");
+    var child = try startWedding(harness, stub, &.{ "report", "prod" }, .direct);
+    defer endProgram(&child);
+    const pids = try waitForSession(stub);
+    defer _ = std.c.kill(-pids.cli, .KILL);
+    comptime assert(limits.tunnel_interrupt_seconds_max >= 4);
+    // The timeout fires about `tunnel_login_seconds_max` after the session listens; this
+    // comes in the middle of its close.
+    try std.testing.io.sleep(.fromSeconds(limits.tunnel_login_seconds_max + 2), .awake);
+    _ = std.c.kill(child.id.?, .TERM);
+    const term = try waitWithin(&child, 30);
+    var log_buffer: [4096]u8 = undefined;
+    const said = stub.read("wedding.log", &log_buffer);
+    std.testing.expectEqual(std.process.Child.Term{ .exited = 130 }, term) catch |err| {
+        std.debug.print("said: {s}\n", .{said});
+        return err;
+    };
+    try expectContains(said, "wedding: SIGTERM: closed the tunnel to prod and stopped\n");
+    try std.testing.expect(std.mem.find(u8, said, "no login") == null);
+    for ([_]std.posix.pid_t{ pids.cli, pids.plugin }) |pid| {
+        try std.testing.expect(std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0);
+    }
+}
+
+test "an aws call that does not end is cut at its bound, in wedding as built" {
+    // Run as the built program, so a bound that fails hangs only it, which `waitWithin` ends
+    // and fails. It is `limits.aws_call_seconds_max`, so the three run at once.
+    const harness = try Harness.create();
+    defer harness.destroy();
+    // `hang` answers nothing, `linger` closes its output and never exits, `ignore-term` does
+    // that and ignores SIGTERM too, so only SIGKILL ends it.
+    const modes = [_][]const u8{ "hang", "linger", "ignore-term" };
+    var stubs: [modes.len]*StubDir = undefined;
+    var children: [modes.len]std.process.Child = undefined;
+    var started: usize = 0;
+    defer for (stubs[0..started], children[0..started]) |stub, *child| {
+        endProgram(child);
+        var pid_buffer: [16]u8 = undefined;
+        const text = stub.read("hang.pid", &pid_buffer);
+        if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
+            _ = std.c.kill(pid, .KILL);
+        } else |_| {}
+        stub.destroy();
+    };
+    for (modes, &stubs, &children) |mode, *stub, *child| {
+        stub.* = try StubDir.create();
+        errdefer stub.*.destroy();
+        try stubProd(harness, stub.*);
+        try stub.*.write("aws-mode", mode);
+        child.* = try startWedding(harness, stub.*, &.{ "report", "prod" }, .direct);
+        started += 1;
+    }
+    for (modes, stubs, &children) |mode, stub, *child| {
+        const term = waitWithin(child, limits.aws_call_seconds_max + 20) catch |err| {
+            std.debug.print("aws-mode {s}\n", .{mode});
+            return err;
+        };
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
+        var log_buffer: [4096]u8 = undefined;
+        const said = stub.read("wedding.log", &log_buffer);
+        try expectContains(said, "aws ec2 describe-instances: no answer after 60 seconds");
+        try std.testing.expectEqual(1, std.mem.count(u8, said, "\n"));
+        // Ended and reaped before `wedding` exited.
+        var pid_buffer: [16]u8 = undefined;
+        const text = stub.read("hang.pid", &pid_buffer);
+        if (text.len > 0) {
+            const pid = try std.fmt.parseInt(std.posix.pid_t, text, 10);
+            try std.testing.expect(std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0);
+        }
+    }
+}
+
+test "a reconnect after a text whose login gets no answer is one failed try, and the run says so" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    try harness.seed();
+    const stub = try StubDir.create();
+    defer stub.destroy();
+    try stubProd(harness, stub);
+    // The command runs in this process: should its fault come back and end the process, its
+    // sessions go too, so the test fails instead of leaving them holding the runner's output.
+    try stub.write("die-with-parent", "");
+    harness.in = .fixed("prod\n");
+    // A fake Messages, which texts nobody. As it takes the first text, the command's
+    // connection drops and every session after answers nothing.
+    var muter: Muter = .{ .harness = harness, .stub = stub };
+    var sender: Stub = .{ .during = .{ .context = &muter, .run = Muter.run } };
+    retry_waits_count = 0;
+    try std.testing.expect(!try sendInvites(harness, &sender, &.{ "prod", "Round 1", "--send" }));
+    const err = harness.err.written();
+    std.testing.expect(std.mem.startsWith(u8, err, "wedding send-invites: texted Ana " ++
+        "Rivera at +12125550101 and could not record it (")) catch |e| {
+        std.debug.print("said: {s}\n", .{err});
+        return e;
+    };
+    try expectContains(err, ", 3 tries); stopped. A run again would text them again");
+    // The reconnects' own lines go nowhere: no advice to run it again.
+    try std.testing.expectEqual(1, std.mem.countScalar(u8, err, '\n'));
+    try std.testing.expectEqual(1, sender.sent_count);
+    try std.testing.expectEqual(0, try texted(harness));
+    // The first session and the two the reconnects opened, each ended.
+    const sessions = try stub.sessions();
+    try std.testing.expectEqual(3, sessions.started);
+    try std.testing.expectEqual(3, sessions.ended);
+}
+
+/// Drops every connection to the test's database but the harness's own, and has each session
+/// opened after accept and say nothing.
+const Muter = struct {
+    harness: *Harness,
+    stub: *StubDir,
+
+    fn run(context: *anyopaque) !void {
+        const muter: *Muter = @ptrCast(@alignCast(context));
+        try muter.stub.write("session-mode", "mute");
+        try muter.harness.exec("select pg_terminate_backend(pid, 5000) from pg_stat_activity " ++
+            "where datname = current_database() and pid <> pg_backend_pid()", .{});
+    }
+};
+
+test "wedding started with SIGCHLD ignored reads each aws call's exit as it does without" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    for ([_][]const u8{ "", "realtime" }) |mode| {
+        const stub = try StubDir.create();
+        defer stub.destroy();
+        try stubProd(harness, stub);
+        if (mode.len > 0) try stub.write("aws-mode", mode);
+        // `tunnel` makes both calls and opens the session, and logs in to no database.
+        var child = try startWedding(harness, stub, &.{ "tunnel", "prod" }, .sigchld_ignored);
+        defer endProgram(&child);
+        var session_group: std.posix.pid_t = 0;
+        defer if (session_group != 0) {
+            _ = std.c.kill(-session_group, .KILL);
+        };
+        if (mode.len == 0) {
+            session_group = (try waitForSession(stub)).cli;
+            // The end of its input closes the tunnel.
+            child.stdin.?.close(std.testing.io);
+            child.stdin = null;
+        }
+        const term = try waitWithin(&child, 30);
+        var log_buffer: [16 * 1024]u8 = undefined;
+        const said = stub.read("wedding.log", &log_buffer);
+        if (mode.len == 0) {
+            std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term) catch |err| {
+                std.debug.print("{s}\n", .{said});
+                return err;
+            };
+            try expectContains(said, "tunnel: closed\n");
+            try std.testing.expectEqual(1, (try stub.sessions()).ended);
+        } else {
+            try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
+            try expectContains(said, "ended by signal 40");
+        }
+    }
+}
+
+/// How a test starts a program: itself, or through one of the stub's launchers.
+const Start = enum {
+    direct,
+    sigchld_ignored,
+    sigalrm_blocked,
+
+    fn launcher(start: Start) ?[]const u8 {
+        return switch (start) {
+            .direct => null,
+            .sigchld_ignored => "ignore-sigchld",
+            .sigalrm_blocked => "block-sigalrm",
+        };
+    }
+};
+
+/// Starts the built `wedding` with `args` as the operator does, the stub as `aws` on `PATH`,
+/// from the stub's directory, which passes for the repository's root, its output in
+/// `wedding.log` there and its input held open, as `start` says. The caller ends it with
+/// `endProgram`.
+fn startWedding(
+    harness: *Harness,
+    stub: *StubDir,
+    args: []const []const u8,
+    start: Start,
+) !std.process.Child {
+    const io = std.testing.io;
+    try stub.write("build.zig.zon", "");
+    try stub.write(".gitignore", "/.dev/\n");
+    try stub.tmp.dir.createDirPath(io, "data");
+    var ca_buffer: [64 * 1024]u8 = undefined;
+    const ca_file = harness.environ.get("DATABASE_CA_FILE").?;
+    try stub.write(env.prod_ca_file, try std.Io.Dir.cwd().readFile(io, ca_file, &ca_buffer));
+    var environ = try harness.environ.clone(gpa);
+    defer environ.deinit();
+    var path_buffer: [8192]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}:{s}", .{
+        stub.path(),
+        environ.get("PATH") orelse "",
+    });
+    try environ.put("PATH", path);
+    try environ.put("WEDDING_STUB_DIR", stub.path());
+    const log = try stub.tmp.dir.createFile(io, "wedding.log", .{});
+    defer log.close(io);
+    // It runs in the stub's directory, where the build's relative path would not reach it.
+    var program_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program_len = try std.Io.Dir.cwd().realPathFile(io, programs.wedding, &program_buffer);
+    var argv_buffer: [8][]const u8 = undefined;
+    var argv: std.ArrayList([]const u8) = .initBuffer(&argv_buffer);
+    var via_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (start.launcher()) |name| argv.appendAssumeCapacity(
+        try std.fmt.bufPrint(&via_buffer, "{s}/{s}", .{ stub.path(), name }),
+    );
+    argv.appendAssumeCapacity(program_buffer[0..program_len]);
+    argv.appendSliceAssumeCapacity(args);
+    return std.process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = stub.path() },
+        .environ_map = &environ,
+        // Held open, so a tunnel waits for a signal or the end of its input.
+        .stdin = .pipe,
+        .stdout = .{ .file = log },
+        .stderr = .{ .file = log },
+        // A group of its own, with the `aws` calls it makes, which `endProgram` ends whole.
+        .pgid = 0,
+    });
+}
+
+/// The session's two pids, once its plugin listens.
+fn waitForSession(stub: *StubDir) !struct { cli: std.posix.pid_t, plugin: std.posix.pid_t } {
+    for (0..200) |_| {
+        var buffer: [1024]u8 = undefined;
+        const text = stub.read("sessions.log", &buffer);
+        const cli = pidAfter(text, "cli ");
+        const plugin = pidAfter(text, "start ");
+        if (cli != null and plugin != null) {
+            // The plugin writes its line before it listens; a connection says it listens.
+            const port = stubListenPort(stub) orelse return error.NoPort;
+            const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+            if (address.connect(std.testing.io, .{ .mode = .stream })) |stream| {
+                stream.close(std.testing.io);
+                return .{ .cli = cli.?, .plugin = plugin.? };
+            } else |_| {}
+        }
+        try std.testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    return error.SessionNeverListened;
+}
+
+fn pidAfter(text: []const u8, prefix: []const u8) ?std.posix.pid_t {
+    const start = std.mem.find(u8, text, prefix) orelse return null;
+    const rest = text[start + prefix.len ..];
+    const end = std.mem.findScalar(u8, rest, '\n') orelse return null;
+    return std.fmt.parseInt(std.posix.pid_t, rest[0..end], 10) catch null;
+}
+
+/// The `localPortNumber` the stub's session was started with, from `calls.log`.
+fn stubListenPort(stub: *StubDir) ?u16 {
+    var buffer: [8192]u8 = undefined;
+    const calls = stub.read("calls.log", &buffer);
+    const prefix = "localPortNumber=";
+    const start = std.mem.find(u8, calls, prefix) orelse return null;
+    const rest = calls[start + prefix.len ..];
+    const end = std.mem.findAny(u8, rest, " \n") orelse return null;
+    return std.fmt.parseInt(u16, rest[0..end], 10) catch null;
+}
+
+test "dev refuses a DATABASE_URL naming another database than the owner's URL it checked" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    // The owner's URL names this test's database on this checkout's cluster; DATABASE_URL
+    // names the seeded one beside it, and then a port nothing of ours runs on.
+    const url = try gpa.dupe(u8, harness.environ.get("DATABASE_URL").?);
+    defer gpa.free(url);
+    var other: [limits.database_url_bytes_max]u8 = undefined;
+    const name = harness.test_db.name();
+    const at = std.mem.find(u8, url, name).?;
+    const port = harness.test_db.options.connect.port.?;
+    var port_buffer: [2][16]u8 = undefined;
+    const wrong = [_][]const u8{
+        try std.fmt.bufPrint(&other, "{s}wedding{s}", .{ url[0..at], url[at + name.len ..] }),
+        try std.mem.replaceOwned(
+            u8,
+            gpa,
+            url,
+            try std.fmt.bufPrint(&port_buffer[0], ":{d}/", .{port}),
+            try std.fmt.bufPrint(&port_buffer[1], ":{d}/", .{port - 1}),
+        ),
+    };
+    defer gpa.free(wrong[1]);
+    try std.testing.expect(!std.mem.eql(u8, wrong[1], url));
+    for (wrong) |database_url| {
+        try harness.environ.put("DATABASE_URL", database_url);
+        for ([_]Command{ reports.report, reports.query }, [_][]const []const u8{
+            &.{"dev"},
+            &.{ "dev", "select 1 as one" },
+        }) |command, args| {
+            try std.testing.expect(!try harness.run(command, args));
+            try std.testing.expectEqualStrings("wedding: dev reaches only this checkout's " ++
+                "development cluster; DATABASE_URL must name the host, port and database " ++
+                "DATABASE_OWNER_URL does\n", harness.err.written());
+            try std.testing.expectEqualStrings("", harness.out.written());
+            harness.err.clearRetainingCapacity();
+        }
+    }
+}
+
+/// The names in `data/exports/` before a test, so it deletes only the exports it wrote.
+const ExportNames = struct {
+    buffer: [64][128]u8 = undefined,
+    lens: [64]usize = undefined,
+    count: usize = 0,
+
+    fn record(names: *ExportNames) !void {
+        const cwd = std.Io.Dir.cwd();
+        var dir = cwd.openDir(std.testing.io, "data/exports", .{ .iterate = true }) catch return;
+        defer dir.close(std.testing.io);
+        var entries = dir.iterate();
+        while (try entries.next(std.testing.io)) |entry| {
+            const full = names.count == names.buffer.len;
+            if (full or entry.name.len > 128) return error.TooManyExports;
+            @memcpy(names.buffer[names.count][0..entry.name.len], entry.name);
+            names.lens[names.count] = entry.name.len;
+            names.count += 1;
+        }
+    }
+
+    fn had(names: *const ExportNames, name: []const u8) bool {
+        for (0..names.count) |index| {
+            if (std.mem.eql(u8, names.buffer[index][0..names.lens[index]], name)) return true;
+        }
+        return false;
+    }
+
+    fn deleteNew(names: *const ExportNames) void {
+        const io = std.testing.io;
+        var dir = std.Io.Dir.cwd().openDir(io, "data/exports", .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var entries = dir.iterate();
+        var doomed: [8][128]u8 = undefined;
+        var doomed_lens: [8]usize = undefined;
+        var doomed_count: usize = 0;
+        while (entries.next(io) catch null) |entry| {
+            const new_export = std.mem.startsWith(u8, entry.name, "prod-guests-");
+            if (names.had(entry.name) or !new_export) continue;
+            if (doomed_count == doomed.len) break;
+            @memcpy(doomed[doomed_count][0..entry.name.len], entry.name);
+            doomed_lens[doomed_count] = entry.name.len;
+            doomed_count += 1;
+        }
+        for (doomed[0..doomed_count], doomed_lens[0..doomed_count]) |*name, len| {
+            dir.deleteFile(io, name[0..len]) catch |err|
+                std.debug.print("cannot delete data/exports/{s}: {t}\n", .{ name[0..len], err });
+        }
+    }
+};
+
+test "the stub stands in for aws and systemctl in tests alone: it is never installed" {
+    const io = std.testing.io;
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(io, "zig-out/bin/wedding-stub", .{}),
+    );
+    try std.testing.expect(std.mem.find(u8, programs.stub, "zig-out") == null);
+}
+
+/// `wedding-release` run as the deploy runs it, with `aws` and `systemctl` the stub's.
+const Release = struct {
+    stub: *StubDir,
+    environ: std.process.Environ.Map,
+
+    /// The server's environment, as production's service has it, plus the stub's directory
+    /// first on `PATH`.
+    fn create(harness: *Harness, port: u16) !Release {
+        const stub = try StubDir.create();
+        errdefer stub.destroy();
+        var environ = try harness.environ.clone(gpa);
+        errdefer environ.deinit();
+        var path_buffer: [8192]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buffer, "{s}:{s}", .{
+            stub.path(),
+            environ.get("PATH") orelse "",
+        });
+        try environ.put("PATH", path);
+        try environ.put("WEDDING_STUB_DIR", stub.path());
+        var port_buffer: [8]u8 = undefined;
+        try environ.put("LISTEN_PORT", try std.fmt.bufPrint(&port_buffer, "{d}", .{port}));
+        var url_buffer: [64]u8 = undefined;
+        const base_url = try std.fmt.bufPrint(&url_buffer, "http://localhost:{d}", .{port});
+        try environ.put("BASE_URL", base_url);
+        // The server runs in its release's directory, as the service does.
+        var ca_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const ca_len = try std.Io.Dir.cwd().realPathFile(
+            std.testing.io,
+            environ.get("DATABASE_CA_FILE").?,
+            &ca_buffer,
+        );
+        try environ.put("DATABASE_CA_FILE", ca_buffer[0..ca_len]);
+        for ([_][]const u8{
+            "DATABASE_OWNER_URL",
+            "DATABASE_APP_PASSWORD",
+            "DATABASE_QUERY_PASSWORD",
+        }) |variable| _ = environ.swapRemove(variable);
+        return .{ .stub = stub, .environ = environ };
+    }
+
+    /// Stops the server the stub's last restart started, as systemd would.
+    fn destroy(release: *Release) void {
+        var pid_buffer: [16]u8 = undefined;
+        const text = std.mem.trim(u8, release.stub.read("server.pid", &pid_buffer), " \n");
+        if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
+            _ = std.c.kill(pid, .KILL);
+        } else |_| {}
+        release.environ.deinit();
+        release.stub.destroy();
+    }
+
+    const Ran = struct {
+        code: u8,
+        stdout: []const u8,
+        stderr: []const u8,
+
+        fn deinit(ran: Ran) void {
+            gpa.free(ran.stdout);
+            gpa.free(ran.stderr);
+        }
+    };
+
+    fn run(release: *Release, args: []const []const u8) !Ran {
+        return release.runStarted(.direct, args);
+    }
+
+    fn runStarted(release: *Release, start: Start, args: []const []const u8) !Ran {
+        var argv_buffer: [24][]const u8 = undefined;
+        var argv: std.ArrayList([]const u8) = .initBuffer(&argv_buffer);
+        var via_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        if (start.launcher()) |name| {
+            argv.appendAssumeCapacity(try release.at(&via_buffer, name));
+        }
+        argv.appendAssumeCapacity(programs.release);
+        argv.appendSliceAssumeCapacity(args);
+        // Bounded as `aws.runBounded` bounds it, SIGKILL at the end: `std.process.run` sends
+        // SIGTERM at its timeout and then waits with no bound.
+        const result = try aws.runBounded(std.testing.io, argv.items, gpa, .{
+            .stdout_bytes_max = 1024 * 1024,
+            .stderr_bytes_max = 1024 * 1024,
+            .seconds_max = 120,
+            .environ_map = &release.environ,
+        });
+        const code = switch (result.term) {
+            .exited => |code| code,
+            else => 255,
+        };
+        return .{ .code = code, .stdout = result.stdout, .stderr = result.stderr };
+    }
+
+    /// The path in the stub's directory named `name`, for an argument.
+    fn at(release: *const Release, buffer: []u8, name: []const u8) ![]const u8 {
+        return std.fmt.bufPrint(buffer, "{s}/{s}", .{ release.stub.path(), name });
+    }
+};
+
+/// No secret the stub's Parameter Store holds appears in `text`.
+fn expectNoSecret(text: []const u8, harness: *Harness) !void {
+    var problem: config_module.Problem = undefined;
+    const secrets = [_][]const u8{
+        test_password,
+        test_secret_key,
+        test_resend_key,
+        config_module.appPassword(&harness.environ, &problem).?,
+        config_module.queryPassword(&harness.environ, &problem).?,
+    };
+    for (secrets) |secret| {
+        if (std.mem.find(u8, text, secret) != null) {
+            std.debug.print("a secret was printed: {s}\n", .{text});
+            return error.SecretPrinted;
+        }
+    }
+}
+
+test "sync-env writes the service's file and the owner's, each 0600, and prints no value" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    var release = try Release.create(harness, 1);
+    defer release.destroy();
+    var prod_stub = release.stub;
+    try stubProd(harness, prod_stub);
+    var service_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const service_path = try release.at(&service_buffer, "env");
+    var owner_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const owner_path = try release.at(&owner_buffer, "owner.env");
+    const args = [_][]const u8{
+        "sync-env",
+        "--output",
+        service_path,
+        "--owner-output",
+        owner_path,
+    };
+    // Started with SIGCHLD ignored, it reads each `aws` call's exit as it does without.
+    const ignored = try release.runStarted(.sigchld_ignored, &args);
+    defer ignored.deinit();
+    try std.testing.expectEqualStrings("", ignored.stderr);
+    try std.testing.expectEqual(0, ignored.code);
+    const ran = try release.run(&args);
+    defer ran.deinit();
+    try std.testing.expectEqual(0, ran.code);
+    try expectNoSecret(ran.stdout, harness);
+    try expectNoSecret(ran.stderr, harness);
+    var calls_buffer: [16 * 1024]u8 = undefined;
+    try expectNoSecret(prod_stub.read("calls.log", &calls_buffer), harness);
+
+    const io = std.testing.io;
+    var service_text: [8192]u8 = undefined;
+    const service = try prod_stub.tmp.dir.readFile(io, "env", &service_text);
+    var owner_text: [8192]u8 = undefined;
+    const owner = try prod_stub.tmp.dir.readFile(io, "owner.env", &owner_text);
+    for ([_][]const u8{ "env", "owner.env" }) |name| {
+        const stat = try prod_stub.tmp.dir.statFile(io, name, .{});
+        try std.testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+    }
+    // The service logs in as the app's role and holds nothing that can change the schema.
+    try std.testing.expect(std.mem.find(u8, service, "DATABASE_URL=postgresql://wedding_app:") !=
+        null);
+    try std.testing.expect(std.mem.find(u8, service, test_password) == null);
+    try std.testing.expect(std.mem.find(u8, service, "DATABASE_OWNER_URL") == null);
+    try std.testing.expect(std.mem.find(u8, service, "DATABASE_QUERY_PASSWORD") == null);
+    try std.testing.expect(std.mem.find(u8, service, test_secret_key) != null);
+    // The owner's holds the owner's login and the login roles' passwords, and no app secret.
+    try std.testing.expect(std.mem.find(u8, owner, "DATABASE_OWNER_URL=postgresql://wedding:" ++
+        test_password ++ "@localhost:") != null);
+    try std.testing.expect(std.mem.find(u8, owner, "DATABASE_QUERY_PASSWORD=") != null);
+    try std.testing.expect(std.mem.find(u8, owner, test_secret_key) == null);
+    try std.testing.expect(std.mem.find(u8, owner, test_resend_key) == null);
+
+    // Each file reads back as the server and `migrate` read it.
+    for ([_][]const u8{ service, owner }) |text| {
+        var map: std.process.Environ.Map = .init(gpa);
+        defer map.deinit();
+        var line: config_module.EnvFileProblem = undefined;
+        try config_module.parseEnvFile(text, &map, &line);
+    }
+
+    // A link planted at `env.new` is removed, not followed: the file it names is unchanged.
+    try prod_stub.write("elsewhere", "untouched\n");
+    try prod_stub.tmp.dir.symLink(io, "elsewhere", "env.new", .{});
+    const again = try release.run(&args);
+    defer again.deinit();
+    try std.testing.expectEqual(0, again.code);
+    var elsewhere_buffer: [64]u8 = undefined;
+    const elsewhere = prod_stub.read("elsewhere", &elsewhere_buffer);
+    try std.testing.expectEqualStrings("untouched\n", elsewhere);
+    const stat = try prod_stub.tmp.dir.statFile(io, "env", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(.file, stat.kind);
+    // A line it cannot print is dropped: with its output on a full device it writes both
+    // files and exits 0.
+    try prod_stub.tmp.dir.deleteFile(io, "env");
+    const full = try std.Io.Dir.cwd().openFile(io, "/dev/full", .{ .mode = .write_only });
+    defer full.close(io);
+    var full_argv = [_][]const u8{programs.release} ++ args;
+    var to_full = try std.process.spawn(io, .{
+        .argv = &full_argv,
+        .environ_map = &release.environ,
+        .stdin = .ignore,
+        .stdout = .{ .file = full },
+        .stderr = .{ .file = full },
+    });
+    defer endProgram(&to_full);
+    const full_term = try waitWithin(&to_full, 60);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, full_term);
+    var rewritten_buffer: [8192]u8 = undefined;
+    const rewritten = try prod_stub.tmp.dir.readFile(io, "env", &rewritten_buffer);
+    try std.testing.expectEqualStrings(service, rewritten);
+    // A usage it cannot print is still the refusal, exit 2, and not 1, a rollback's.
+    var usage_child = try std.process.spawn(io, .{
+        .argv = &.{ programs.release, "activate" },
+        .environ_map = &release.environ,
+        .stdin = .ignore,
+        .stdout = .{ .file = full },
+        .stderr = .{ .file = full },
+    });
+    defer endProgram(&usage_child);
+    const usage_term = try waitWithin(&usage_child, 10);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, usage_term);
+    // `migrate --status`'s output is its whole result: unwritten, it is exit 1, and 0 when it
+    // could be written.
+    const null_file = try std.Io.Dir.cwd().openFile(io, "/dev/null", .{ .mode = .write_only });
+    defer null_file.close(io);
+    for ([_]struct { out: std.Io.File, code: u8 }{
+        .{ .out = full, .code = 1 },
+        .{ .out = null_file, .code = 0 },
+    }) |case| {
+        var status_child = try std.process.spawn(io, .{
+            .argv = &.{ programs.release, "migrate", "--status" },
+            .environ_map = &harness.environ,
+            .stdin = .ignore,
+            .stdout = .{ .file = case.out },
+            .stderr = .{ .file = null_file },
+        });
+        defer endProgram(&status_child);
+        const status_term = try waitWithin(&status_child, 30);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = case.code }, status_term);
+    }
+    // A rename that fails leaves no `.new` with the secrets in it.
+    try prod_stub.tmp.dir.deleteFile(io, "env");
+    try prod_stub.tmp.dir.createDirPath(io, "env/full");
+    const refused = try release.run(&args);
+    defer refused.deinit();
+    try std.testing.expect(refused.code != 0);
+    try std.testing.expectError(
+        error.FileNotFound,
+        prod_stub.tmp.dir.access(io, "env.new", .{}),
+    );
+}
+
+test "a sync-env that fails or is killed leaves both files as they were" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    var release = try Release.create(harness, 1);
+    defer release.destroy();
+    const stub = release.stub;
+    try stubProd(harness, stub);
+    var service_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const service_path = try release.at(&service_buffer, "env");
+    var owner_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const owner_path = try release.at(&owner_buffer, "owner.env");
+    const args = [_][]const u8{
+        "sync-env",
+        "--output",
+        service_path,
+        "--owner-output",
+        owner_path,
+    };
+    const old = "# the file before\n";
+    try stub.write("env", old);
+    try stub.write("owner.env", old);
+
+    var json_buffer: [2048]u8 = undefined;
+    const json = stub.read("parameters.json", &json_buffer);
+    const secret_line = std.mem.find(u8, json, " {\"Name\": \"/wedding/prod/secret-key\"").?;
+    const line_end = std.mem.findScalarPos(u8, json, secret_line, '\n').? + 1;
+    var missing_buffer: [2048]u8 = undefined;
+    const missing = try std.fmt.bufPrint(&missing_buffer, "{s}{s}", .{
+        json[0..secret_line],
+        json[line_end..],
+    });
+    const Case = struct { file: []const u8, value: []const u8, said: []const u8 };
+    const cases = [_]Case{
+        .{ .file = "parameters.json", .value = missing, .said = "parameter " ++
+            "/wedding/prod/secret-key: missing from Parameter Store" },
+        .{ .file = "aws-mode", .value = "fail", .said = "AccessDeniedException" },
+        .{ .file = "aws-mode", .value = "silent", .said = "printed nothing" },
+        .{ .file = "aws-mode", .value = "signal", .said = "sync-env" },
+    };
+    for (cases) |case| {
+        const saved = try gpa.dupe(u8, stub.read(case.file, &json_buffer));
+        defer gpa.free(saved);
+        try stub.write(case.file, case.value);
+        const ran = try release.run(&args);
+        defer ran.deinit();
+        try std.testing.expect(ran.code != 0);
+        try std.testing.expect(std.mem.find(u8, ran.stdout, case.said) != null or
+            std.mem.find(u8, ran.stderr, case.said) != null);
+        try expectNoSecret(ran.stdout, harness);
+        try expectNoSecret(ran.stderr, harness);
+        var text_buffer: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(old, stub.read("env", &text_buffer));
+        try std.testing.expectEqualStrings(old, stub.read("owner.env", &text_buffer));
+        if (std.mem.eql(u8, case.file, "aws-mode")) stub.remove("aws-mode") else {
+            try stub.write(case.file, saved);
+        }
+    }
+
+    // Killed while `aws` has not answered.
+    try stub.write("aws-mode", "hang");
+    var argv_buffer: [8][]const u8 = undefined;
+    argv_buffer[0] = programs.release;
+    @memcpy(argv_buffer[1..][0..args.len], &args);
+    var child = try std.process.spawn(std.testing.io, .{
+        .argv = argv_buffer[0 .. args.len + 1],
+        .environ_map = &release.environ,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var pid_buffer: [16]u8 = undefined;
+    const hung_pid = for (0..100) |_| {
+        const text = stub.read("hang.pid", &pid_buffer);
+        if (text.len > 0) break try std.fmt.parseInt(std.posix.pid_t, text, 10);
+        try std.testing.io.sleep(.fromMilliseconds(50), .awake);
+    } else return error.StubNeverCalled;
+    endProgram(&child);
+    _ = std.c.kill(hung_pid, .KILL);
+    var text_buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(old, stub.read("env", &text_buffer));
+    try std.testing.expectEqualStrings(old, stub.read("owner.env", &text_buffer));
+}
+
+/// A root with releases for `activate`: `good` runs the server, `deaf` never listens, and
+/// `dies` answers and then ends.
+const Releases = struct {
+    const good = "aaaaaaa";
+    const deaf = "bbbbbbb";
+    const dies = "ccccccc";
+    const other_good = "ddddddd";
+
+    fn make(release: *Release) !void {
+        const io = std.testing.io;
+        const dir = release.stub.tmp.dir;
+        var server_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const server_len = try std.Io.Dir.cwd().realPathFile(io, programs.server, &server_buffer);
+        const server = server_buffer[0..server_len];
+        var static_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const static_len = try std.Io.Dir.cwd().realPathFile(io, "static", &static_buffer);
+        const static = static_buffer[0..static_len];
+        for ([_][]const u8{ good, deaf, dies, other_good }) |commit| {
+            var path_buffer: [64]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buffer, "site/releases/{s}", .{commit});
+            try dir.createDirPath(io, path);
+            var sub_buffer: [64]u8 = undefined;
+            const static_link = try std.fmt.bufPrint(&sub_buffer, "{s}/static", .{path});
+            try dir.symLink(io, static, static_link, .{ .is_directory = true });
+        }
+        try dir.symLink(io, server, "site/releases/" ++ good ++ "/wedding-server", .{});
+        try dir.symLink(io, server, "site/releases/" ++ other_good ++ "/wedding-server", .{});
+        var script_buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
+        const scripts = [_]struct { []const u8, []const u8 }{
+            .{ deaf, "#!/bin/sh\nexec sleep 600\n" },
+            .{ dies, try std.fmt.bufPrint(&script_buffer, "#!/bin/sh\n\"{s}\" &\nsleep 2\n" ++
+                "kill -KILL $!\nexec sleep 600\n", .{server}) },
+        };
+        for (scripts) |script| {
+            var path_buffer: [64]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buffer, "site/releases/{s}/wedding-server", .{
+                script[0],
+            });
+            try dir.writeFile(io, .{
+                .sub_path = path,
+                .data = script[1],
+                .flags = .{ .permissions = .fromMode(0o755) },
+            });
+        }
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try release.stub.write("root", try release.at(&root_buffer, "site"));
+    }
+
+    /// Where the link `name` in the root points, or "" when there is none.
+    fn link(release: *Release, name: []const u8, buffer: []u8) []const u8 {
+        var path_buffer: [32]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buffer, "site/{s}", .{name}) catch unreachable;
+        const len = release.stub.tmp.dir.readLink(std.testing.io, path, buffer) catch return "";
+        return buffer[0..len];
+    }
+};
+
+/// Runs `activate <commit>` against the stub, with short waits, and returns its exit code,
+/// having checked that it printed only what it should.
+fn activateRun(release: *Release, port: u16, commit: []const u8, said: []const u8) !u8 {
+    return activateRunStarted(release, .direct, port, commit, said);
+}
+
+fn activateRunStarted(
+    release: *Release,
+    start: Start,
+    port: u16,
+    commit: []const u8,
+    said: []const u8,
+) !u8 {
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var systemctl_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var url_buffer: [64]u8 = undefined;
+    const ran = try release.runStarted(start, &.{
+        "activate",
+        commit,
+        "--root",
+        try release.at(&root_buffer, "site"),
+        "--systemctl",
+        try release.at(&systemctl_buffer, "systemctl"),
+        "--health-url",
+        try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/healthz", .{port}),
+        "--health-seconds",
+        "5",
+        "--settle-seconds",
+        "4",
+    });
+    defer ran.deinit();
+    if (std.mem.find(u8, ran.stdout, said) == null) {
+        var log_buffer: [16 * 1024]u8 = undefined;
+        std.debug.print("activate {s} did not say \"{s}\":\n{s}{s}\nthe server's log:\n{s}\n", .{
+            commit,
+            said,
+            ran.stdout,
+            ran.stderr,
+            release.stub.read("server.log", &log_buffer),
+        });
+        return error.ActivateSaidOtherwise;
+    }
+    // What a child printed cannot move the deploy log's terminal.
+    for (ran.stdout) |c| if (c < ' ' and c != '\n') return error.ActivatePrintedControlByte;
+    return ran.code;
+}
+
+/// Has the stub's next `systemctl restart` fail, as `mode` says.
+fn failNextRestart(release: *Release, mode: []const u8) !void {
+    var count_buffer: [16]u8 = undefined;
+    const restarts = try std.fmt.parseInt(u32, std.mem.trim(
+        u8,
+        release.stub.read("restarts", &count_buffer),
+        " \n",
+    ), 10);
+    var fail_buffer: [16]u8 = undefined;
+    try release.stub.write("fail-restart", try std.fmt.bufPrint(&fail_buffer, "{d}", .{
+        restarts + 1,
+    }));
+    try release.stub.write("fail-mode", mode);
+}
+
+fn freePort() !u16 {
+    const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try any.listen(std.testing.io, .{});
+    defer listener.deinit(std.testing.io);
+    return listener.socket.address.getPort();
+}
+
+test "activate makes a release live, or goes back to the one before when it fails" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    const port = try freePort();
+    var release = try Release.create(harness, port);
+    defer release.destroy();
+    try Releases.make(&release);
+    var buffer: [64]u8 = undefined;
+    var other: [64]u8 = undefined;
+
+    // The first release: nothing before it.
+    try std.testing.expectEqual(0, try activateRun(&release, port, Releases.good, "answers"));
+    try std.testing.expectEqualStrings("releases/" ++ Releases.good, Releases.link(
+        &release,
+        "current",
+        &buffer,
+    ));
+    try std.testing.expectEqualStrings("", Releases.link(&release, "previous", &other));
+    // Run again, it changes no link.
+    try std.testing.expectEqual(0, try activateRun(&release, port, Releases.good, "answers"));
+    try std.testing.expectEqualStrings("", Releases.link(&release, "previous", &other));
+
+    // One that never answers goes back.
+    try std.testing.expectEqual(1, try activateRun(&release, port, Releases.deaf, "again"));
+    try std.testing.expectEqualStrings("releases/" ++ Releases.good, Releases.link(
+        &release,
+        "current",
+        &buffer,
+    ));
+    // One that answers and then dies while settling goes back too.
+    try std.testing.expectEqual(1, try activateRun(
+        &release,
+        port,
+        Releases.dies,
+        "it answered 200, then",
+    ));
+    try std.testing.expectEqualStrings("releases/" ++ Releases.good, Releases.link(
+        &release,
+        "current",
+        &buffer,
+    ));
+
+    // A new good one is live, and the one before it recorded.
+    try std.testing.expectEqual(0, try activateRun(&release, port, Releases.other_good, "answers"));
+    try std.testing.expectEqualStrings("releases/" ++ Releases.good, Releases.link(
+        &release,
+        "previous",
+        &other,
+    ));
+
+    // When the rollback's restart fails too, the site is down, and it says so.
+    var count_buffer: [16]u8 = undefined;
+    const restarts = try std.fmt.parseInt(u32, std.mem.trim(
+        u8,
+        release.stub.read("restarts", &count_buffer),
+        " \n",
+    ), 10);
+    var fail_buffer: [16]u8 = undefined;
+    try release.stub.write("fail-restart", try std.fmt.bufPrint(&fail_buffer, "{d}", .{
+        restarts + 2,
+    }));
+    try std.testing.expectEqual(3, try activateRun(&release, port, Releases.deaf, "site is down"));
+    release.stub.remove("fail-restart");
+
+    // A systemctl ended by a signal std has no name for is named by its number, and one whose
+    // error holds terminal escapes has them printed as `?`; each is rolled back.
+    const failures = [_]struct { mode: []const u8, said: []const u8 }{
+        .{ .mode = "realtime", .said = "ended by signal 40" },
+        .{ .mode = "escape", .said = "Job failed ?[2J?]0;owned? ?? tail" },
+    };
+    for (failures) |failure| {
+        try failNextRestart(&release, failure.mode);
+        const code = try activateRun(&release, port, Releases.deaf, failure.said);
+        try std.testing.expectEqual(1, code);
+    }
+    release.stub.remove("fail-restart");
+    release.stub.remove("fail-mode");
+
+    // Started with SIGCHLD ignored, it reads systemctl's exit as it does without.
+    try failNextRestart(&release, "realtime");
+    try std.testing.expectEqual(1, try activateRunStarted(
+        &release,
+        .sigchld_ignored,
+        port,
+        Releases.deaf,
+        "ended by signal 40",
+    ));
+    release.stub.remove("fail-restart");
+    release.stub.remove("fail-mode");
+    try std.testing.expectEqual(0, try activateRunStarted(
+        &release,
+        .sigchld_ignored,
+        port,
+        Releases.good,
+        "answers",
+    ));
+
+    // A failure before `current` moves is exit 2, with the live release untouched.
+    const live = try gpa.dupe(u8, Releases.link(&release, "current", &buffer));
+    defer gpa.free(live);
+    const site = release.stub.tmp.dir;
+    try site.createDirPath(std.testing.io, "site/current.new/stale");
+    const stale = try activateRun(&release, port, Releases.other_good, "stopped before " ++
+        "anything changed");
+    try std.testing.expectEqual(2, stale);
+    try std.testing.expectEqualStrings(live, Releases.link(&release, "current", &buffer));
+    try site.deleteTree(std.testing.io, "site/current.new");
+    // Not `O_PATH`, which `fchmod` refuses.
+    var site_dir = try site.openDir(std.testing.io, "site", .{ .iterate = true });
+    defer site_dir.close(std.testing.io);
+    try site_dir.setPermissions(std.testing.io, .fromMode(0o555));
+    const unwritable = activateRun(&release, port, Releases.other_good, "stopped before " ++
+        "anything changed");
+    try site_dir.setPermissions(std.testing.io, .fromMode(0o755));
+    try std.testing.expectEqual(2, try unwritable);
+    try std.testing.expectEqualStrings(live, Releases.link(&release, "current", &buffer));
+
+    // A release before it that is gone by now is not restarted into: the site is down.
+    const back = Releases.link(&release, "current", &buffer);
+    var server_path: [64]u8 = undefined;
+    const server = try std.fmt.bufPrint(&server_path, "site/{s}/wedding-server", .{back});
+    var moved_path: [64]u8 = undefined;
+    const moved = try std.fmt.bufPrint(&moved_path, "site/{s}/moved", .{back});
+    const dir = release.stub.tmp.dir;
+    try dir.rename(server, dir, moved, std.testing.io);
+    try std.testing.expectEqual(3, try activateRun(&release, port, Releases.deaf, "holds no " ++
+        "wedding-server now"));
+    try dir.rename(moved, dir, server, std.testing.io);
+
+    // A first release that fails has nothing to go back to.
+    var fresh = try Release.create(harness, port);
+    defer fresh.destroy();
+    try Releases.make(&fresh);
+    try std.testing.expectEqual(3, try activateRun(
+        &fresh,
+        port,
+        Releases.deaf,
+        "no release before it",
+    ));
+}
+
+test "a shutdown lets a request in flight finish and exits 0, and a second signal ends it at once" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    const port = try freePort();
+    var release = try Release.create(harness, port);
+    defer release.destroy();
+    var proxy = try Proxy.start(harness, release.stub);
+    defer proxy.stop();
+    // The server reaches its database through the proxy, which the test stops and starts.
+    var url_buffer: [limits.database_url_bytes_max]u8 = undefined;
+    const url = release.environ.get("DATABASE_URL").?;
+    var cluster_buffer: [32]u8 = undefined;
+    const cluster = try std.fmt.bufPrint(&cluster_buffer, "localhost:{d}/", .{
+        harness.test_db.options.connect.port.?,
+    });
+    const at = std.mem.find(u8, url, cluster).?;
+    const through = try std.fmt.bufPrint(&url_buffer, "{s}localhost:{d}/{s}", .{
+        url[0..at],
+        proxy.port,
+        url[at + cluster.len ..],
+    });
+    try release.environ.put("DATABASE_URL", through);
+
+    for ([_]bool{ false, true }) |second_signal| {
+        var server = try Server.start(&release, port);
+        defer server.kill();
+        // A request whose query waits on the stopped database when the signal comes.
+        _ = std.c.kill(proxy.plugin, .STOP);
+        var answer: Answer = .{};
+        const request = try std.Thread.spawn(.{}, Answer.get, .{ &answer, port });
+        try std.testing.io.sleep(.fromMilliseconds(1000), .awake);
+        _ = std.c.kill(server.child.id.?, .TERM);
+        try std.testing.io.sleep(.fromMilliseconds(300), .awake);
+        // Refused: the server listens no more.
+        try std.testing.expectError(error.ConnectionRefused, getStatus(port));
+        if (second_signal) {
+            _ = std.c.kill(server.child.id.?, .TERM);
+            const term = try waitWithin(&server.child, 10);
+            try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
+            _ = std.c.kill(proxy.plugin, .CONT);
+            request.join();
+            try server.expectLogged("shutdown: a second signal, SIGTERM; exiting at once");
+            continue;
+        }
+        _ = std.c.kill(proxy.plugin, .CONT);
+        request.join();
+        try std.testing.expectEqual(200, try answer.status);
+        const term = try waitWithin(&server.child, limits.shutdown_seconds_max + 10);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+        try server.expectLogged("shutdown: done");
+    }
+
+    // A start-up waiting on the database is stopped too.
+    _ = std.c.kill(proxy.plugin, .STOP);
+    defer _ = std.c.kill(proxy.plugin, .CONT);
+    const log = try release.stub.tmp.dir.createFile(std.testing.io, "server.log", .{});
+    defer log.close(std.testing.io);
+    var starting = try std.process.spawn(std.testing.io, .{
+        .argv = &.{programs.server},
+        .environ_map = &release.environ,
+        .stdin = .ignore,
+        .stdout = .{ .file = log },
+        .stderr = .{ .file = log },
+    });
+    defer endProgram(&starting);
+    try std.testing.io.sleep(.fromMilliseconds(1000), .awake);
+    _ = std.c.kill(starting.id.?, .TERM);
+    for (0..100) |_| {
+        var info = std.mem.zeroes(std.os.linux.siginfo_t);
+        const flags = std.os.linux.W.EXITED | std.os.linux.W.NOHANG | std.os.linux.W.NOWAIT;
+        _ = std.os.linux.waitid(.PID, starting.id.?, &info, flags, null);
+        if (@backingInt(info.signo) != 0) break;
+        try std.testing.io.sleep(.fromMilliseconds(50), .awake);
+    } else return error.StartUpNotStopped;
+    try std.testing.expectEqual(
+        std.process.Child.Term{ .exited = 1 },
+        try waitWithin(&starting, 10),
+    );
+    var log_buffer: [16 * 1024]u8 = undefined;
+    const said = release.stub.read("server.log", &log_buffer);
+    try expectContains(said, "shutdown: SIGTERM while starting; exiting");
+}
+
+/// The stub's tunnel session standing in for a proxy to the test's database, whose plugin
+/// half a test stops with SIGSTOP to stall the database.
+const Proxy = struct {
+    child: std.process.Child,
+    port: u16,
+    plugin: std.posix.pid_t,
+
+    fn start(harness: *Harness, stub: *StubDir) !Proxy {
+        try stubProd(harness, stub);
+        const port = try freePort();
+        var parameters_buffer: [64]u8 = undefined;
+        const parameters = try std.fmt.bufPrint(&parameters_buffer, "localPortNumber={d}", .{port});
+        var environ = try harness.environ.clone(gpa);
+        defer environ.deinit();
+        try environ.put("WEDDING_STUB_DIR", stub.path());
+        const child = try std.process.spawn(std.testing.io, .{
+            .argv = &.{ stub.aws(), "ssm", "start-session", "--parameters", parameters },
+            .environ_map = &environ,
+            .stdin = .ignore,
+            .pgid = 0,
+        });
+        errdefer _ = std.c.kill(-child.id.?, .KILL);
+        const pids = try waitForSession(stub);
+        return .{ .child = child, .port = port, .plugin = pids.plugin };
+    }
+
+    fn stop(proxy: *Proxy) void {
+        const group = proxy.child.id.?;
+        _ = std.c.kill(-group, .CONT);
+        _ = std.c.kill(-group, .INT);
+        _ = waitWithin(&proxy.child, 10) catch |err| std.debug.print("proxy: {t}\n", .{err});
+        // The plugin, had the CLI ended without it.
+        _ = std.c.kill(-group, .KILL);
+    }
+};
+
+/// `wedding-server` run from the repository's root, as a release's directory holds `static/`,
+/// with its log in the stub's directory.
+const Server = struct {
+    child: std.process.Child,
+    release: *Release,
+
+    fn start(release: *Release, port: u16) !Server {
+        const io = std.testing.io;
+        const log = try release.stub.tmp.dir.createFile(io, "server.log", .{});
+        defer log.close(io);
+        var child = try std.process.spawn(io, .{
+            .argv = &.{programs.server},
+            .environ_map = &release.environ,
+            .stdin = .ignore,
+            .stdout = .{ .file = log },
+            .stderr = .{ .file = log },
+        });
+        errdefer endProgram(&child);
+        for (0..100) |_| {
+            if (getStatus(port)) |status| {
+                if (status == 200) return .{ .child = child, .release = release };
+            } else |_| {}
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+        return error.ServerNeverAnswered;
+    }
+
+    fn kill(server: *Server) void {
+        endProgram(&server.child);
+    }
+
+    fn expectLogged(server: *Server, line: []const u8) !void {
+        var buffer: [16 * 1024]u8 = undefined;
+        try expectContains(server.release.stub.read("server.log", &buffer), line);
+    }
+};
+
+/// What a request on a thread of its own got.
+const Answer = struct {
+    status: anyerror!u16 = error.NoAnswer,
+
+    fn get(answer: *Answer, port: u16) void {
+        answer.status = getStatus(port);
+    }
+};
+
+/// The status `GET /healthz` answers on `port`.
+fn getStatus(port: u16) !u16 {
+    const io = std.testing.io;
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var write_buffer: [256]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try writer.interface.print("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n" ++
+        "X-Forwarded-For: 127.0.0.1\r\nConnection: close\r\n\r\n", .{port});
+    try writer.interface.flush();
+    var read_buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const head = try reader.interface.peek("HTTP/1.1 200".len);
+    if (!std.mem.startsWith(u8, head, "HTTP/1.1 ")) return error.NotHttp;
+    return std.fmt.parseInt(u16, head["HTTP/1.1 ".len..], 10);
 }
 
 /// The entries in the directory at `path`, from the repository's root, or null when there is
@@ -1236,7 +2787,8 @@ const query_refusals = [_]struct { sql: []const u8, refusal: []const u8 }{
     .{ .sql = "copy guests to stdout", .refusal = "syntax error" },
     .{
         .sql = "select nextval(pg_get_serial_sequence('guests', 'id'))",
-        .refusal = "cannot execute nextval() in a read-only transaction",
+        // The query role may not use a sequence at all, read-only or not.
+        .refusal = "permission denied for sequence guests_id_seq",
     },
     // Escaping the parenthesis the SQL is wrapped in.
     .{ .sql = "select 1) q; delete from guests; --", .refusal = "syntax error" },
@@ -2115,7 +3667,16 @@ fn runBetween(harness: *Harness, at: Between, command: Command, args: []const []
         \\alter table {0s} rename to {0s}_rows;
         \\create view {0s} as select * from {0s}_rows where between_gate()
     , .{at.table}), .{});
-    var editor = try harness.test_db.open();
+    // The commands reach the view as the app's role, with the table's privileges.
+    const privileges = for (db.migrate.app_grants) |grant| {
+        if (std.mem.eql(u8, grant.table, at.table)) break grant.privileges;
+    } else unreachable;
+    try harness.exec(try std.fmt.bufPrint(&buffer, "grant {s} on {s} to {s}", .{
+        privileges,
+        at.table,
+        db.migrate.app_role,
+    }), .{});
+    var editor = try harness.test_db.openOwner();
     defer editor.deinit();
     _ = try editor.exec("select pg_advisory_lock($1)", .{between_key});
     var edited: anyerror!void = {};
@@ -2268,11 +3829,11 @@ fn runAgainstHeld(
     command: Command,
     args: []const []const u8,
 ) !bool {
-    var holder = try harness.test_db.open();
+    var holder = try harness.test_db.openOwner();
     defer holder.deinit();
     // Outside any transaction, so each look at `pg_stat_activity` is fresh: a transaction
     // keeps the first one it took.
-    var watcher = try harness.test_db.open();
+    var watcher = try harness.test_db.openOwner();
     defer watcher.deinit();
     try holder.begin();
     _ = try holder.exec(edit, .{});

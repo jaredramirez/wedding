@@ -23,6 +23,8 @@ const core = @import("core");
 const db = @import("db");
 const config_module = @import("config");
 const dev_db = @import("dev_db.zig");
+const aws = @import("aws");
+const limits = core.limits;
 
 const server_path = "zig-out/bin/wedding-server";
 const log_path = ".dev/smoke-server.log";
@@ -60,25 +62,7 @@ pub fn run(gpa: std.mem.Allocator, caller: Context, args: []const []const u8) !b
         try w.print("smoke: {s} is missing; run zig build first\n", .{server_path});
         return false;
     };
-    // It claims a guest and deletes that guest's sessions and codes when it ends, so it runs only
-    // on the development cluster of this checkout, never on a database with real guests.
-    if (!try dev_db.isThisCluster(gpa, context, &config)) {
-        try w.writeAll("smoke: DATABASE_URL must reach this checkout's development cluster, " ++
-            "running; start it with wedding dev-db\n");
-        return false;
-    }
-    var storage: db.connect.Storage = undefined;
-    var url_problem: db.connect.Problem = undefined;
-    const target: db.connect.Target = .{ .config = &config, .program = .wedding };
-    const options = db.connect.options(target, &storage, &url_problem) catch {
-        try w.print("smoke: {s}\n", .{url_problem.message()});
-        return false;
-    };
-    var refusal: db.connect.Refusal = undefined;
-    var conn = db.connect.open(context.io, gpa, options, &refusal) catch |err| {
-        try w.print("smoke: cannot reach the database; run wedding dev-db: {f}\n", .{&refusal});
-        return err;
-    };
+    var conn = try connectToThisCluster(gpa, context, &config) orelse return false;
     defer conn.deinit();
 
     var guest: Guest = undefined;
@@ -105,15 +89,87 @@ pub fn run(gpa: std.mem.Allocator, caller: Context, args: []const []const u8) !b
     return checkLog(context, &smoke);
 }
 
+/// It claims a guest and deletes that guest's sessions and codes when it ends, so it connects
+/// only to the development cluster of this checkout, never to a database with real guests.
+fn connectToThisCluster(
+    gpa: std.mem.Allocator,
+    context: Context,
+    config: *const config_module.Config,
+) !?pg.Conn {
+    const w = context.w;
+    var problem: config_module.Problem = undefined;
+    const owner = config_module.parseForOwner(context.environ_map, &problem) catch {
+        try w.print("smoke: {s} {s}\n", .{ problem.variable, problem.reason });
+        return null;
+    };
+    if (!try dev_db.isThisCluster(gpa, context, &owner)) {
+        try w.writeAll("smoke: DATABASE_OWNER_URL must reach this checkout's development " ++
+            "cluster, running; start it with wedding dev-db\n");
+        return null;
+    }
+    var storage: db.connect.Storage = undefined;
+    var url_problem: db.connect.Problem = undefined;
+    const target: db.connect.Target = .{ .config = config, .program = .wedding };
+    const options = db.connect.options(target, &storage, &url_problem) catch {
+        try w.print("smoke: {s}\n", .{url_problem.message()});
+        return null;
+    };
+    if (!dev_db.sameDatabase(&owner, options)) {
+        try w.writeAll("smoke: DATABASE_URL must name the host, port and database " ++
+            "DATABASE_OWNER_URL does\n");
+        return null;
+    }
+    // Its own set-up and clean-up are the test's, so the owner's: the app's role may not delete a
+    // session or a code. The server it starts logs in with DATABASE_URL.
+    var owner_storage: db.connect.Storage = undefined;
+    const owner_target: db.connect.Target = .{ .config = &owner, .program = .wedding };
+    const owner_options = db.connect.options(owner_target, &owner_storage, &url_problem) catch {
+        try w.print("smoke: {s}\n", .{url_problem.message()});
+        return null;
+    };
+    var refusal: db.connect.Refusal = undefined;
+    return db.connect.open(context.io, gpa, owner_options, &refusal) catch |err| {
+        try w.print("smoke: cannot reach the database; run wedding dev-db: {f}\n", .{&refusal});
+        return err;
+    };
+}
+
 /// Runs the flow against a server it starts, and stops the server however the flow ends, so
-/// the log is complete when `checkLog` reads it.
+/// the log is complete when `checkLog` reads it. After a flow that passed it stops the server
+/// as systemd does, with SIGTERM, and fails unless the server exits 0.
 fn withServer(gpa: std.mem.Allocator, context: Context, smoke: *Smoke) !bool {
     var server: Server = try .start(gpa, context, smoke.port);
     defer server.stop(context.io);
-    return smoke.flow() catch |err| {
+    const passed = smoke.flow() catch |err| {
         try context.w.print("smoke: {s}: {t}\n", .{ smoke.step, err });
         return false;
     };
+    if (!passed) return false;
+    smoke.step = "stopping the server with SIGTERM";
+    try std.posix.kill(server.child.id.?, .TERM);
+    // The server bounds its own shutdown, `limits.shutdown_seconds_max`, and exits 1 after it;
+    // a server that does not is failed here, and `stop` ends it with SIGKILL.
+    const deadline: std.Io.Clock.Timestamp = .fromNow(context.io, .{
+        .raw = .fromSeconds(limits.shutdown_seconds_max + 10),
+        .clock = .awake,
+    });
+    const term = try aws.reapBy(context.io, server.child.id.?, deadline) orelse {
+        try context.w.print("smoke: the server had not exited {d} seconds after SIGTERM\n", .{
+            limits.shutdown_seconds_max + 10,
+        });
+        return false;
+    };
+    server.reaped = true;
+    if (term.success()) return true;
+    switch (term) {
+        .exited => |code| try context.w.print("smoke: the server exited {d} after SIGTERM, " ++
+            "not 0\n", .{code}),
+        .signal, .stopped => |signal| try context.w.print("smoke: the server ended by SIG{t} " ++
+            "after SIGTERM\n", .{signal}),
+        .unknown => |status| try context.w.print("smoke: the server ended with status {d} " ++
+            "after SIGTERM\n", .{status}),
+    }
+    return false;
 }
 
 const Guest = struct {
@@ -254,6 +310,8 @@ const Server = struct {
     child: std.process.Child,
     env: std.process.Environ.Map,
     log: std.Io.File,
+    /// Whether the wait after SIGTERM reaped it, so `stop` sends nothing to its pid.
+    reaped: bool = false,
 
     fn start(gpa: std.mem.Allocator, context: Context, port: u16) !Server {
         var env = try context.environ_map.clone(gpa);
@@ -262,6 +320,13 @@ const Server = struct {
         try env.put("LISTEN_PORT", try std.fmt.bufPrint(&port_buffer, "{d}", .{port}));
         var url_buffer: [64]u8 = undefined;
         try env.put("BASE_URL", try std.fmt.bufPrint(&url_buffer, "http://localhost:{d}", .{port}));
+        // As production's service: the app role's URL, and no credential that can change the
+        // schema or read as another role.
+        for ([_][]const u8{
+            "DATABASE_OWNER_URL",
+            "DATABASE_APP_PASSWORD",
+            "DATABASE_QUERY_PASSWORD",
+        }) |variable| _ = env.swapRemove(variable);
         const log = try std.Io.Dir.cwd().createFile(context.io, log_path, .{});
         errdefer log.close(context.io);
         const child = try std.process.spawn(context.io, .{
@@ -274,8 +339,10 @@ const Server = struct {
         return .{ .child = child, .env = env, .log = log };
     }
 
+    /// SIGKILL, which no server can ignore, and the wait for it, unless it was reaped. `Child.kill`
+    /// sends SIGTERM and then waits with no bound.
     fn stop(server: *Server, io: std.Io) void {
-        server.child.kill(io);
+        if (!server.reaped) aws.endChild(server.child.id.?);
         server.log.close(io);
         server.env.deinit();
     }
