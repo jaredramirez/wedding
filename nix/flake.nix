@@ -24,7 +24,40 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
         in
-        {
+        rec {
+          # The default shell with what `infra/` is written and checked with: OpenTofu, Caddy at
+          # the version cloud-init installs on the server, and the validators infra/README.md
+          # runs. Its own shell, `nix develop path:./nix#infra`, so CI, which uses the default
+          # one, downloads none of it.
+          infra = pkgs.mkShell {
+            inputsFrom = [ default ];
+            packages = [
+              pkgs.opentofu
+              # 2.11.9, which cloud-init installs on the server from Caddy's own release.
+              pkgs.caddy
+              # With the AWS ruleset, which checks instance types, names and values against AWS's own
+              # rules; infra/.tflint.hcl turns it on.
+              (pkgs.tflint.withPlugins (p: [ p.tflint-ruleset-aws ]))
+              pkgs.trivy
+              pkgs.actionlint
+              # actionlint checks each workflow's `run:` lines with it when it is on PATH.
+              pkgs.shellcheck
+              pkgs.cloud-init
+            ];
+            inherit (default)
+              DATABASE_URL
+              DATABASE_OWNER_URL
+              DATABASE_APP_PASSWORD
+              DATABASE_QUERY_PASSWORD
+              DATABASE_CA_FILE
+              BASE_URL
+              COOKIE_SECURE
+              MAILER
+              SECRET_KEY
+              shellHook
+              ;
+          };
+
           default = pkgs.mkShell {
             packages = [
               pkgs.zig

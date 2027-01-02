@@ -13,6 +13,8 @@ nix develop path:./nix -c <command>
 
 Plain `nix develop` fails: this repository uses git's SHA-256 object format, which Nix 2.34 cannot open, so the flake in `nix/` is addressed by path. direnv does the same through `.envrc`.
 
+`nix develop path:./nix#infra` is the same shell with OpenTofu, Caddy 2.11.9 and the validators `infra/` is checked with (`tflint`, `trivy`, `actionlint`, `shellcheck`, `cloud-init`). CI does not use it. `infra/README.md` is the runbook for production and lists each check; no agent applies it, or runs any `tofu` command that reads the AWS account, without the owner asking for that step.
+
 ## Building and testing
 
 | Command | Does |
@@ -56,6 +58,7 @@ Set them inside the shell, as here: the dev shell sets all three, over any value
 
 - The repository is public. Commit no secrets and no guest data. Real guest lists and exports live in `data/`, which git ignores. Guest names, phone numbers, emails and invite links never go into commits, pull requests or issue text.
 - `.dev/` holds the local database and is ignored.
+- A migration that removes or changes what an earlier migration replaced is pushed only once the earlier one's release is live in production, and any two migrations that can reach one deploy must each leave the schema usable by the release running now (design.md, Migrations).
 - Database names that begin `wedding_test_` belong to `zig build test-db`, which drops any of its own over an hour old. Give no other database such a name.
 - The development cluster lets in every TLS connection from this machine as its owner, `wedding`, without a password, so any user on the machine can read its databases. Import a real guest list into it only on a machine nobody else uses.
 - `src/core/` and `src/views/` take no allocator and no `std.Io`. The lint enforces this.

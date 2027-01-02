@@ -4,3 +4,11 @@
 /data/
 /.dev/
 .direnv/
+# OpenTofu's working files and any local state: the state lives in S3 (infra/versions.tf), and
+# prod.tfvars holds the owner's choices, his email address among them.
+/infra/.terraform/
+/infra/*.tfstate
+/infra/*.tfstate.*
+/infra/*.tfplan
+/infra/*.tfvars
+/infra/crash*.log

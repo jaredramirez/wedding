@@ -14,12 +14,12 @@ jobs:
     timeout-minutes: 180
     steps:
       # v6.0.3 and later check out repositories that use git's SHA-256 object format.
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       # Zig keeps fetched packages in zig-pkg/ and as tarballs in ~/.cache/zig/p/, and reads
       # either before the network. Restored, a run fetches nothing unless a pin changed:
       # build.zig.zon pins the dependencies, and the flake lock pins Zig.
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             zig-pkg
@@ -31,7 +31,7 @@ jobs:
       - run: nix develop path:./nix -c wedding fuzz --runs 5M
       # wedding fuzz copies a failing input into src/<module>/fuzz_corpus/, ready to commit.
       - if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-input
           path: |
