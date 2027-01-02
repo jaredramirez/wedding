@@ -1,0 +1,99 @@
+# wedding-server, as `wedding-release activate` restarts it and design.md's "What 7b and 7c
+# provide" describes it. cloud-init writes this file to /etc/systemd/system/ and enables it.
+[Unit]
+Description=wedding-server, the wedding site behind Caddy
+Documentation=https://github.com/jaredramirez/wedding/blob/main/design.md
+Wants=network-online.target
+After=network-online.target
+# Nothing to run until the first deploy has written the env file and made a release current:
+# skipped, not failed, so a new server neither loops nor sends a restart note before then.
+ConditionPathExists=/etc/wedding/env
+ConditionPathExists=/opt/wedding/current/wedding-server
+# Never give up restarting. RestartSec below is what activate's check needs; with no start
+# limit, no count of crashes or of activate's own restarts can leave the unit stopped.
+StartLimitIntervalSec=0
+# Each exit systemd did not ask for, a crash or a non-zero exit, emails the owner, at most three
+# times an hour (wedding-failed@.service).
+OnFailure=wedding-failed@%n.service
+
+[Service]
+Type=exec
+User=wedding-server
+Group=wedding-server
+WorkingDirectory=/opt/wedding/current
+ExecStart=/opt/wedding/current/wedding-server
+# Read by systemd as root before the service starts: the file is root's, mode 0600.
+EnvironmentFile=/etc/wedding/env
+
+# `always`, since the server exits 0 on a SIGTERM, SIGINT or SIGHUP sent by hand; systemd
+# restarts nothing it stopped itself. 5 seconds: activate polls /healthz every half second, and
+# a release that crashes must be refused a connection for longer than one poll, or it could
+# answer each poll between crashes and pass. Caddy retries a request for 15 seconds, so a
+# guest sees the wait and no error.
+Restart=always
+RestartSec=5
+
+# The server finishes its requests and the outbox worker's send for at most 30 seconds after
+# SIGTERM (limits.shutdown_seconds_max) and exits 0; systemd waits 35, then SIGKILL.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=35
+TimeoutStartSec=30
+
+# Descriptors 0, 1 and 2 open, or the server refuses to start: /dev/null, and the journal.
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+# Measured: 15 threads, about 20 MB resident and 1 to 1.5 GB of address space, and about 280
+# descriptors at most with its 256 connections. Resident memory is limited, never address
+# space, which the allocator reserves and never touches. OOM kills it, and it is restarted.
+LimitNOFILE=4096
+TasksMax=64
+MemoryMax=256M
+MemorySwapMax=0
+
+# What the server needs: 127.0.0.1 to listen on, the release and its static files to read,
+# the certificate bundle, and connections out to RDS, Resend and DNS. Everything else is off.
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+DevicePolicy=closed
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# AF_NETLINK for glibc's getaddrinfo, which asks the kernel which address families are up.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# The link-local range holds the instance metadata service, whose credentials read every
+# production parameter, the owner's password included. The app needs none of it: DNS goes
+# through systemd-resolved on 127.0.0.53, and the clock is chrony's.
+IPAddressDeny=169.254.0.0/16
+# The owner's env file is root's and 0600, so the service cannot read it; this hides it too,
+# as it was when the service started. sync-env renames a new one into place, which a running
+# service can then see and, root's and 0600 as well, still not read.
+InaccessiblePaths=-/etc/wedding/owner.env
+
+[Install]
+WantedBy=multi-user.target

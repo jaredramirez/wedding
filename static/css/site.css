@@ -1,0 +1,143 @@
+body {
+  margin: 0 auto;
+  max-width: 40rem;
+  padding: 1rem;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+h1 {
+  margin-bottom: 0;
+}
+
+label {
+  display: block;
+  margin-top: 1rem;
+  font-weight: 600;
+}
+
+input,
+button {
+  font: inherit;
+  padding: 0.5rem;
+  box-sizing: border-box;
+}
+
+input {
+  display: block;
+  width: 100%;
+  max-width: 24rem;
+}
+
+button,
+.button {
+  display: inline-block;
+  margin-top: 0.75rem;
+}
+
+/* htmx puts htmx-request on a form while its request is in flight. hx-sync="drop" drops a
+   second submit; this shows the button as busy. Disabling it, or turning off its pointer
+   events so a second tap lands on the page behind, would move focus to the body. */
+.htmx-request button {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.error {
+  margin: 0.25rem 0;
+  color: #a00;
+  font-weight: 600;
+}
+
+.calendar {
+  padding-left: 1.25rem;
+}
+
+#account {
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid #ccc;
+}
+
+select,
+textarea {
+  display: block;
+  width: 100%;
+  max-width: 24rem;
+  font: inherit;
+  padding: 0.5rem;
+  box-sizing: border-box;
+}
+
+textarea {
+  max-width: none;
+}
+
+fieldset {
+  margin: 1rem 0;
+  border: 1px solid #ccc;
+}
+
+legend {
+  font-weight: 600;
+}
+
+.choices {
+  margin: 0;
+}
+
+label.choice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  font-weight: normal;
+}
+
+.choice input {
+  width: auto;
+  margin: 0;
+}
+
+.hint {
+  margin: 0.25rem 0;
+  color: #555;
+}
+
+.notice {
+  color: #060;
+  font-weight: 600;
+}
+
+.message {
+  white-space: pre-wrap;
+}
+
+.plus-ones,
+.emails {
+  list-style: none;
+  padding-left: 0;
+}
+
+.plus-ones > li,
+.emails > li {
+  margin-top: 1rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid #ccc;
+}
+
+/* Where dispatch's own answer to an htmx request goes: held at the foot of the screen, so
+   it shows wherever the form that was sent is, and in the flow at the page's end, so it
+   covers no part of the page once scrolled to the bottom. Empty, it takes no room. */
+.request-error:empty {
+  display: none;
+}
+
+.request-error {
+  position: sticky;
+  bottom: 0;
+  margin: 0;
+  padding: 1rem;
+  border-top: 2px solid #a00;
+  background: #fff;
+}

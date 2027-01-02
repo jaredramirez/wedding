@@ -1,0 +1,22 @@
+# Emails the owner, through the SNS topic in alerts.tf, when a unit exits without systemd asking
+# it to: a crash, a panic, an OOM kill or a non-zero exit. wedding-server.service and
+# caddy.service name it in OnFailure= as wedding-failed@%n.service, so %i is the unit's full
+# name. OnFailure= fires each time, and systemd restarts the unit meanwhile. A deploy's restart,
+# `systemctl stop` and a shutdown send nothing. cloud-init writes this file with the topic's ARN
+# filled in.
+[Unit]
+Description=Tell the owner %i restarted
+# At most three notes an hour for each unit: a release that crashes every few seconds sends
+# three, not seventeen thousand a day. The rest are refused here, and the journal still has
+# each crash.
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+# One command; `$$` is systemd's escape for a `$` the shell expands. NRestarts counts the
+# restarts since systemd last started the unit by request, such as a deploy's restart, and is
+# read before systemd counts this one, hence the 1 added.
+ExecStart=/bin/sh -c '/snap/bin/aws sns publish --region us-east-1 --topic-arn "$$TOPIC_ARN" --subject "%i restarted on %H" --message "%i exited without being asked to, and systemd starts it again. Restarts since it was last started by hand or by a deploy, this one included: $$(( $$(systemctl show --property=NRestarts --value %i) + 1 )). On the server, journalctl -u %i -n 100 shows why." --output text --query MessageId'
+Environment=TOPIC_ARN=${topic_arn}

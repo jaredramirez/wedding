@@ -1,0 +1,84 @@
+# Caddy 2.11.9, installed by cloud-init. The only process on the public ports: it gets and
+# renews the certificate, and forwards each request to wedding-server on 127.0.0.1:8080. Each
+# limit below is one the server cannot enforce itself (upstream-bugs.md, http.zig), measured in
+# infra/README.md's "What the Caddyfile's limits do". An invite link carries its token in the
+# path, so no line Caddy writes may hold a request's path or headers: the access log stays off,
+# which is Caddy's default, and the filter below takes them out of every other line.
+{
+	# No admin API: on 127.0.0.1:2019 any local user, the app's included, could replace this
+	# configuration. A change is a restart of caddy.service, and nothing here is saved
+	# anywhere else.
+	admin off
+	persist_config off
+
+	# Caddy's own log, to the journal. A request the proxy cannot complete, such as a 502 or
+	# a 504, is logged with the request: its uri, which holds an invite link's token, and its
+	# headers, whose Referer and Cookie do too. Both are deleted from every line; the method,
+	# host, client address, status and error stay.
+	log {
+		format filter {
+			fields {
+				request>uri delete
+				request>headers delete
+			}
+		}
+	}
+
+	# Let's Encrypt's staging or production directory, from /etc/caddy/env (cloud-init), so
+	# the staging certificates come first.
+	acme_ca {$ACME_CA}
+
+	servers {
+		# Port 443 is open for TCP only, so HTTP/3 is not offered.
+		protocols h1 h2
+		# http.zig's buffer holds 8 KB of request line and headers, and a longer request line
+		# holds its event loop for seconds. Go reads up to this plus 4 KB before it answers 431
+		# itself, and what it forwards stays under 8 KB.
+		max_header_size 3KB
+		timeouts {
+			# A client that sends its headers or body slowly is held here, never upstream:
+			# Caddy reads the whole head before it proxies, and buffers the body below.
+			read_header 10s
+			read_body 10s
+			write 60s
+			idle 2m
+		}
+	}
+}
+
+wedding.jaredramirez.omg.lol {
+	encode zstd gzip
+
+	# The server refuses a body over 64 KB with 413; Caddy refuses it first.
+	request_body {
+		max_size 64KB
+	}
+
+	# X-Forwarded-For is what Caddy writes, the address it accepted the connection from: with
+	# no trusted_proxies anywhere in this file, a visitor's own header is dropped, and the rate
+	# limits count the real address. Never add trusted_proxies.
+	reverse_proxy 127.0.0.1:8080 {
+		# The whole body is read before the server is asked, so a slow body never reaches it.
+		# Larger than request_body's 64KB: a buffer that fills is streamed upstream, so with the
+		# two equal a chunked body of 64,000 bytes that never ends held a slot for 10 seconds.
+		request_buffers 128KB
+
+		# A request Caddy could not deliver, because the server is restarting and its port
+		# refuses connections, is tried again every quarter second for 15 seconds: a deploy's
+		# restart, or a crash and systemd's 5-second RestartSec, shows a guest a slow answer and
+		# not an error.
+		lb_try_duration 15s
+		lb_try_interval 250ms
+
+		transport http {
+			dial_timeout 2s
+			response_header_timeout 30s
+			# A fresh connection for each request, so no request is written on a kept-alive
+			# connection the server has just closed while shutting down, which Caddy could
+			# not retry.
+			keepalive off
+			# At most this many requests are with the server at once; the rest wait here.
+			max_conns_per_host 64
+		}
+	}
+}

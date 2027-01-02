@@ -1,0 +1,227 @@
+name: Deploy
+
+# Every push to main, once the owner has set the repository variable DEPLOY_ENABLED to true
+# at go-live (infra/README.md, "The first deploy"). Until then every job is skipped, so main
+# stays green while no infrastructure exists. A run started by hand deploys main again.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time, all four jobs: a push waits for the run before it to finish, and a push
+# made while another waits replaces the waiting one, so the newest commit is the one deployed.
+# A run whose migrate passed always goes on to activate, even once main has moved (the deploy
+# job's check below), so a push never leaves a commit migrated and not activated; a deploy that
+# fails or a run cancelled part-way can, and the migrate job then refuses the next migration
+# until that is put right (infra/README.md, "A migration without its release"). A push landing
+# mid-run turns that run red at build or migrate, before it changes anything, as the newer run
+# supersedes it. The programs hold no lock of their own: two sync-env or
+# two activate runs at once could undo each other (design.md, "Releases and deploys"). The
+# group is the whole run, not the migrate and deploy jobs alone, because GitHub keeps only one
+# waiting job per group: a later run's migrate would replace, and so cancel, an earlier run's
+# waiting deploy, leaving that commit migrated and never activated, or the other way round.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  # Everything ci.yml runs on a pull request.
+  test:
+    if: vars.DEPLOY_ENABLED == 'true'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  # The release: wedding-server, wedding-release and static/, and nothing else. Built on the
+  # same Ubuntu release the server runs, outside the Nix shell, so the binaries link Ubuntu's
+  # C library and OpenSSL. -Dcpu=x86_64_v3 keeps out instructions a t3's Xeon lacks.
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      # Only the head of main deploys. A rerun of an older run, or of its failed jobs, stops here
+      # before it does anything: migrations never go back, so an older binary must not meet a
+      # newer schema. Going back is a revert on main.
+      - run: |
+          HEAD=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || { echo "::error::could not read the head of main from GitHub, so this job changed nothing; run the failed jobs again"; exit 1; }
+          test "$HEAD" = "$GITHUB_SHA" || { echo "::error::$GITHUB_SHA is not the head of main, $HEAD is; only main's newest commit deploys, and going back is a revert on main"; exit 1; }
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # v6.0.3 and later check out repositories that use git's SHA-256 object format.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The compiler, downloaded afresh and checked against the SHA-256 ziglang.org publishes
+      # (download/index.json), and no cache at all. Every workflow on main can write the
+      # Actions cache, and setup-zig restores its compiler tarball from it without checking it
+      # again, use-cache false or not, so nothing from that cache may build the release. Zig
+      # fetches the packages itself and checks them by build.zig.zon's hashes.
+      # A second source if ziglang.org fails: pkg.hexops.org, the first of Zig's published
+      # community mirrors (ziglang.org/download/community-mirrors.txt), which served the same
+      # bytes on 2027-01-02. The checksum below is what makes either safe.
+      - run: curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 -o "$RUNNER_TEMP/zig.tar.xz" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz || curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 -o "$RUNNER_TEMP/zig.tar.xz" "https://pkg.hexops.org/zig/zig-x86_64-linux-0.17.1.tar.xz?source=wedding-deploy"
+      - run: echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+      - run: mkdir "$RUNNER_TEMP/zig" && tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+      - run: echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - run: test "$(zig version)" = 0.17.1
+      - run: sudo apt-get update -qq
+      - run: sudo apt-get install -y -qq --no-install-recommends libssl-dev pkg-config
+      # github.sha is the commit's full hash, which names the release and its static URLs.
+      - run: zig build -Doptimize=ReleaseSafe -Dbuild-id=${{ github.sha }} -Dcpu=x86_64_v3
+      - run: ldd zig-out/bin/wedding-server zig-out/bin/wedding-release
+      # It starts on this Ubuntu: with no command it prints its usage and exits 2.
+      - run: zig-out/bin/wedding-release > /dev/null || test $? -eq 2
+      - run: mkdir release
+      - run: cp zig-out/bin/wedding-server zig-out/bin/wedding-release release/
+      - run: cp -R static release/static
+      - run: tar --owner=0 --group=0 --numeric-owner --sort=name -czf release.tar.gz -C release wedding-server wedding-release static
+      - run: tar -tvzf release.tar.gz
+      - id: pack
+        run: echo "sha256=$(sha256sum release.tar.gz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - run: aws s3 cp --only-show-errors release.tar.gz "s3://${{ secrets.RELEASES_BUCKET }}/releases/${{ github.sha }}.tar.gz"
+
+  # On the server, through Run Command: download and unpack the release, check it is the one
+  # built above, write both env files from Parameter Store, and migrate. If any command fails,
+  # the rest are not run, the job fails, and the running release is untouched.
+  migrate:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COMMIT: ${{ github.sha }}
+      SHA256: ${{ needs.build.outputs.sha256 }}
+      RELEASES_BUCKET: ${{ secrets.RELEASES_BUCKET }}
+    steps:
+      # Again here, for a rerun of this job alone.
+      - run: |
+          HEAD=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || { echo "::error::could not read the head of main from GitHub, so this job changed nothing; run the failed jobs again"; exit 1; }
+          test "$HEAD" = "$GITHUB_SHA" || { echo "::error::$GITHUB_SHA is not the head of main, $HEAD is; only main's newest commit deploys, and going back is a revert on main"; exit 1; }
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      # The one running server tagged wedding-server. Its id is masked in the log.
+      - run: echo "SERVER=$(aws ec2 describe-instances --filters Name=tag:Name,Values=wedding-server Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)" >> "$GITHUB_ENV"
+      - run: echo "::add-mask::$SERVER"
+      - run: test "$(echo "$SERVER" | wc -w)" -eq 1 || (echo "::error::expected exactly one running instance tagged wedding-server" && false)
+      # AWS-RunShellScript runs the list as one script. `set -eu` stops it at the first command
+      # that fails, with that command's status, which Run Command reports as Failed. No
+      # command prints a secret: sync-env names parameters and never their values. The trap
+      # removes the tarball however the list ends. /opt/wedding/migrated names the last commit
+      # that applied a migration, or that the deploy job made current: when it is not the
+      # running release, a commit was migrated and never made current (its deploy failed, the
+      # run was cancelled, or a release was activated by hand), and a migration now
+      # would leave the running release two behind, which design.md's Migrations forbids, so
+      # the list stops there unless nothing is pending.
+      - run: |
+          jq -n --arg commit "$COMMIT" --arg bucket "$RELEASES_BUCKET" --arg sha256 "$SHA256" '{
+            executionTimeout: ["540"],
+            commands: [
+              "set -eu",
+              "export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin",
+              "trap \"rm -f /opt/wedding/releases/\($commit).tar.gz\" EXIT",
+              "install -d -m 0755 /opt/wedding/releases/\($commit)",
+              "rm -f /opt/wedding/releases/\($commit).tar.gz",
+              "aws s3 cp --only-show-errors s3://\($bucket)/releases/\($commit).tar.gz /opt/wedding/releases/\($commit).tar.gz",
+              "echo \"\($sha256)  /opt/wedding/releases/\($commit).tar.gz\" | sha256sum --check --strict",
+              "tar -xzf /opt/wedding/releases/\($commit).tar.gz -C /opt/wedding/releases/\($commit) --no-same-owner",
+              "/opt/wedding/releases/\($commit)/wedding-release sync-env",
+              "STATUS=$(/opt/wedding/releases/\($commit)/wedding-release --env-file /etc/wedding/owner.env migrate --status) || { printf \"%s\\n\" \"$STATUS\"; echo \"migrate: stopped: migrate --status failed, so what is pending is unknown; nothing was migrated\" >&2; exit 1; }",
+              "printf \"%s\\n\" \"$STATUS\"",
+              "PENDING=$(printf \"%s\\n\" \"$STATUS\" | grep -c \"^pending: \" || true)",
+              "if [ \"$PENDING\" -gt 1 ]; then echo \"::warning::$PENDING migrations reach this one deploy: $(printf \"%s\\n\" \"$STATUS\" | sed -n \"s/^pending: //p\" | tr \"\\n\" \" \")- each is applied before any release that knows it runs, so each must leave the schema usable by the release running now (design.md, Migrations)\"; fi",
+              "if [ \"$PENDING\" -eq 0 ]; then echo \"migrate guard: passed: nothing is pending, so no release can fall behind\"; elif [ ! -e /opt/wedding/migrated ]; then echo \"migrate guard: passed: no commit was migrated on this server before\"; elif ! MIGRATED=$(cat /opt/wedding/migrated) || ! printf \"%s\\n\" \"$MIGRATED\" | grep -qxE \"[0-9a-f]{7,64}\"; then echo \"migrate: refused: /opt/wedding/migrated cannot be read as a commit, so whether a release was left behind is unknown; nothing was migrated\" >&2; exit 1; elif [ ! -L /opt/wedding/current ]; then echo \"migrate guard: passed: no release is current, so none can fall behind\"; elif [ \"$MIGRATED\" != \"$(readlink /opt/wedding/current | cut -d/ -f2)\" ]; then echo \"migrate: refused: releases/$MIGRATED, the last release migrated or deployed, is not the running release ($(readlink /opt/wedding/current)), so another migration would leave the running release two behind; see \\\"A migration without its release\\\" in infra/README.md\" >&2; exit 1; else echo \"migrate guard: passed: releases/$MIGRATED, the last commit migrated, is the running release\"; fi",
+              "/opt/wedding/releases/\($commit)/wedding-release --env-file /etc/wedding/owner.env migrate",
+              "if [ \"$PENDING\" -gt 0 ]; then echo \($commit) > /opt/wedding/migrated.new; mv -f /opt/wedding/migrated.new /opt/wedding/migrated; fi"
+            ]
+          }' > commands.json
+      - run: echo "COMMAND=$(aws ssm send-command --instance-ids "$SERVER" --document-name AWS-RunShellScript --comment "migrate $COMMIT" --timeout-seconds 120 --parameters file://commands.json --query Command.CommandId --output text)" >> "$GITHUB_ENV"
+      # Each wait gives up after 100 seconds, and returns at once once the command has ended,
+      # whether it passed or failed; six wait up to 10 minutes, past the command's own 9.
+      - run: |
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+      # What the commands printed, the first 24,000 characters of each stream.
+      - run: aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query StandardOutputContent --output text
+      - run: aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query StandardErrorContent --output text
+      - run: aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query '{status:Status,exit:ResponseCode}' --output text
+      - run: test "$(aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query Status --output text)" = Success
+
+  # On the server: make the release current, restart the service and check /healthz, going
+  # back to the release before if the check fails. Then, only once activate has exited 0 (set -e
+  # stops the list at any other status), remove every release but current, previous and the
+  # five newest, and any tarball a failed migrate left, so the 8 GB disk does not fill; a
+  # failure there prints one line and leaves the job passing. The bucket's copies expire after
+  # 90 days (infra/releases.tf).
+  deploy:
+    needs: migrate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COMMIT: ${{ github.sha }}
+    steps:
+      # A first attempt reaches this job only through this run's own migrate, which checked
+      # the head, so it activates what it migrated even if main has moved since: refusing then
+      # would leave that commit's migration with the release before it, for as long as the next
+      # run takes, or two migrations behind if that run migrates too. A rerun, attempt 2 or
+      # later, checks, so an old run's deploy never runs again.
+      - run: |
+          if [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then echo "attempt 1: activating the commit this run migrated"; exit 0; fi
+          HEAD=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || { echo "::error::could not read the head of main from GitHub, so this job changed nothing; run the failed jobs again"; exit 1; }
+          test "$HEAD" = "$GITHUB_SHA" || { echo "::error::$GITHUB_SHA is not the head of main, $HEAD is; only main's newest commit deploys, and going back is a revert on main"; exit 1; }
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - run: echo "SERVER=$(aws ec2 describe-instances --filters Name=tag:Name,Values=wedding-server Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)" >> "$GITHUB_ENV"
+      - run: echo "::add-mask::$SERVER"
+      - run: test "$(echo "$SERVER" | wc -w)" -eq 1 || (echo "::error::expected exactly one running instance tagged wedding-server" && false)
+      - run: |
+          jq -n --arg commit "$COMMIT" '{
+            executionTimeout: ["540"],
+            commands: [
+              "set -eu",
+              "export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin",
+              "/opt/wedding/releases/\($commit)/wedding-release activate \($commit)",
+              "{ echo \($commit) > /opt/wedding/migrated.new && mv -f /opt/wedding/migrated.new /opt/wedding/migrated; } || echo \"could not record the running release; the deploy is live\"",
+              "ls -1t /opt/wedding/releases | grep -xE \"[0-9a-f]{7,64}\" | tail -n +6 | grep -vxF -e \"$(readlink /opt/wedding/current | cut -d/ -f2)\" -e \"$(readlink /opt/wedding/previous | cut -d/ -f2)\" | xargs -r -I{} rm -rf -- /opt/wedding/releases/{} || echo \"could not remove old releases; the deploy is live\"",
+              "find /opt/wedding/releases -maxdepth 1 -type f -name \"*.tar.gz\" -delete || echo \"could not remove stray tarballs; the deploy is live\""
+            ]
+          }' > commands.json
+      - run: echo "COMMAND=$(aws ssm send-command --instance-ids "$SERVER" --document-name AWS-RunShellScript --comment "deploy $COMMIT" --timeout-seconds 120 --parameters file://commands.json --query Command.CommandId --output text)" >> "$GITHUB_ENV"
+      - run: |
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+          aws ssm wait command-executed --command-id "$COMMAND" --instance-id "$SERVER" || true
+      - run: aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query StandardOutputContent --output text
+      - run: aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query StandardErrorContent --output text
+      - run: echo "activate exited $(aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query ResponseCode --output text). 0 live; 1 failed its check and rolled back to the release before; 2 stopped before anything changed; 3 no release is proved to answer, as during a database outage, when the release before fails too; 4 a standard descriptor was closed. -1 means it did not finish."
+      - run: test "$(aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query Status --output text)" = Success

@@ -1,0 +1,91 @@
+#cloud-config
+# The server's whole set-up, run once at its first boot on Ubuntu 24.04. server.tf renders it
+# with templatefile; every file it writes is in infra/server/. It keeps no data: replacing the
+# server runs it again, and the next deploy brings the release and the env files back.
+#
+# What the deploy's commands assume, and where it is made here:
+# - the AWS CLI v2 on root's PATH (/snap/bin, in /etc/environment) and the SSM agent, which
+#   Ubuntu's AMI runs already: runcmd's snap install;
+# - /etc/wedding/, root's, holding AWS's RDS bundle at /etc/wedding/rds-global-bundle.pem,
+#   which the service's user reads, and the two env files sync-env writes: runcmd;
+# - /opt/wedding/ and /opt/wedding/releases/, root's, where the deploy unpacks and activate
+#   links: runcmd;
+# - wedding-server.service, run as the user wedding-server: users and write_files.
+
+package_update: true
+package_upgrade: true
+package_reboot_if_required: false
+ssh_pwauth: false
+
+users:
+  - default
+  - name: wedding-server
+    gecos: wedding-server, the wedding site
+    system: true
+    no_create_home: true
+    homedir: /nonexistent
+    shell: /usr/sbin/nologin
+    lock_passwd: true
+  - name: caddy
+    gecos: Caddy
+    system: true
+    homedir: /var/lib/caddy
+    no_create_home: true
+    shell: /usr/sbin/nologin
+    lock_passwd: true
+
+write_files:
+  - path: /etc/systemd/system/wedding-server.service
+    permissions: "0644"
+    content: ${jsonencode(wedding_server_service)}
+  - path: /etc/systemd/system/wedding-failed@.service
+    permissions: "0644"
+    content: ${jsonencode(wedding_failed_service)}
+  - path: /etc/systemd/system/caddy.service
+    permissions: "0644"
+    content: ${jsonencode(caddy_service)}
+  - path: /etc/caddy/Caddyfile
+    permissions: "0644"
+    content: ${jsonencode(caddyfile)}
+  - path: /etc/caddy/env
+    permissions: "0644"
+    content: "ACME_CA=${acme_ca}\n"
+  - path: /etc/sysctl.d/60-wedding.conf
+    permissions: "0644"
+    content: ${jsonencode(sysctl_conf)}
+
+# One script, in order; `set -eu` stops it at the first command that fails, and
+# `cloud-init status --long` then reports the error (README.md, "The first apply").
+runcmd:
+  - set -eu
+  # First, so a later command that fails still leaves the server started at every boot after
+  # the first deploy. Skipped by its conditions until then.
+  - systemctl daemon-reload
+  - systemctl enable wedding-server.service
+  - sysctl --system
+  - install -d -m 0755 -o root -g root /etc/wedding /opt/wedding /opt/wedding/releases
+  - install -d -m 0700 -o caddy -g caddy /var/lib/caddy
+  # AWS's global bundle, which RDS's certificate chains to. Downloaded, not pinned: AWS adds a
+  # certificate authority to it before RDS starts using one.
+  - curl --fail --silent --show-error --location --proto =https --output /etc/wedding/rds-global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+  - chmod 0644 /etc/wedding/rds-global-bundle.pem
+  - openssl x509 -noout -subject -in /etc/wedding/rds-global-bundle.pem
+  # Caddy 2.11.9, Caddy's own build, checked against the SHA-512 in its release's checksum file.
+  # Ubuntu 24.04 ships 2.6.2; this matches the dev shell's, which the limits were measured on.
+  - curl --fail --silent --show-error --location --proto =https --output /tmp/caddy.tar.gz https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz
+  - echo "0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75  /tmp/caddy.tar.gz" | sha512sum --check --strict
+  - tar -xzf /tmp/caddy.tar.gz -C /usr/local/bin --no-same-owner caddy
+  - rm /tmp/caddy.tar.gz
+  - runuser -u caddy -- env ACME_CA=${acme_ca} XDG_DATA_HOME=/var/lib XDG_CONFIG_HOME=/var/lib/caddy/config /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+  - systemctl enable --now caddy.service
+  # The AWS CLI v2, Amazon's snap, at /snap/bin/aws. snapd must have loaded its seed first,
+  # which cloud-init 24.1 and later no longer wait for. Snaps refresh on Tuesdays just after the
+  # database's maintenance window, 03:30 to 04:00 Eastern standard time, so a refresh of it or
+  # of the SSM agent does not land in a deploy during the day.
+  - snap wait system seed.loaded
+  - snap install aws-cli --classic
+  - snap set system refresh.timer=tue,08:30-09:00
+  - /snap/bin/aws --version
+  # Last, so a failure before it leaves SSH as the image has it. The security group admits no
+  # SSH anyway, and shell access is Session Manager's.
+  - systemctl disable --now ssh.socket ssh.service
